@@ -477,7 +477,7 @@ fn render_cancel_overlay(
     if geometry.footer.width == 0 || geometry.footer.height == 0 {
         return;
     }
-    let footer = if !metrics.fully_visible {
+    let footer = if !state.cancel_confirmation_layout_ready(area) || !metrics.fully_visible {
         vec![
             "[LOCKED] resize to review full task identity".to_owned(),
             "cancel action unavailable until fully visible".to_owned(),
@@ -798,22 +798,21 @@ mod tests {
             required_approvals: vec!["exact plan approval".to_owned()],
             nodes: (1..=8)
                 .map(|number| PlanNodeSummary {
-                    key: format!("node-{number}"),
-                    title: format!("Node {number}"),
-                    objective: "A long node objective that wraps in narrow terminals".repeat(2),
-                    dependencies: if number > 1 {
-                        vec![format!("node-{}", number - 1)]
-                    } else {
-                        Vec::new()
-                    },
-                    constraints: vec!["local only".to_owned(), format!("constraint,{number}")],
-                    acceptance_criteria: vec![format!("node {number} passes")],
-                    provider: "codex".to_owned(),
-                    profile: "standard".to_owned(),
-                    write_scopes: vec![format!("crates/scope-{number}")],
+                    key: format!("node-key-marker-{number:02}"),
+                    title: format!("node-title-marker-{number:02}"),
+                    objective: format!("node-objective-marker-{number:02}-unique"),
+                    dependencies: vec![format!("node-dependency-marker-{number:02}-unique")],
+                    constraints: vec![
+                        format!("node-constraint-alpha-marker-{number:02}"),
+                        format!("node-constraint-omega-marker-{number:02}"),
+                    ],
+                    acceptance_criteria: vec![format!("node-acceptance-marker-{number:02}")],
+                    provider: format!("node-provider-marker-{number:02}"),
+                    profile: format!("node-profile-marker-{number:02}"),
+                    write_scopes: vec![format!("node-write-scope-marker-{number:02}")],
                     repository_wide_write_scope: number % 2 == 0,
-                    risks: vec![format!("risk-{number}")],
-                    parallel_safety: "ordered".to_owned(),
+                    risks: vec![format!("node-risk-marker-{number:02}")],
+                    parallel_safety: format!("node-parallel-safety-marker-{number:02}"),
                 })
                 .collect(),
             proposed_parallelism: 3,
@@ -1130,8 +1129,16 @@ mod tests {
                 "check-one",
                 "check-two",
                 "exact plan approval",
+                "in_scope.len: 2",
+                "out_of_scope.len: 1",
+                "acceptance_criteria.len: 1",
+                "verification_commands.len: 1",
+                "validation_checks.len: 2",
+                "required_approvals.len: 1",
+                "nodes.len: 8",
                 "proposed_parallelism: 3",
                 "top-level risk",
+                "risks.len: 1",
                 "repository_wide_write_scope: false",
                 "repository_wide_write_scope: true",
             ] {
@@ -1141,13 +1148,41 @@ mod tests {
                 );
             }
             for number in 1..=8 {
+                let index = number - 1;
                 for expected in [
-                    format!("node-{number}"),
-                    format!("Node {number}"),
-                    format!("constraint,{number}"),
-                    format!("node {number} passes"),
-                    format!("crates/scope-{number}"),
-                    format!("risk-{number}"),
+                    format!("nodes[{index}].key"),
+                    format!("node-key-marker-{number:02}"),
+                    format!("nodes[{index}].title"),
+                    format!("node-title-marker-{number:02}"),
+                    format!("nodes[{index}].objective"),
+                    format!("node-objective-marker-{number:02}-unique"),
+                    format!("nodes[{index}].dependencies.len: 1"),
+                    format!("nodes[{index}].dependencies[0]"),
+                    format!("node-dependency-marker-{number:02}-unique"),
+                    format!("nodes[{index}].constraints.len: 2"),
+                    format!("nodes[{index}].constraints[0]"),
+                    format!("nodes[{index}].constraints[1]"),
+                    format!("node-constraint-alpha-marker-{number:02}"),
+                    format!("node-constraint-omega-marker-{number:02}"),
+                    format!("nodes[{index}].acceptance_criteria.len: 1"),
+                    format!("nodes[{index}].acceptance_criteria[0]"),
+                    format!("node-acceptance-marker-{number:02}"),
+                    format!("nodes[{index}].provider"),
+                    format!("node-provider-marker-{number:02}"),
+                    format!("nodes[{index}].profile"),
+                    format!("node-profile-marker-{number:02}"),
+                    format!("nodes[{index}].write_scopes.len: 1"),
+                    format!("nodes[{index}].write_scopes[0]"),
+                    format!("node-write-scope-marker-{number:02}"),
+                    format!(
+                        "nodes[{index}].repository_wide_write_scope: {}",
+                        number % 2 == 0
+                    ),
+                    format!("nodes[{index}].risks.len: 1"),
+                    format!("nodes[{index}].risks[0]"),
+                    format!("node-risk-marker-{number:02}"),
+                    format!("nodes[{index}].parallel_safety"),
+                    format!("node-parallel-safety-marker-{number:02}"),
                 ] {
                     assert!(
                         corpus.contains(&expected),
@@ -1298,13 +1333,21 @@ mod tests {
         assert!(minimum.contains("resize"));
         assert!(!minimum.contains("[READY] y cancel exact task"));
 
-        let too_small = rendered_text(59, 7, &snapshot, &state)?;
-        assert!(too_small.contains("[LOCKED]"));
-        assert!(too_small.contains("resize"));
+        for (width, height) in [(59, 24), (60, 7)] {
+            let too_small = rendered_text(width, height, &snapshot, &state)?;
+            assert!(
+                too_small.contains("[LOCKED]"),
+                "cancel appeared ready at {width}x{height}"
+            );
+            assert!(too_small.contains("resize"));
+            assert!(!too_small.contains("[READY] y cancel exact task"));
+        }
 
-        let roomy = rendered_text(80, 24, &snapshot, &state)?;
-        assert!(roomy.contains(task_id));
-        assert!(roomy.contains("[READY] y cancel exact task"));
+        for (width, height) in [(60, 20), (80, 24)] {
+            let roomy = rendered_text(width, height, &snapshot, &state)?;
+            assert!(roomy.contains(task_id));
+            assert!(roomy.contains("[READY] y cancel exact task"));
+        }
         Ok(())
     }
 

@@ -207,6 +207,11 @@ impl WorkspaceState {
     }
 
     #[must_use]
+    pub(crate) fn cancel_confirmation_layout_ready(&self, area: Rect) -> bool {
+        compute_layout(area, self.primary_view()).mode != LayoutMode::TooSmall
+    }
+
+    #[must_use]
     pub(crate) fn cancel_confirmation_ready(
         &self,
         snapshot: &WorkspaceSnapshot,
@@ -215,7 +220,8 @@ impl WorkspaceState {
         let Some(Overlay::CancelConfirmation { task_id }) = self.overlay.as_ref() else {
             return false;
         };
-        if snapshot.read_only_reason.is_some()
+        if !self.cancel_confirmation_layout_ready(area)
+            || snapshot.read_only_reason.is_some()
             || !snapshot.tasks.iter().any(|task| task.task_id == *task_id)
         {
             return false;
@@ -2094,6 +2100,43 @@ mod tests {
                 UiEffect::Feedback(_)
             ));
             assert!(state.overlay().is_some());
+        }
+    }
+
+    #[test]
+    fn cancel_readiness_matches_the_global_interactive_layout_thresholds() {
+        let snapshot = snapshot();
+        for blocked_area in [area(59, 24), area(60, 7)] {
+            let mut state = WorkspaceState::default();
+            state.select_task(Some("task-02".to_owned()));
+            state.set_composer("/cancel");
+            assert_eq!(
+                state.handle_key(key(KeyCode::Enter), &snapshot, area(80, 24)),
+                UiEffect::Redraw
+            );
+
+            assert!(!state.cancel_confirmation_ready(&snapshot, blocked_area));
+            assert!(matches!(
+                state.handle_key(key(KeyCode::Char('y')), &snapshot, blocked_area),
+                UiEffect::Feedback(_)
+            ));
+            assert!(state.overlay().is_some());
+            assert_eq!(state.composer(), "/cancel");
+        }
+
+        for ready_area in [area(60, 20), area(80, 24)] {
+            let mut state = WorkspaceState::default();
+            state.select_task(Some("task-02".to_owned()));
+            state.set_composer("/cancel");
+            state.handle_key(key(KeyCode::Enter), &snapshot, area(80, 24));
+            assert!(state.cancel_confirmation_ready(&snapshot, ready_area));
+            assert_eq!(
+                state.handle_key(key(KeyCode::Char('y')), &snapshot, ready_area),
+                expected_dispatch(WorkspaceAction::RequestTaskControl {
+                    task_id: "task-02".to_owned(),
+                    intent: TaskControlIntent::Cancel,
+                })
+            );
         }
     }
 
