@@ -5,6 +5,8 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use crate::chat::{
     AttentionSeverity, FocusPane, LayoutMode, Overlay, OverlayDocument, WorkspaceSnapshot,
@@ -126,26 +128,35 @@ fn render_conversation(
     state: &WorkspaceState,
 ) {
     let title = focused_title("CONVERSATION", state.focus() == FocusPane::Conversation);
+    if snapshot.messages.is_empty() {
+        frame.render_widget(
+            Paragraph::new("No messages; type a goal below and press Enter").block(panel(title)),
+            area,
+        );
+        return;
+    }
     let end = snapshot
         .messages
         .len()
         .saturating_sub(state.conversation_scroll());
-    let visible_message_capacity =
-        usize::from(area.height.saturating_sub(3) / 3).clamp(1, MAX_RENDERED_MESSAGES);
-    let start = end.saturating_sub(visible_message_capacity);
-    let mut lines = Vec::new();
-    if snapshot.messages.is_empty() {
-        lines.push(Line::from("No messages; type a goal below and press Enter"));
-    }
+    let start = end.saturating_sub(MAX_RENDERED_MESSAGES);
+    let mut notices = vec![if state.conversation_scroll() == 0 {
+        "newest loaded tail".to_owned()
+    } else {
+        "older loaded view; Down returns toward newest".to_owned()
+    }];
+    let clipping_notice = "earlier loaded content is outside this visible tail";
     if start > 0 {
-        lines.push(Line::from("... more loaded messages above ..."));
+        notices.push(clipping_notice.to_owned());
     }
     if snapshot.has_older_messages {
-        lines.push(Line::from(
-            "older durable messages are outside this loaded window",
-        ));
+        notices.push("older durable messages are outside this loaded window".to_owned());
     }
-    for message in &snapshot.messages[start..end] {
+    let mut lines = Vec::new();
+    for (index, message) in snapshot.messages[start..end].iter().enumerate() {
+        if index > 0 {
+            lines.push(Line::default());
+        }
         let target = message
             .task_id
             .as_deref()
@@ -165,14 +176,8 @@ fn render_conversation(
         } else {
             lines.push(Line::from(message.content.as_str()));
         }
-        lines.push(Line::default());
     }
-    frame.render_widget(
-        Paragraph::new(lines)
-            .block(panel(title))
-            .wrap(Wrap { trim: false }),
-        area,
-    );
+    render_tail_panel(frame, area, title, notices, lines, clipping_notice);
 }
 
 fn render_inspector(
@@ -249,18 +254,11 @@ fn render_composer(
     snapshot: &WorkspaceSnapshot,
     state: &WorkspaceState,
 ) {
-    let mut footer = Vec::with_capacity(2);
-    if let Some(reason) = snapshot.read_only_reason.as_deref() {
-        footer.push(format!("READ ONLY: {reason}"));
-    }
-    if let Some(feedback) = state.feedback() {
-        footer.push(format!("{} {}", feedback.level.label(), feedback.message));
-    }
-    let footer = if footer.is_empty() {
-        "Enter send | Ctrl+T target | / commands | ? help".to_owned()
-    } else {
-        footer.join(" | ")
-    };
+    let footer = composer_footer(
+        area.width,
+        snapshot.read_only_reason.as_deref(),
+        state.feedback(),
+    );
     let viewport = state.composer_viewport(area.width);
     let input = if state.composer().is_empty() {
         "Message or /command..."
@@ -295,64 +293,176 @@ fn render_composer(
 }
 
 fn render_compact(frame: &mut Frame<'_>, area: Rect, snapshot: &WorkspaceSnapshot) {
-    let (connectivity, execution) = match snapshot.daemon {
-        crate::chat::DaemonConnectivity::Online => {
-            snapshot.read_only_reason.as_deref().map_or_else(
-                || {
-                    (
-                        "daemon online".to_owned(),
-                        "execution may continue in the repository daemon",
-                    )
-                },
-                |reason| {
-                    (
-                        format!("daemon online - READ ONLY: {reason}"),
-                        "execution may continue; controls are disabled",
-                    )
-                },
-            )
-        }
+    let inner_width = area.width.saturating_sub(2);
+    let inner_height = area.height.saturating_sub(2);
+    let dimension = format!("terminal {}x{}; required 60x8", area.width, area.height);
+    let resize = match (area.width < 60, area.height < 8) {
+        (true, true) => "resize: width >=60, height >=8",
+        (true, false) => "resize: width >=60",
+        (false, true) => "resize: height >=8",
+        (false, false) => "interactive size available",
+    }
+    .to_owned();
+    let reason = snapshot.read_only_reason.as_deref();
+    let (daemon, execution) = match snapshot.daemon {
+        crate::chat::DaemonConnectivity::Online if reason.is_some() => (
+            format!("daemon online [READ ONLY] {}", reason.unwrap_or_default()),
+            "execution may continue; controls disabled".to_owned(),
+        ),
+        crate::chat::DaemonConnectivity::Online => (
+            "daemon online".to_owned(),
+            "execution may continue; controls enabled".to_owned(),
+        ),
         crate::chat::DaemonConnectivity::Stale => (
-            snapshot.read_only_reason.as_deref().map_or_else(
-                || "daemon stale - READ ONLY".to_owned(),
-                |reason| format!("daemon stale - READ ONLY: {reason}"),
-            ),
-            "execution status is unknown; controls are disabled",
+            format!("daemon stale [READ ONLY] {}", reason.unwrap_or_default()),
+            "execution status unknown; controls disabled".to_owned(),
         ),
         crate::chat::DaemonConnectivity::Offline => (
-            snapshot.read_only_reason.as_deref().map_or_else(
-                || "daemon offline - READ ONLY".to_owned(),
-                |reason| format!("daemon offline - READ ONLY: {reason}"),
-            ),
-            "execution status is unknown; controls are disabled",
+            format!("daemon offline [READ ONLY] {}", reason.unwrap_or_default()),
+            "execution status unknown; controls disabled".to_owned(),
         ),
     };
-    let mut text = vec![Line::from(format!(
-        "terminal {}x{}; minimum interactive size is 60x8",
-        area.width, area.height
-    ))];
-    if area.width < 60 {
-        text.push(Line::from("resize width to at least 60 columns"));
+    let exit = "q/Esc/Ctrl+C: exit".to_owned();
+    let prioritized = match inner_height {
+        0 => Vec::new(),
+        1 => vec![exit],
+        2 => vec![daemon, exit],
+        3 => vec![daemon, execution, exit],
+        4 => vec![dimension, daemon, execution, exit],
+        _ => vec![dimension, resize, daemon, execution, exit],
+    };
+    let text = prioritized
+        .into_iter()
+        .map(|line| Line::from(truncate_to_width(&line, inner_width)))
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(text).block(panel(" COMPACT ")), area);
+}
+
+fn composer_footer(
+    width: u16,
+    read_only_reason: Option<&str>,
+    feedback: Option<&crate::chat::ActionFeedback>,
+) -> String {
+    match (read_only_reason, feedback) {
+        (Some(reason), Some(feedback)) => {
+            let labels = format!("[READ ONLY] {}", feedback.level.label());
+            let available = usize::from(width)
+                .saturating_sub(UnicodeWidthStr::width(labels.as_str()).saturating_add(1));
+            if available < 3 {
+                return truncate_to_width(&labels, width);
+            }
+            let descriptions = available - 3;
+            let reason_width = descriptions.div_ceil(2);
+            let feedback_width = descriptions / 2;
+            truncate_to_width(
+                &format!(
+                    "{labels} {} | {}",
+                    truncate_to_width(reason, u16::try_from(reason_width).unwrap_or(u16::MAX)),
+                    truncate_to_width(
+                        &feedback.message,
+                        u16::try_from(feedback_width).unwrap_or(u16::MAX)
+                    )
+                ),
+                width,
+            )
+        }
+        (Some(reason), None) => truncate_to_width(&format!("[READ ONLY] {reason}"), width),
+        (None, Some(feedback)) => truncate_to_width(
+            &format!("{} {}", feedback.level.label(), feedback.message),
+            width,
+        ),
+        (None, None) => {
+            truncate_to_width("Enter send | Ctrl+T target | / commands | ? help", width)
+        }
     }
-    if area.height < 8 {
-        text.push(Line::from("resize height to at least 8 rows"));
+}
+
+fn truncate_to_width(value: &str, width: u16) -> String {
+    let width = usize::from(width);
+    if UnicodeWidthStr::width(value) <= width {
+        return value.to_owned();
     }
-    text.extend([
-        Line::from(connectivity),
-        Line::from(execution),
-        Line::from(format!("session: {}", snapshot.session_title)),
-        Line::from(format!(
-            "{} running / {} blocked",
-            snapshot.running_count, snapshot.blocked_count
-        )),
-        Line::from("q or Esc: exit"),
-    ]);
+    if width == 0 {
+        return String::new();
+    }
+    let body_width = width.saturating_sub(1);
+    let mut used: usize = 0;
+    let mut output = String::new();
+    for grapheme in value.graphemes(true) {
+        let grapheme_width = UnicodeWidthStr::width(grapheme);
+        if used.saturating_add(grapheme_width) > body_width {
+            break;
+        }
+        output.push_str(grapheme);
+        used = used.saturating_add(grapheme_width);
+    }
+    output.push('…');
+    output
+}
+
+fn render_tail_panel(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    title: impl Into<String>,
+    mut notices: Vec<String>,
+    content: Vec<Line<'_>>,
+    clipping_notice: &'static str,
+) {
+    let block = panel(title);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let base_notice_lines = string_lines(&notices);
+    let base_notice_height = wrapped_line_count(&base_notice_lines, inner.width);
+    let content_height = wrapped_line_count(&content, inner.width);
+    if content_height
+        > usize::from(inner.height)
+            .saturating_sub(base_notice_height.min(usize::from(inner.height)))
+        && !notices.iter().any(|notice| notice == clipping_notice)
+    {
+        notices.push(clipping_notice.to_owned());
+    }
+
+    let notice_lines = string_lines(&notices);
+    let maximum_notice_height = if content.is_empty() {
+        usize::from(inner.height)
+    } else {
+        usize::from(inner.height.saturating_sub(1))
+    };
+    let notice_height = wrapped_line_count(&notice_lines, inner.width).min(maximum_notice_height);
+    let notice_height = u16::try_from(notice_height).unwrap_or(inner.height);
+    let [notice_area, content_area] =
+        Layout::vertical([Constraint::Length(notice_height), Constraint::Min(0)]).areas(inner);
+    if notice_area.height > 0 {
+        frame.render_widget(
+            Paragraph::new(notice_lines).wrap(Wrap { trim: false }),
+            notice_area,
+        );
+    }
+    if content_area.height == 0 || content.is_empty() {
+        return;
+    }
+    let total = wrapped_line_count(&content, content_area.width);
+    let tail_scroll = total.saturating_sub(usize::from(content_area.height));
+    let tail_scroll = u16::try_from(tail_scroll).unwrap_or(u16::MAX);
     frame.render_widget(
-        Paragraph::new(text)
-            .block(panel(" COMPACT "))
-            .wrap(Wrap { trim: false }),
-        area,
+        Paragraph::new(content)
+            .wrap(Wrap { trim: false })
+            .scroll((tail_scroll, 0)),
+        content_area,
     );
+}
+
+fn wrapped_line_count(lines: &[Line<'_>], width: u16) -> usize {
+    if width == 0 || lines.is_empty() {
+        return 0;
+    }
+    Paragraph::new(lines.to_vec())
+        .wrap(Wrap { trim: false })
+        .line_count(width)
 }
 
 fn render_overlay(
@@ -375,6 +485,10 @@ fn render_overlay(
             render_target_picker(frame, overlay_area, snapshot, *selected_index);
             return;
         }
+        Overlay::FullLog => {
+            render_loaded_log(frame, overlay_area, snapshot);
+            return;
+        }
         _ => {}
     }
     let (title, lines) = match overlay {
@@ -382,7 +496,8 @@ fn render_overlay(
         | Overlay::TargetPicker { .. }
         | Overlay::ApprovalConfirmation { .. }
         | Overlay::IntegrationApprovalConfirmation { .. }
-        | Overlay::CancelConfirmation { .. } => unreachable!(),
+        | Overlay::CancelConfirmation { .. }
+        | Overlay::FullLog => unreachable!(),
         Overlay::Overview => (
             " ORCHESTRATION OVERVIEW ",
             vec![
@@ -392,32 +507,6 @@ fn render_overlay(
                 Line::from(format!("attention {}", snapshot.attention.len())),
             ],
         ),
-        Overlay::FullLog => {
-            let mut lines = Vec::new();
-            if snapshot.messages.len() > MAX_RENDERED_MESSAGES {
-                lines.push(Line::from(
-                    "earlier loaded messages are omitted from this view",
-                ));
-            }
-            if snapshot.has_older_messages {
-                lines.push(Line::from(
-                    "older durable messages are outside this loaded window",
-                ));
-            }
-            if snapshot.messages.is_empty() {
-                lines.push(Line::from("No messages in this loaded window"));
-            }
-            lines.extend(
-                snapshot
-                    .messages
-                    .iter()
-                    .rev()
-                    .take(MAX_RENDERED_MESSAGES)
-                    .rev()
-                    .map(|message| Line::from(format!("{}: {}", message.role, message.content))),
-            );
-            (" LOADED LOG ", lines)
-        }
         Overlay::CommandPalette => (
             " COMMAND PALETTE ",
             vec![Line::from(
@@ -461,6 +550,45 @@ fn render_overlay(
             .block(panel(title))
             .wrap(Wrap { trim: false }),
         overlay_area,
+    );
+}
+
+fn render_loaded_log(frame: &mut Frame<'_>, area: Rect, snapshot: &WorkspaceSnapshot) {
+    frame.render_widget(Clear, area);
+    if snapshot.messages.is_empty() {
+        render_tail_panel(
+            frame,
+            area,
+            " LOADED LOG ",
+            vec!["No messages in this loaded window".to_owned()],
+            Vec::new(),
+            "earlier loaded content is outside this visible tail",
+        );
+        return;
+    }
+
+    let mut notices = vec!["newest loaded log tail".to_owned()];
+    if snapshot.messages.len() > MAX_RENDERED_MESSAGES {
+        notices.push("earlier loaded messages are omitted from this log tail".to_owned());
+    }
+    if snapshot.has_older_messages {
+        notices.push("older durable messages are outside this loaded window".to_owned());
+    }
+    let lines = snapshot
+        .messages
+        .iter()
+        .rev()
+        .take(MAX_RENDERED_MESSAGES)
+        .rev()
+        .map(|message| Line::from(format!("{}: {}", message.role, message.content)))
+        .collect();
+    render_tail_panel(
+        frame,
+        area,
+        " LOADED LOG ",
+        notices,
+        lines,
+        "earlier loaded content is outside this visible tail",
     );
 }
 
@@ -1233,26 +1361,17 @@ mod tests {
 
     #[test]
     fn compact_mode_reports_exact_dimension_and_connectivity_limits() -> Result<(), io::Error> {
-        for (width, height, needs_width, needs_height) in [
-            (59, 30, true, false),
-            (80, 7, false, true),
-            (59, 7, true, true),
+        for (width, height, resize) in [
+            (59, 30, "resize: width >=60"),
+            (80, 7, "resize: height >=8"),
+            (59, 7, "resize: width >=60, height >=8"),
         ] {
             let text = rendered_text(width, height, &snapshot(), &WorkspaceState::default())?;
-            assert!(text.contains(&format!(
-                "terminal {width}x{height}; minimum interactive size is 60x8"
-            )));
-            assert_eq!(
-                text.contains("resize width to at least 60 columns"),
-                needs_width
-            );
-            assert_eq!(
-                text.contains("resize height to at least 8 rows"),
-                needs_height
-            );
+            assert!(text.contains(&format!("terminal {width}x{height}; required 60x8")));
+            assert!(text.contains(resize));
             assert!(text.contains("daemon online"));
             assert!(text.contains("execution may continue"));
-            assert!(!text.contains("status is unknown"));
+            assert!(!text.contains("status unknown"));
         }
 
         for daemon in [DaemonConnectivity::Stale, DaemonConnectivity::Offline] {
@@ -1260,16 +1379,59 @@ mod tests {
             unavailable.daemon = daemon;
             unavailable.read_only_reason = Some("maintenance".to_owned());
             let text = rendered_text(80, 7, &unavailable, &WorkspaceState::default())?;
-            assert!(text.contains("READ ONLY: maintenance"));
-            assert!(text.contains("execution status is unknown; controls are disabled"));
+            assert!(text.contains("[READ ONLY] maintenance"));
+            assert!(text.contains("execution status unknown; controls disabled"));
             assert!(!text.contains("execution may continue"));
         }
 
         let mut online_read_only = snapshot();
         online_read_only.read_only_reason = Some("policy lock".to_owned());
         let text = rendered_text(80, 7, &online_read_only, &WorkspaceState::default())?;
-        assert!(text.contains("daemon online - READ ONLY: policy lock"));
-        assert!(text.contains("execution may continue; controls are disabled"));
+        assert!(text.contains("daemon online [READ ONLY] policy lock"));
+        assert!(text.contains("execution may continue; controls disabled"));
+        Ok(())
+    }
+
+    #[test]
+    fn compact_minimum_height_prioritizes_execution_controls_and_exit() -> Result<(), io::Error> {
+        let long_reason = "refresh failed after the repository daemon pipe closed unexpectedly; controls remain disabled until a valid refresh";
+        for (width, daemon, expected_daemon, expected_execution) in [
+            (
+                59,
+                DaemonConnectivity::Stale,
+                "daemon stale [READ ONLY]",
+                "execution status unknown; controls disabled",
+            ),
+            (
+                59,
+                DaemonConnectivity::Offline,
+                "daemon offline [READ ONLY]",
+                "execution status unknown; controls disabled",
+            ),
+            (
+                80,
+                DaemonConnectivity::Offline,
+                "daemon offline [READ ONLY]",
+                "execution status unknown; controls disabled",
+            ),
+        ] {
+            let mut snapshot = snapshot();
+            snapshot.daemon = daemon;
+            snapshot.read_only_reason = Some(long_reason.to_owned());
+            let text = rendered_text(width, 7, &snapshot, &WorkspaceState::default())?;
+            assert!(text.contains(&format!("terminal {width}x7; required 60x8")));
+            assert!(text.contains(expected_daemon));
+            assert!(text.contains("refresh failed"));
+            assert!(text.contains(expected_execution));
+            assert!(text.contains("q/Esc/Ctrl+C: exit"));
+            assert!(!text.contains("session:"));
+            assert!(!text.contains("running /"));
+        }
+
+        let online = rendered_text(59, 7, &snapshot(), &WorkspaceState::default())?;
+        assert!(online.contains("daemon online"));
+        assert!(online.contains("execution may continue; controls enabled"));
+        assert!(online.contains("q/Esc/Ctrl+C: exit"));
         Ok(())
     }
 
@@ -1316,7 +1478,8 @@ mod tests {
             state.set_feedback(feedback);
 
             let text = rendered_text(80, 24, &snapshot, &state)?;
-            assert!(text.contains("READ ONLY: refresh failed; controls disabled"));
+            assert!(text.contains("[READ ONLY]"));
+            assert!(text.contains("refresh failed"));
             assert!(text.contains(label));
             let Some(read_only) = text.find("READ ONLY") else {
                 return Err(io::Error::other("read-only guard missing"));
@@ -1325,6 +1488,32 @@ mod tests {
                 return Err(io::Error::other("severity label missing"));
             };
             assert!(read_only < severity);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sixty_column_footer_keeps_read_only_and_every_severity_label_visible()
+    -> Result<(), io::Error> {
+        let mut snapshot = snapshot();
+        snapshot.daemon = DaemonConnectivity::Offline;
+        snapshot.read_only_reason = Some(
+            "refresh failed after the daemon returned an invalid projection; controls remain disabled until a valid refresh"
+                .to_owned(),
+        );
+        for feedback in [
+            ActionFeedback::info("selection remains local until connectivity recovers"),
+            ActionFeedback::warning("draft retained because dispatch was rejected"),
+            ActionFeedback::error("durable acceptance is unknown after transport failure"),
+        ] {
+            let label = feedback.level.label();
+            let mut state = WorkspaceState::default();
+            state.set_feedback(feedback);
+            let text = rendered_text(60, 20, &snapshot, &state)?;
+
+            assert!(text.contains("[READ ONLY]"));
+            assert!(text.contains(label));
+            assert!(text.contains("refresh failed"));
         }
         Ok(())
     }
@@ -1518,7 +1707,7 @@ mod tests {
         assert!(!narrow.contains("TASK GRAPH"));
 
         let compact = rendered_text(59, 20, &snapshot(), &WorkspaceState::default())?;
-        assert!(compact.contains("terminal 59x20; minimum interactive size is 60x8"));
+        assert!(compact.contains("terminal 59x20; required 60x8"));
         assert!(!compact.contains("Message or /command"));
         Ok(())
     }
@@ -1539,7 +1728,7 @@ mod tests {
             .collect();
         snapshot.has_older_messages = true;
         let text = rendered_text(160, 40, &snapshot, &WorkspaceState::default())?;
-        assert!(text.contains("more loaded messages above"));
+        assert!(text.contains("earlier loaded content is outside this visible tail"));
         assert!(text.contains("older durable messages are outside this loaded window"));
         assert!(text.contains("message content 1000"));
         assert!(!text.contains("message content 1 "));
@@ -1570,13 +1759,103 @@ mod tests {
             snapshot.has_older_messages = durable_older;
 
             let text = rendered_text(160, 40, &snapshot, &WorkspaceState::default())?;
-            assert_eq!(text.contains("more loaded messages above"), loaded_copy);
+            assert_eq!(
+                text.contains("earlier loaded content is outside this visible tail"),
+                loaded_copy
+            );
             assert_eq!(
                 text.contains("older durable messages are outside this loaded window"),
                 durable_copy
             );
             assert!(!text.contains("scroll to load"));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn conversation_default_view_is_a_width_aware_newest_loaded_tail() -> Result<(), io::Error> {
+        for (width, height) in [(60, 8), (60, 20), (80, 24), (110, 30)] {
+            let mut snapshot = snapshot();
+            snapshot.messages = (1..=20)
+                .map(|ordinal| TimelineEntry {
+                    ordinal,
+                    message_id: format!("message-{ordinal}"),
+                    role: "agent".to_owned(),
+                    kind: "agent_message".to_owned(),
+                    state: "final".to_owned(),
+                    content: if ordinal == 20 {
+                        format!(
+                            "{} NEWEST-CONVERSATION-MARKER",
+                            "wrapped newest content ".repeat(30)
+                        )
+                    } else {
+                        format!("{} older-{ordinal}", "wrapped older content ".repeat(12))
+                    },
+                    ..TimelineEntry::default()
+                })
+                .collect();
+            snapshot.has_older_messages = true;
+
+            let text = rendered_text(width, height, &snapshot, &WorkspaceState::default())?;
+            assert!(
+                text.contains("newest loaded tail"),
+                "missing tail label at {width}x{height}"
+            );
+            assert!(
+                text.contains("NEWEST-CONVERSATION-MARKER"),
+                "newest conversation entry hidden at {width}x{height}"
+            );
+            if height > 8 {
+                assert!(text.contains("older durable messages"));
+                assert!(text.contains("loaded"));
+                assert!(text.contains("window"));
+                assert!(text.contains("earlier loaded content"));
+                assert!(text.contains("visible tail"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn conversation_message_navigation_moves_the_tail_by_message_identity() -> Result<(), io::Error>
+    {
+        let mut snapshot = snapshot();
+        snapshot.messages = (1..=3)
+            .map(|ordinal| TimelineEntry {
+                ordinal,
+                message_id: format!("message-{ordinal}"),
+                role: "agent".to_owned(),
+                kind: "agent_message".to_owned(),
+                state: "final".to_owned(),
+                content: format!(
+                    "{} NAVIGATION-MARKER-{ordinal}",
+                    "long navigable message ".repeat(30)
+                ),
+                ..TimelineEntry::default()
+            })
+            .collect();
+        let mut state = WorkspaceState::default();
+        state.set_focus(FocusPane::Conversation);
+
+        let newest = rendered_text(60, 20, &snapshot, &state)?;
+        assert!(newest.contains("NAVIGATION-MARKER-3"));
+        state.handle_key(
+            KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+            &snapshot,
+            Rect::new(0, 0, 60, 20),
+        );
+        let older = rendered_text(60, 20, &snapshot, &state)?;
+        assert!(older.contains("older loaded view; Down returns toward newest"));
+        assert!(older.contains("NAVIGATION-MARKER-2"));
+        assert!(!older.contains("NAVIGATION-MARKER-3"));
+
+        state.handle_key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &snapshot,
+            Rect::new(0, 0, 60, 20),
+        );
+        let returned = rendered_text(60, 20, &snapshot, &state)?;
+        assert!(returned.contains("NAVIGATION-MARKER-3"));
         Ok(())
     }
 
@@ -1604,10 +1883,59 @@ mod tests {
 
         let text = rendered_text(110, 30, &snapshot, &state)?;
         assert!(text.contains("LOADED LOG"));
-        assert!(text.contains("earlier loaded messages are omitted from this view"));
+        assert!(text.contains("earlier loaded messages are omitted from this log tail"));
         assert!(text.contains("older durable messages are outside this loaded window"));
         assert!(!text.contains("FULL LOG"));
         assert!(!text.contains("scroll to load"));
+        Ok(())
+    }
+
+    #[test]
+    fn loaded_log_default_view_keeps_the_newest_wrapped_entry_visible() -> Result<(), io::Error> {
+        for (width, height) in [(60, 8), (60, 20), (80, 24), (110, 30)] {
+            let mut snapshot = snapshot();
+            snapshot.messages = (1..=130)
+                .map(|ordinal| TimelineEntry {
+                    ordinal,
+                    message_id: format!("message-{ordinal}"),
+                    role: "agent".to_owned(),
+                    kind: "agent_message".to_owned(),
+                    state: "final".to_owned(),
+                    content: if ordinal == 130 {
+                        format!(
+                            "{} NEWEST-LOADED-LOG-MARKER",
+                            "wrapped log tail ".repeat(30)
+                        )
+                    } else {
+                        format!("{} log-{ordinal}", "wrapped log entry ".repeat(8))
+                    },
+                    ..TimelineEntry::default()
+                })
+                .collect();
+            snapshot.has_older_messages = true;
+            let mut state = WorkspaceState::default();
+            state.handle_key(
+                KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL),
+                &snapshot,
+                Rect::new(0, 0, width, height),
+            );
+
+            let text = rendered_text(width, height, &snapshot, &state)?;
+            assert!(text.contains("LOADED LOG"));
+            assert!(text.contains("newest loaded log tail"));
+            assert!(
+                text.contains("NEWEST-LOADED-LOG-MARKER"),
+                "newest Loaded Log entry hidden at {width}x{height}"
+            );
+            assert!(text.contains("earlier loaded messages"));
+            assert!(text.contains("log tail"));
+            if height > 8 {
+                assert!(text.contains("older durable messages"));
+                assert!(text.contains("loaded window"));
+                assert!(text.contains("earlier loaded content"));
+                assert!(text.contains("visible tail"));
+            }
+        }
         Ok(())
     }
 

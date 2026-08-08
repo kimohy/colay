@@ -88,22 +88,24 @@ The wide layout has three panes; medium terminals hide the inspector, narrow
 terminals show one selected primary view, and terminals smaller than `60x8` show
 read-only compact status with the actual missing dimension. Focus starts in the
 Composer, so normal text, `/`, `?`, and `q` can be typed immediately. Use
-Left/Right/Home/End plus Backspace/Delete to edit by Unicode grapheme. Bracketed
-paste is normalized to one safe line, bounded to 4,096 UTF-8 bytes, and never
-submits by itself. Outside the Composer, `/` opens commands, `?` or `F1` opens
-help, and `q` exits. `Ctrl+C` exits immediately only with an empty draft; a
-non-empty draft requires a second consecutive `Ctrl+C`.
+Left/Right/Home/End plus Backspace/Delete to edit by Unicode grapheme. Paste-event
+routing and bracketed-paste terminal lifecycle are deferred; this slice makes no
+paste-safety guarantee. Outside the Composer, `/` opens commands, `?` or `F1`
+opens help, and `q` exits. `Ctrl+C` exits immediately only with an empty draft;
+a non-empty draft requires a second consecutive `Ctrl+C`.
 
 Use `Tab`/`Shift+Tab` to traverse panes, `Ctrl+P` or `/tasks` to switch tasks,
 `Ctrl+O` for the overview, `Ctrl+L` for the Loaded Log, and `Ctrl+T` to change the
-Composer target. Arrow keys, `j`/`k`, PageUp/PageDown, and Home/End navigate
-pickers and exact review documents. Selecting a task never silently retargets
-the Composer. `/cancel` opens a confirmation for the exact selected task; only a
-subsequent unmodified `y` cancels, while `n` or Esc closes it. `/admin` opens the
-preserved five-panel administration dashboard and returns to chat without losing
-the explicit target. The Loaded Log renders at most 100 messages from the current
-loaded projection; it does not paginate older durable history and labels that
-limit explicitly.
+Composer target. Arrow keys plus `j`/`k` navigate task and picker selection;
+exact review documents use arrow keys, PageUp/PageDown, Home, and End. Selecting
+a task never silently retargets the Composer. `/cancel` opens a confirmation for
+the exact selected task; only a subsequent unmodified `y` cancels, while `n` or
+Esc closes it. `/admin` opens the preserved five-panel administration dashboard
+and returns to chat without losing the explicit target. The Loaded Log renders
+at most 100 messages from the current loaded projection and anchors its visible
+content to the newest wrapped tail. Separate notices identify local visual
+clipping, the in-memory cap, and older durable history; no notice promises
+load-on-scroll pagination.
 
 `colay daemon start` is idempotent while its user-global owner lease is healthy; one process serves
 all registered workspaces in that native OS user environment.

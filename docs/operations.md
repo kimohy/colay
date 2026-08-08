@@ -100,11 +100,9 @@ compact (<60 columns or <8 rows): exact dimensions/status, no mutation
 default focus          Composer; printable / ? q are text
 Left/Right/Home/End    move the Composer caret by Unicode grapheme
 Backspace/Delete       edit around the grapheme caret
-bracketed paste        normalize to one line; never submit; 4,096-byte limit
 Tab / Shift+Tab        traverse visible panes
-arrows, j/k            move task/picker/review selection
-PageUp/PageDown        move picker/review by a page
-Home/End               first/last picker row or review boundary
+arrows, j/k            move task/picker selection
+review navigation      arrows, PageUp/PageDown, Home/End
 Ctrl+P, /tasks         task switcher
 Ctrl+O                 overview
 Ctrl+L                 Loaded Log (current loaded window only)
@@ -122,6 +120,9 @@ q                      exit outside Composer; text inside Composer
 /admin                 five-panel administration compatibility view
 ```
 
+Paste-event routing and bracketed-paste terminal lifecycle are deferred; this
+slice makes no paste-safety guarantee.
+
 Exact plan and integration reviews use Up/Down, PageUp/PageDown, Home, and End.
 When content does not fit, approval remains locked until the visible end has been
 reached; resize or authoritative-content changes relock the review. Cancel is
@@ -130,10 +131,13 @@ unmodified `y` confirms only while that identity and the complete action remain
 visible and writable, and `n` or Esc closes without cancelling.
 
 `Ctrl+L` opens **Loaded Log**, which renders at most 100 messages from the
-snapshot already loaded in memory. `more loaded messages above` means the local
-view clipped part of that snapshot. `older durable messages are outside this
-loaded window` means the daemon reports earlier durable history that this TUI
-does not paginate yet. Neither phrase promises a load-on-scroll operation.
+snapshot already loaded in memory and anchors the visible content to the newest
+wrapped tail. `earlier loaded messages are omitted from this log tail` identifies
+the 100-message in-memory cap. `earlier loaded content is outside this visible
+tail` identifies local visual clipping after wrapping. `older durable messages
+are outside this loaded window` means the daemon reports earlier durable history
+that this TUI does not paginate yet. None of these notices promises a
+load-on-scroll operation.
 
 Task selection never changes the composer target. `@task-<id>` is a one-message
 override that atomically records an ordered instruction for that graph task.
