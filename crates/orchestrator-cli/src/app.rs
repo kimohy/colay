@@ -7502,9 +7502,11 @@ mod tests {
         fs, future,
         path::{Path, PathBuf},
         str::FromStr as _,
-        sync::Arc,
         time::Duration,
     };
+
+    #[cfg(feature = "test-fixtures")]
+    use std::sync::Arc;
 
     use crate::args::{EffortName, ProfileName, ProviderName};
     use anyhow::{Context as _, Result};
@@ -7532,11 +7534,13 @@ mod tests {
         acquire_worker_lease, append_live_doctor_checks, audit_worker_event,
         block_for_unconfirmed_termination, initialize, legacy_dashboard_request,
         live_legacy_import_check, load_config_runtime, mixed_git_checkout_warning,
-        next_run_command_poll_interval, provider_adapter, provider_command_spec,
-        reset_model_profile, rollback_resolution_context, run_with_coordinator_renewal, run_worker,
-        select_legacy_task, set_model_profile, set_provider_enabled, task_scoped_dashboard_value,
+        next_run_command_poll_interval, provider_command_spec, reset_model_profile,
+        rollback_resolution_context, run_with_coordinator_renewal, select_legacy_task,
+        set_model_profile, set_provider_enabled, task_scoped_dashboard_value,
         trusted_rollback_steps, worker_started_payload,
     };
+    #[cfg(feature = "test-fixtures")]
+    use super::{provider_adapter, run_worker};
 
     #[test]
     fn legacy_dashboard_request_uses_chat_selection_instead_of_original_selector() {
@@ -8136,6 +8140,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "test-fixtures")]
     fn attempt_completion(
         database_path: &Path,
         database: &WorkspaceDatabase<'_>,
