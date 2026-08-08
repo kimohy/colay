@@ -801,7 +801,11 @@ mod tests {
                     key: format!("node-key-marker-{number:02}"),
                     title: format!("node-title-marker-{number:02}"),
                     objective: format!("node-objective-marker-{number:02}-unique"),
-                    dependencies: vec![format!("node-dependency-marker-{number:02}-unique")],
+                    dependencies: if number == 1 {
+                        Vec::new()
+                    } else {
+                        vec![format!("node-key-marker-{:02}", number - 1)]
+                    },
                     constraints: vec![
                         format!("node-constraint-alpha-marker-{number:02}"),
                         format!("node-constraint-omega-marker-{number:02}"),
@@ -896,6 +900,52 @@ mod tests {
             }
         }
         Err(io::Error::other("review did not reach its final scroll"))
+    }
+
+    fn assert_reachable_at_size(
+        corpus: &str,
+        expected: &str,
+        width: u16,
+        height: u16,
+        field_kind: &str,
+    ) {
+        assert!(
+            corpus.contains(expected),
+            "missing reachable {field_kind} `{expected}` at {width}x{height}"
+        );
+    }
+
+    fn assert_dependency_reachable(
+        corpus: &str,
+        index: usize,
+        number: usize,
+        width: u16,
+        height: u16,
+    ) {
+        let dependency_count = usize::from(number > 1);
+        let dependency_length = format!("nodes[{index}].dependencies.len: {dependency_count}");
+        assert_reachable_at_size(
+            corpus,
+            &dependency_length,
+            width,
+            height,
+            "dependency boundary",
+        );
+        if number == 1 {
+            assert!(!corpus.contains("nodes[0].dependencies[0]"));
+            return;
+        }
+        let dependency = format!(
+            "nodes[{index}].dependencies[0] [18]: node-key-marker-{:02}",
+            number - 1
+        );
+        assert_reachable_at_size(
+            corpus,
+            &dependency,
+            width,
+            height,
+            "path-qualified dependency",
+        );
     }
 
     #[test]
@@ -1109,6 +1159,7 @@ mod tests {
     fn every_long_plan_field_is_reachable_by_scrolling_at_supported_sizes() -> Result<(), io::Error>
     {
         let snapshot = long_plan_snapshot();
+        assert_eq!(snapshot.validate(), Ok(()));
         for (width, height) in [(60, 20), (80, 24), (110, 30)] {
             let mut state = WorkspaceState::default();
             open_approval(&mut state, &snapshot, width, height);
@@ -1142,10 +1193,7 @@ mod tests {
                 "repository_wide_write_scope: false",
                 "repository_wide_write_scope: true",
             ] {
-                assert!(
-                    corpus.contains(expected),
-                    "missing reachable plan field `{expected}` at {width}x{height}"
-                );
+                assert_reachable_at_size(&corpus, expected, width, height, "plan field");
             }
             for number in 1..=8 {
                 let index = number - 1;
@@ -1156,9 +1204,6 @@ mod tests {
                     format!("node-title-marker-{number:02}"),
                     format!("nodes[{index}].objective"),
                     format!("node-objective-marker-{number:02}-unique"),
-                    format!("nodes[{index}].dependencies.len: 1"),
-                    format!("nodes[{index}].dependencies[0]"),
-                    format!("node-dependency-marker-{number:02}-unique"),
                     format!("nodes[{index}].constraints.len: 2"),
                     format!("nodes[{index}].constraints[0]"),
                     format!("nodes[{index}].constraints[1]"),
@@ -1184,11 +1229,9 @@ mod tests {
                     format!("nodes[{index}].parallel_safety"),
                     format!("node-parallel-safety-marker-{number:02}"),
                 ] {
-                    assert!(
-                        corpus.contains(&expected),
-                        "missing reachable plan node field `{expected}` at {width}x{height}"
-                    );
+                    assert_reachable_at_size(&corpus, &expected, width, height, "plan node field");
                 }
+                assert_dependency_reachable(&corpus, index, number, width, height);
             }
         }
         Ok(())
@@ -1340,6 +1383,7 @@ mod tests {
                 "cancel appeared ready at {width}x{height}"
             );
             assert!(too_small.contains("resize"));
+            assert!(too_small.contains("n/Esc close without cancelling"));
             assert!(!too_small.contains("[READY] y cancel exact task"));
         }
 

@@ -368,6 +368,9 @@ impl WorkspaceState {
         self.quit_armed = false;
 
         let layout_mode = compute_layout(area, self.primary_view()).mode;
+        if let Some(effect) = self.handle_too_small_cancel_close(key, layout_mode) {
+            return effect;
+        }
         if layout_mode == LayoutMode::TooSmall {
             return if matches!(key.code, KeyCode::Char('q') | KeyCode::Esc) {
                 dispatch(WorkspaceAction::Quit, false)
@@ -445,6 +448,24 @@ impl WorkspaceState {
             }
             _ => UiEffect::None,
         }
+    }
+
+    fn handle_too_small_cancel_close(
+        &mut self,
+        key: KeyEvent,
+        layout_mode: LayoutMode,
+    ) -> Option<UiEffect> {
+        if layout_mode != LayoutMode::TooSmall
+            || !matches!(self.overlay, Some(Overlay::CancelConfirmation { .. }))
+            || !matches!(key.code, KeyCode::Char('n' | 'N') | KeyCode::Esc)
+        {
+            return None;
+        }
+        if key.kind == KeyEventKind::Press && key.modifiers.is_empty() {
+            self.overlay = None;
+            return Some(UiEffect::Redraw);
+        }
+        Some(UiEffect::None)
     }
 
     pub fn handle_paste(&mut self, value: &str) -> UiEffect {
@@ -2136,6 +2157,100 @@ mod tests {
                     task_id: "task-02".to_owned(),
                     intent: TaskControlIntent::Cancel,
                 })
+            );
+        }
+    }
+
+    #[test]
+    fn too_small_cancel_n_and_escape_close_only_the_modal_and_preserve_the_draft() {
+        let snapshot = snapshot();
+        for blocked_area in [area(59, 24), area(60, 7)] {
+            for close_code in [KeyCode::Char('n'), KeyCode::Esc] {
+                let mut state = WorkspaceState::default();
+                state.select_task(Some("task-02".to_owned()));
+                state.set_composer("/cancel");
+                assert_eq!(
+                    state.handle_key(key(KeyCode::Enter), &snapshot, area(80, 24)),
+                    UiEffect::Redraw
+                );
+
+                assert_eq!(
+                    state.handle_key(key(close_code), &snapshot, blocked_area),
+                    UiEffect::Redraw
+                );
+                assert_eq!(state.overlay(), None);
+                assert_eq!(state.composer(), "/cancel");
+            }
+        }
+    }
+
+    #[test]
+    fn too_small_cancel_modified_or_non_press_close_keys_never_close_or_quit() {
+        let snapshot = snapshot();
+        let ignored_close_events = [
+            KeyEvent::new_with_kind(KeyCode::Char('n'), KeyModifiers::NONE, KeyEventKind::Repeat),
+            KeyEvent::new_with_kind(
+                KeyCode::Char('n'),
+                KeyModifiers::NONE,
+                KeyEventKind::Release,
+            ),
+            KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT),
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::ALT),
+            KeyEvent::new_with_kind(KeyCode::Esc, KeyModifiers::NONE, KeyEventKind::Repeat),
+            KeyEvent::new_with_kind(KeyCode::Esc, KeyModifiers::NONE, KeyEventKind::Release),
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::SHIFT),
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::ALT),
+        ];
+        for blocked_area in [area(59, 24), area(60, 7)] {
+            for ignored_event in ignored_close_events {
+                let mut state = WorkspaceState::default();
+                state.select_task(Some("task-02".to_owned()));
+                state.set_composer("/cancel");
+                state.handle_key(key(KeyCode::Enter), &snapshot, area(80, 24));
+
+                assert!(!matches!(
+                    state.handle_key(ignored_event, &snapshot, blocked_area),
+                    UiEffect::Dispatch(_)
+                ));
+                assert_eq!(
+                    state.overlay(),
+                    Some(&Overlay::CancelConfirmation {
+                        task_id: "task-02".to_owned(),
+                    })
+                );
+                assert_eq!(state.composer(), "/cancel");
+            }
+        }
+    }
+
+    #[test]
+    fn too_small_cancel_keeps_explicit_q_and_ctrl_c_quit_semantics() {
+        let snapshot = snapshot();
+        for blocked_area in [area(59, 24), area(60, 7)] {
+            let mut q_state = WorkspaceState::default();
+            q_state.select_task(Some("task-02".to_owned()));
+            q_state.set_composer("/cancel");
+            q_state.handle_key(key(KeyCode::Enter), &snapshot, area(80, 24));
+            assert_eq!(
+                q_state.handle_key(key(KeyCode::Char('q')), &snapshot, blocked_area),
+                expected_dispatch(WorkspaceAction::Quit)
+            );
+
+            let mut ctrl_c_state = WorkspaceState::default();
+            ctrl_c_state.select_task(Some("task-02".to_owned()));
+            ctrl_c_state.set_composer("/cancel");
+            ctrl_c_state.handle_key(key(KeyCode::Enter), &snapshot, area(80, 24));
+            let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+            assert!(matches!(
+                ctrl_c_state.handle_key(ctrl_c, &snapshot, blocked_area),
+                UiEffect::Feedback(_)
+            ));
+            assert_eq!(ctrl_c_state.composer(), "/cancel");
+            assert_eq!(
+                ctrl_c_state.handle_key(ctrl_c, &snapshot, blocked_area),
+                expected_dispatch(WorkspaceAction::Quit)
             );
         }
     }
