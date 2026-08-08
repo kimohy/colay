@@ -23,9 +23,9 @@ use orchestrator_state::{
 };
 use orchestrator_tui::chat::{
     ActionFeedback, AttentionItem, AttentionSeverity, ComposerTarget, DaemonConnectivity,
-    DriverError, IntegrationApprovalCard, IntegrationSourceSummary, PlanApprovalCard,
-    PlanNodeSummary, TaskControlIntent, TaskInspector, TaskSummary, TimelineEntry, WorkspaceAction,
-    WorkspaceCursor, WorkspaceDriver, WorkspaceSnapshot,
+    DispatchOutcome, DriverError, IntegrationApprovalCard, IntegrationSourceSummary,
+    PlanApprovalCard, PlanNodeSummary, TaskControlIntent, TaskInspector, TaskSummary,
+    TimelineEntry, WorkspaceAction, WorkspaceCursor, WorkspaceDriver, WorkspaceSnapshot,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -174,18 +174,22 @@ impl SqliteWorkspaceDriver {
         &self,
         target: ComposerTarget,
         content: &str,
-    ) -> Result<ActionFeedback, DriverError> {
+    ) -> Result<DispatchOutcome, DriverError> {
         if !self.online()? {
-            return Err(DriverError::new(
+            return Ok(DispatchOutcome::Rejected(ActionFeedback::warning(
                 "daemon is offline or stale; message submission is read-only",
-            ));
+            )));
         }
         let task_id = match target {
             ComposerTarget::Orchestrator => None,
-            ComposerTarget::Task(task_id) => Some(
-                TaskId::from_str(&task_id)
-                    .map_err(|error| DriverError::new(format!("invalid task target: {error}")))?,
-            ),
+            ComposerTarget::Task(task_id) => match TaskId::from_str(&task_id) {
+                Ok(task_id) => Some(task_id),
+                Err(error) => {
+                    return Ok(DispatchOutcome::Rejected(ActionFeedback::error(format!(
+                        "invalid task target: {error}"
+                    ))));
+                }
+            },
             ComposerTarget::AllRunning => {
                 let task_ids = if self.client.is_some() {
                     let data = self.request_ipc(
@@ -212,23 +216,23 @@ impl SqliteWorkspaceDriver {
                         .map_err(driver_error)?
                 };
                 if task_ids.is_empty() {
-                    return Ok(ActionFeedback::unavailable(
+                    return Ok(DispatchOutcome::Rejected(ActionFeedback::unavailable(
                         "broadcast messaging: no running graph tasks",
-                    ));
+                    )));
                 }
                 for task_id in &task_ids {
                     self.enqueue_message(Some(*task_id), content)?;
                 }
-                return Ok(ActionFeedback::info(format!(
+                return Ok(DispatchOutcome::Accepted(ActionFeedback::info(format!(
                     "instruction queued for {} running tasks",
                     task_ids.len()
-                )));
+                ))));
             }
         };
         self.enqueue_message(task_id, content)?;
-        Ok(ActionFeedback::info(
+        Ok(DispatchOutcome::Accepted(ActionFeedback::info(
             "message accepted by repository daemon",
-        ))
+        )))
     }
 
     fn enqueue_message(&self, task_id: Option<TaskId>, content: &str) -> Result<(), DriverError> {
@@ -262,30 +266,49 @@ impl SqliteWorkspaceDriver {
         &self,
         task_id: &str,
         intent: TaskControlIntent,
-    ) -> Result<ActionFeedback, DriverError> {
+    ) -> Result<DispatchOutcome, DriverError> {
         if !self.online()? {
-            return Err(DriverError::new(
+            return Ok(DispatchOutcome::Rejected(ActionFeedback::warning(
                 "daemon is offline or stale; task controls are read-only",
-            ));
+            )));
         }
-        let task_id = TaskId::from_str(task_id)
-            .map_err(|error| DriverError::new(format!("invalid task ID: {error}")))?;
+        let task_id = match TaskId::from_str(task_id) {
+            Ok(task_id) => task_id,
+            Err(error) => {
+                return Ok(DispatchOutcome::Rejected(ActionFeedback::error(format!(
+                    "invalid task ID: {error}"
+                ))));
+            }
+        };
         let (action, payload) = match intent {
             TaskControlIntent::Pause => (StateControlAction::Pause, json!({})),
             TaskControlIntent::Resume => (StateControlAction::Resume, json!({})),
             TaskControlIntent::Cancel => (StateControlAction::Cancel, json!({})),
             TaskControlIntent::Handover { provider } => {
-                let provider = ProviderId::from_str(&provider).map_err(|error| {
-                    DriverError::new(format!("invalid handover provider: {error}"))
-                })?;
+                let provider = match ProviderId::from_str(&provider) {
+                    Ok(provider) => provider,
+                    Err(error) => {
+                        return Ok(DispatchOutcome::Rejected(ActionFeedback::error(format!(
+                            "invalid handover provider: {error}"
+                        ))));
+                    }
+                };
                 (StateControlAction::Handover, json!({"to": provider}))
             }
-            TaskControlIntent::Retry => return Ok(ActionFeedback::unavailable("retry")),
+            TaskControlIntent::Retry => {
+                return Ok(DispatchOutcome::Rejected(ActionFeedback::unavailable(
+                    "retry",
+                )));
+            }
             TaskControlIntent::Checkpoint => {
-                return Ok(ActionFeedback::unavailable("chat checkpoint control"));
+                return Ok(DispatchOutcome::Rejected(ActionFeedback::unavailable(
+                    "chat checkpoint control",
+                )));
             }
             TaskControlIntent::Provider => {
-                return Ok(ActionFeedback::unavailable("chat provider selection"));
+                return Ok(DispatchOutcome::Rejected(ActionFeedback::unavailable(
+                    "chat provider selection",
+                )));
             }
         };
         if self.client.is_some() {
@@ -298,17 +321,25 @@ impl SqliteWorkspaceDriver {
                 .request_control(task_id, action, payload, "local-tui", Utc::now())
                 .map_err(driver_error)?;
         }
-        Ok(ActionFeedback::info("task control accepted"))
+        Ok(DispatchOutcome::Accepted(ActionFeedback::info(
+            "task control accepted",
+        )))
     }
 
-    fn request_plan(&self, goal_message_id: &str) -> Result<ActionFeedback, DriverError> {
+    fn request_plan(&self, goal_message_id: &str) -> Result<DispatchOutcome, DriverError> {
         if !self.online()? {
-            return Err(DriverError::new(
+            return Ok(DispatchOutcome::Rejected(ActionFeedback::warning(
                 "daemon is offline or stale; planning is read-only",
-            ));
+            )));
         }
-        let goal_message_id = MessageId::from_str(goal_message_id)
-            .map_err(|error| DriverError::new(format!("invalid goal message ID: {error}")))?;
+        let goal_message_id = match MessageId::from_str(goal_message_id) {
+            Ok(goal_message_id) => goal_message_id,
+            Err(error) => {
+                return Ok(DispatchOutcome::Rejected(ActionFeedback::error(format!(
+                    "invalid goal message ID: {error}"
+                ))));
+            }
+        };
         let command_id = ClientCommandId::new();
         let command = ClientCommand {
             command_id,
@@ -326,7 +357,9 @@ impl SqliteWorkspaceDriver {
             outcome: None,
         };
         self.submit_command(&command)?;
-        Ok(ActionFeedback::info("task graph planning requested"))
+        Ok(DispatchOutcome::Accepted(ActionFeedback::info(
+            "task graph planning requested",
+        )))
     }
 
     fn approve_graph(
@@ -334,14 +367,20 @@ impl SqliteWorkspaceDriver {
         revision_id: &str,
         proposal_hash: &str,
         approved_by: &str,
-    ) -> Result<ActionFeedback, DriverError> {
+    ) -> Result<DispatchOutcome, DriverError> {
         if !self.online()? {
-            return Err(DriverError::new(
+            return Ok(DispatchOutcome::Rejected(ActionFeedback::warning(
                 "daemon is offline or stale; graph approval is read-only",
-            ));
+            )));
         }
-        let revision_id = GraphRevisionId::from_str(revision_id)
-            .map_err(|error| DriverError::new(format!("invalid graph revision ID: {error}")))?;
+        let revision_id = match GraphRevisionId::from_str(revision_id) {
+            Ok(revision_id) => revision_id,
+            Err(error) => {
+                return Ok(DispatchOutcome::Rejected(ActionFeedback::error(format!(
+                    "invalid graph revision ID: {error}"
+                ))));
+            }
+        };
         let revision = if self.client.is_some() {
             let data = self.request_ipc(
                 "workspace.graph.revision",
@@ -349,21 +388,29 @@ impl SqliteWorkspaceDriver {
             )?;
             serde_json::from_value(data["revision"].clone()).map_err(driver_error)?
         } else {
-            self.workspace()?
+            let revision = self
+                .workspace()?
                 .load_graph_revision(revision_id)
-                .map_err(driver_error)?
-                .ok_or_else(|| DriverError::new("graph revision no longer exists"))?
+                .map_err(driver_error)?;
+            let Some(revision) = revision else {
+                return Ok(DispatchOutcome::Rejected(ActionFeedback::warning(
+                    "graph revision no longer exists",
+                )));
+            };
+            revision
         };
         if revision.proposal_hash.as_deref() != Some(proposal_hash) {
-            return Err(DriverError::new(
+            return Ok(DispatchOutcome::Rejected(ActionFeedback::warning(
                 "approval card proposal hash is stale; refresh the workspace",
-            ));
+            )));
         }
         let validation = serde_json::from_value::<GraphValidationSummary>(revision.validation)
             .map_err(driver_error)?;
-        let authority = validation.authority.ok_or_else(|| {
-            DriverError::new("graph has no sealed requirement and repository validation authority")
-        })?;
+        let Some(authority) = validation.authority else {
+            return Ok(DispatchOutcome::Rejected(ActionFeedback::warning(
+                "graph has no sealed requirement and repository validation authority",
+            )));
+        };
         let payload = ApproveGraphCommandPayload {
             revision_id,
             requirement_revision_id: authority.requirement_revision_id,
@@ -372,9 +419,11 @@ impl SqliteWorkspaceDriver {
             proposal_hash: proposal_hash.to_owned(),
             approved_by: approved_by.to_owned(),
         };
-        payload
-            .validate()
-            .map_err(|error| DriverError::new(error.to_string()))?;
+        if let Err(error) = payload.validate() {
+            return Ok(DispatchOutcome::Rejected(ActionFeedback::error(
+                error.to_string(),
+            )));
+        }
         let command_id = ClientCommandId::new();
         let command = ClientCommand {
             command_id,
@@ -394,14 +443,16 @@ impl SqliteWorkspaceDriver {
             outcome: None,
         };
         self.submit_command(&command)?;
-        Ok(ActionFeedback::info("exact task graph approval accepted"))
+        Ok(DispatchOutcome::Accepted(ActionFeedback::info(
+            "exact task graph approval accepted",
+        )))
     }
 
-    fn request_integration(&self) -> Result<ActionFeedback, DriverError> {
+    fn request_integration(&self) -> Result<DispatchOutcome, DriverError> {
         if !self.online()? {
-            return Err(DriverError::new(
+            return Ok(DispatchOutcome::Rejected(ActionFeedback::warning(
                 "daemon is offline or stale; integration preview is read-only",
-            ));
+            )));
         }
         self.submit_integration_command(
             ClientCommandAction::RequestIntegration,
@@ -409,7 +460,9 @@ impl SqliteWorkspaceDriver {
             format!("chat-integration-preview-{}", ClientCommandId::new()),
             "local-tui",
         )?;
-        Ok(ActionFeedback::info("exact integration preview requested"))
+        Ok(DispatchOutcome::Accepted(ActionFeedback::info(
+            "exact integration preview requested",
+        )))
     }
 
     fn approve_integration(
@@ -417,22 +470,30 @@ impl SqliteWorkspaceDriver {
         batch_id: &str,
         preview_hash: &str,
         approved_by: &str,
-    ) -> Result<ActionFeedback, DriverError> {
+    ) -> Result<DispatchOutcome, DriverError> {
         if !self.online()? {
-            return Err(DriverError::new(
+            return Ok(DispatchOutcome::Rejected(ActionFeedback::warning(
                 "daemon is offline or stale; integration approval is read-only",
-            ));
+            )));
         }
+        let batch_id = match IntegrationBatchId::from_str(batch_id) {
+            Ok(batch_id) => batch_id,
+            Err(error) => {
+                return Ok(DispatchOutcome::Rejected(ActionFeedback::error(format!(
+                    "invalid integration batch ID: {error}"
+                ))));
+            }
+        };
         let payload = ApproveIntegrationCommandPayload {
-            batch_id: IntegrationBatchId::from_str(batch_id).map_err(|error| {
-                DriverError::new(format!("invalid integration batch ID: {error}"))
-            })?,
+            batch_id,
             preview_hash: preview_hash.to_owned(),
             approved_by: approved_by.to_owned(),
         };
-        payload
-            .validate()
-            .map_err(|error| DriverError::new(error.to_string()))?;
+        if let Err(error) = payload.validate() {
+            return Ok(DispatchOutcome::Rejected(ActionFeedback::error(
+                error.to_string(),
+            )));
+        }
         self.submit_integration_command(
             ClientCommandAction::ApproveIntegration,
             serde_json::to_value(&payload).map_err(driver_error)?,
@@ -442,31 +503,35 @@ impl SqliteWorkspaceDriver {
             ),
             approved_by,
         )?;
-        Ok(ActionFeedback::info(
+        Ok(DispatchOutcome::Accepted(ActionFeedback::info(
             "exact integration preview approval accepted",
-        ))
+        )))
     }
 
-    fn create_resolution_task(&self, batch_id: &str) -> Result<ActionFeedback, DriverError> {
+    fn create_resolution_task(&self, batch_id: &str) -> Result<DispatchOutcome, DriverError> {
         if !self.online()? {
-            return Err(DriverError::new(
+            return Ok(DispatchOutcome::Rejected(ActionFeedback::warning(
                 "daemon is offline or stale; resolution task creation is read-only",
-            ));
+            )));
         }
-        let payload = CreateResolutionTaskCommandPayload {
-            batch_id: IntegrationBatchId::from_str(batch_id).map_err(|error| {
-                DriverError::new(format!("invalid integration batch ID: {error}"))
-            })?,
+        let batch_id = match IntegrationBatchId::from_str(batch_id) {
+            Ok(batch_id) => batch_id,
+            Err(error) => {
+                return Ok(DispatchOutcome::Rejected(ActionFeedback::error(format!(
+                    "invalid integration batch ID: {error}"
+                ))));
+            }
         };
+        let payload = CreateResolutionTaskCommandPayload { batch_id };
         self.submit_integration_command(
             ClientCommandAction::CreateResolutionTask,
             serde_json::to_value(&payload).map_err(driver_error)?,
             format!("chat-integration-resolve-{}", payload.batch_id),
             "local-tui",
         )?;
-        Ok(ActionFeedback::info(
+        Ok(DispatchOutcome::Accepted(ActionFeedback::info(
             "integration resolution task requested",
-        ))
+        )))
     }
 
     fn submit_integration_command(
@@ -586,7 +651,7 @@ impl WorkspaceDriver for SqliteWorkspaceDriver {
         Ok(snapshot)
     }
 
-    fn dispatch(&mut self, action: WorkspaceAction) -> Result<ActionFeedback, DriverError> {
+    fn dispatch(&mut self, action: WorkspaceAction) -> Result<DispatchOutcome, DriverError> {
         match action {
             WorkspaceAction::SubmitMessage { target, content } => {
                 self.submit_message(target, &content)
@@ -609,10 +674,12 @@ impl WorkspaceDriver for SqliteWorkspaceDriver {
             WorkspaceAction::CreateResolutionTask { batch_id } => {
                 self.create_resolution_task(&batch_id)
             }
-            WorkspaceAction::OpenAdministration => {
-                Ok(ActionFeedback::info("opening administration dashboard"))
-            }
-            WorkspaceAction::Quit => Ok(ActionFeedback::info("workspace closed")),
+            WorkspaceAction::OpenAdministration => Ok(DispatchOutcome::Rejected(
+                ActionFeedback::info("administration is handled by the local TUI runtime"),
+            )),
+            WorkspaceAction::Quit => Ok(DispatchOutcome::Rejected(ActionFeedback::info(
+                "quit is handled by the local TUI runtime",
+            ))),
         }
     }
 
@@ -1186,7 +1253,8 @@ mod tests {
         NewGraphAttempt, StoredIntegrationBatch, WorkspaceDatabase, WorkspaceReadRequest,
     };
     use orchestrator_tui::chat::{
-        ComposerTarget, DaemonConnectivity, WorkspaceAction, WorkspaceCursor, WorkspaceDriver,
+        ComposerTarget, DaemonConnectivity, DispatchOutcome, TaskControlIntent, WorkspaceAction,
+        WorkspaceCursor, WorkspaceDriver,
     };
 
     use super::{SqliteWorkspaceDriver, integration_to_card};
@@ -1305,10 +1373,13 @@ mod tests {
         )?;
         let initial = driver.refresh(&WorkspaceCursor::default())?;
         assert_eq!(initial.daemon, DaemonConnectivity::Online);
-        driver.dispatch(WorkspaceAction::SubmitMessage {
-            target: ComposerTarget::Orchestrator,
-            content: "api_key=secret-value".to_owned(),
-        })?;
+        assert!(matches!(
+            driver.dispatch(WorkspaceAction::SubmitMessage {
+                target: ComposerTarget::Orchestrator,
+                content: "api_key=secret-value".to_owned(),
+            })?,
+            DispatchOutcome::Accepted(_)
+        ));
         process_next_client_command(&driver.workspace()?, &adapter, chrono::Utc::now())?;
         let refreshed = driver.refresh(&WorkspaceCursor::default())?;
         assert_eq!(refreshed.messages.len(), 1);
@@ -1322,14 +1393,64 @@ mod tests {
             .release_daemon(instance, chrono::Utc::now())?;
         let offline = driver.refresh(&WorkspaceCursor::default())?;
         assert_eq!(offline.daemon, DaemonConnectivity::Offline);
-        assert!(
-            driver
-                .dispatch(WorkspaceAction::SubmitMessage {
-                    target: ComposerTarget::Orchestrator,
-                    content: "must fail".to_owned(),
-                })
-                .is_err()
-        );
+        assert!(matches!(
+            driver.dispatch(WorkspaceAction::SubmitMessage {
+                target: ComposerTarget::Orchestrator,
+                content: "must fail".to_owned(),
+            })?,
+            DispatchOutcome::Rejected(_)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn dispatch_classifies_durable_unavailable_and_validation_results() -> anyhow::Result<()> {
+        let database = database()?;
+        let workspace = database.legacy_workspace()?;
+        let redactor = Redactor::new(&RedactionConfig::default())?;
+        let adapter = Adapter(redactor.clone());
+        let session_id = create_session(&workspace, &adapter)?;
+        database.acquire_daemon_lease(&DaemonLeaseRequest {
+            instance_id: DaemonInstanceId::new(),
+            pid: 42,
+            started_at: chrono::Utc::now(),
+            ttl: TimeDelta::seconds(30),
+        })?;
+        let mut driver = SqliteWorkspaceDriver::from_database(
+            PathBuf::from("C:/repo"),
+            database,
+            session_id,
+            None,
+            redactor,
+        )?;
+
+        assert!(matches!(
+            driver.dispatch(WorkspaceAction::SubmitMessage {
+                target: ComposerTarget::Orchestrator,
+                content: "durable command".to_owned(),
+            })?,
+            DispatchOutcome::Accepted(_)
+        ));
+        assert!(matches!(
+            driver.dispatch(WorkspaceAction::SubmitMessage {
+                target: ComposerTarget::AllRunning,
+                content: "no recipients".to_owned(),
+            })?,
+            DispatchOutcome::Rejected(_)
+        ));
+        assert!(matches!(
+            driver.dispatch(WorkspaceAction::RequestTaskControl {
+                task_id: TaskId::new().to_string(),
+                intent: TaskControlIntent::Retry,
+            })?,
+            DispatchOutcome::Rejected(_)
+        ));
+        assert!(matches!(
+            driver.dispatch(WorkspaceAction::RequestPlan {
+                goal_message_id: "not-a-message-id".to_owned(),
+            })?,
+            DispatchOutcome::Rejected(_)
+        ));
         Ok(())
     }
 
@@ -1659,15 +1780,14 @@ mod tests {
             assert_eq!(resolution.batch_id, batch_id);
             Ok(())
         })?;
-        assert!(
-            driver
-                .dispatch(WorkspaceAction::ApproveGraph {
-                    revision_id: revision_id.to_string(),
-                    proposal_hash: "not-a-hash".to_owned(),
-                    approved_by: "operator".to_owned(),
-                })
-                .is_err()
-        );
+        assert!(matches!(
+            driver.dispatch(WorkspaceAction::ApproveGraph {
+                revision_id: revision_id.to_string(),
+                proposal_hash: "not-a-hash".to_owned(),
+                approved_by: "operator".to_owned(),
+            })?,
+            DispatchOutcome::Rejected(_)
+        ));
         Ok(())
     }
 

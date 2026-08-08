@@ -366,6 +366,12 @@ pub struct ActionFeedback {
     pub message: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DispatchOutcome {
+    Accepted(ActionFeedback),
+    Rejected(ActionFeedback),
+}
+
 impl ActionFeedback {
     #[must_use]
     pub fn info(message: impl Into<String>) -> Self {

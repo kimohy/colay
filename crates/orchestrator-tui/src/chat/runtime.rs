@@ -5,8 +5,8 @@ use ratatui::{Terminal, backend::Backend, backend::CrosstermBackend, layout::Rec
 use thiserror::Error;
 
 use crate::chat::{
-    ActionFeedback, UiEffect, WorkspaceAction, WorkspaceCursor, WorkspaceSnapshot, WorkspaceState,
-    compute_layout, render_workspace,
+    ActionFeedback, DispatchOutcome, PreparedAction, UiEffect, WorkspaceAction, WorkspaceCursor,
+    WorkspaceSnapshot, WorkspaceState, render_workspace,
 };
 use crate::{CrosstermTerminalControl, TerminalGuard, TuiError};
 
@@ -41,7 +41,7 @@ pub trait WorkspaceDriver {
     /// # Errors
     ///
     /// Returns [`DriverError`] when the action cannot be durably accepted.
-    fn dispatch(&mut self, action: WorkspaceAction) -> Result<ActionFeedback, DriverError>;
+    fn dispatch(&mut self, action: WorkspaceAction) -> Result<DispatchOutcome, DriverError>;
 
     /// Persists navigation state without changing the composer target.
     ///
@@ -155,20 +155,16 @@ where
         if !events.poll(INPUT_POLL_INTERVAL)? {
             continue;
         }
+        let terminal_size = terminal.size()?;
+        let area = Rect::new(0, 0, terminal_size.width, terminal_size.height);
         let Event::Key(key) = events.read()? else {
             continue;
         };
         if key.kind != KeyEventKind::Press && key.kind != KeyEventKind::Repeat {
             continue;
         }
-        let terminal_size = terminal.size()?;
-        let layout_mode = compute_layout(
-            Rect::new(0, 0, terminal_size.width, terminal_size.height),
-            state.primary_view(),
-        )
-        .mode;
         let previous_selection = state.selected_task().map(str::to_owned);
-        let effect = state.handle_key(key, &snapshot, layout_mode);
+        let effect = state.handle_key(key, &snapshot, area);
         if previous_selection.as_deref() != state.selected_task()
             && let Err(error) = driver.selection_changed(state.selected_task())
         {
@@ -177,12 +173,21 @@ where
         match effect {
             UiEffect::None | UiEffect::Redraw => {}
             UiEffect::Feedback(feedback) => state.set_feedback(feedback),
-            UiEffect::Dispatch(WorkspaceAction::Quit) => return Ok(WorkspaceExit::Quit),
-            UiEffect::Dispatch(WorkspaceAction::OpenAdministration) => {
+            UiEffect::Dispatch(PreparedAction {
+                action: WorkspaceAction::Quit,
+                ..
+            }) => return Ok(WorkspaceExit::Quit),
+            UiEffect::Dispatch(PreparedAction {
+                action: WorkspaceAction::OpenAdministration,
+                ..
+            }) => {
                 return Ok(WorkspaceExit::Administration);
             }
-            UiEffect::Dispatch(action) => match driver.dispatch(action) {
-                Ok(feedback) => {
+            UiEffect::Dispatch(prepared) => match driver.dispatch(prepared.action) {
+                Ok(DispatchOutcome::Accepted(feedback)) => {
+                    if prepared.clear_composer_on_success {
+                        state.clear_composer();
+                    }
                     state.set_feedback(feedback);
                     match driver.refresh(&snapshot.cursor) {
                         Ok(refreshed) => {
@@ -198,6 +203,7 @@ where
                         }
                     }
                 }
+                Ok(DispatchOutcome::Rejected(feedback)) => state.set_feedback(feedback),
                 Err(error) => state.set_feedback(ActionFeedback::error(error.to_string())),
             },
         }
@@ -215,8 +221,8 @@ mod tests {
         DriverError, EventSource, WorkspaceDriver, WorkspaceExit, run_loop, run_loop_with_state,
     };
     use crate::chat::{
-        ActionFeedback, ComposerTarget, DaemonConnectivity, WorkspaceAction, WorkspaceCursor,
-        WorkspaceSnapshot, WorkspaceState,
+        ActionFeedback, ComposerTarget, DaemonConnectivity, DispatchOutcome, WorkspaceAction,
+        WorkspaceCursor, WorkspaceSnapshot, WorkspaceState,
     };
 
     struct FakeDriver {
@@ -232,19 +238,38 @@ mod tests {
             Ok(self.snapshot.clone())
         }
 
-        fn dispatch(&mut self, action: WorkspaceAction) -> Result<ActionFeedback, DriverError> {
+        fn dispatch(&mut self, action: WorkspaceAction) -> Result<DispatchOutcome, DriverError> {
             if self.fail_dispatch {
                 self.fail_dispatch = false;
                 return Err(DriverError::new("scripted dispatch failure"));
             }
             self.actions.push(action);
-            Ok(ActionFeedback::info("accepted"))
+            Ok(DispatchOutcome::Accepted(ActionFeedback::info("accepted")))
         }
     }
 
     struct ScriptedEvents {
         events: VecDeque<Event>,
         initial_delay: Option<Duration>,
+    }
+
+    struct ScriptedDispatchDriver {
+        snapshot: WorkspaceSnapshot,
+        outcomes: VecDeque<Result<DispatchOutcome, DriverError>>,
+        actions: Vec<WorkspaceAction>,
+    }
+
+    impl WorkspaceDriver for ScriptedDispatchDriver {
+        fn refresh(&mut self, _cursor: &WorkspaceCursor) -> Result<WorkspaceSnapshot, DriverError> {
+            Ok(self.snapshot.clone())
+        }
+
+        fn dispatch(&mut self, action: WorkspaceAction) -> Result<DispatchOutcome, DriverError> {
+            self.actions.push(action);
+            self.outcomes
+                .pop_front()
+                .ok_or_else(|| DriverError::new("scripted dispatch outcomes exhausted"))?
+        }
     }
 
     impl EventSource for ScriptedEvents {
@@ -288,6 +313,68 @@ mod tests {
             .collect()
     }
 
+    fn submit_then_quit_events() -> ScriptedEvents {
+        ScriptedEvents {
+            events: [
+                key(KeyCode::Enter, KeyModifiers::NONE),
+                key(KeyCode::Tab, KeyModifiers::NONE),
+                key(KeyCode::Char('q'), KeyModifiers::NONE),
+            ]
+            .into_iter()
+            .collect(),
+            initial_delay: None,
+        }
+    }
+
+    #[test]
+    fn composer_clears_only_after_durable_dispatch_acceptance()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut driver = ScriptedDispatchDriver {
+            snapshot: valid_snapshot(),
+            outcomes: [
+                Ok(DispatchOutcome::Rejected(ActionFeedback::warning(
+                    "policy rejected",
+                ))),
+                Err(DriverError::new("storage unavailable")),
+                Ok(DispatchOutcome::Accepted(ActionFeedback::info("accepted"))),
+            ]
+            .into_iter()
+            .collect(),
+            actions: Vec::new(),
+        };
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut state = WorkspaceState::default();
+        state.set_composer("draft survives until accepted");
+
+        run_loop_with_state(
+            &mut driver,
+            &mut terminal,
+            &mut submit_then_quit_events(),
+            &mut state,
+        )?;
+        assert_eq!(state.composer(), "draft survives until accepted");
+
+        state.set_focus(crate::chat::FocusPane::Composer);
+        run_loop_with_state(
+            &mut driver,
+            &mut terminal,
+            &mut submit_then_quit_events(),
+            &mut state,
+        )?;
+        assert_eq!(state.composer(), "draft survives until accepted");
+
+        state.set_focus(crate::chat::FocusPane::Composer);
+        run_loop_with_state(
+            &mut driver,
+            &mut terminal,
+            &mut submit_then_quit_events(),
+            &mut state,
+        )?;
+        assert_eq!(state.composer(), "");
+        assert_eq!(driver.actions.len(), 3);
+        Ok(())
+    }
+
     #[test]
     fn runtime_dispatches_message_and_keeps_loop_alive_until_quit()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -300,8 +387,6 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
         let mut events = ScriptedEvents {
             events: [
-                key(KeyCode::Tab, KeyModifiers::NONE),
-                key(KeyCode::Tab, KeyModifiers::NONE),
                 key(KeyCode::Char('h'), KeyModifiers::NONE),
                 key(KeyCode::Char('i'), KeyModifiers::NONE),
                 key(KeyCode::Enter, KeyModifiers::NONE),
@@ -338,7 +423,7 @@ mod tests {
         };
         let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
         let mut events = ScriptedEvents {
-            events: [key(KeyCode::Char('q'), KeyModifiers::NONE)]
+            events: [key(KeyCode::Char('c'), KeyModifiers::CONTROL)]
                 .into_iter()
                 .collect(),
             initial_delay: Some(Duration::from_millis(210)),
@@ -364,8 +449,6 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
         let mut events = ScriptedEvents {
             events: [
-                key(KeyCode::Tab, KeyModifiers::NONE),
-                key(KeyCode::Tab, KeyModifiers::NONE),
                 key(KeyCode::Char('x'), KeyModifiers::NONE),
                 key(KeyCode::Enter, KeyModifiers::NONE),
                 key(KeyCode::Tab, KeyModifiers::NONE),
@@ -394,11 +477,11 @@ mod tests {
             fail_dispatch: true,
         };
         let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut state = WorkspaceState::default();
+        state.set_focus(crate::chat::FocusPane::Composer);
+        state.set_composer("draft survives");
         let mut events = ScriptedEvents {
             events: [
-                key(KeyCode::Tab, KeyModifiers::NONE),
-                key(KeyCode::Tab, KeyModifiers::NONE),
-                key(KeyCode::Char('x'), KeyModifiers::NONE),
                 key(KeyCode::Enter, KeyModifiers::NONE),
                 key(KeyCode::Tab, KeyModifiers::NONE),
                 key(KeyCode::Char('q'), KeyModifiers::NONE),
@@ -407,8 +490,9 @@ mod tests {
             .collect(),
             initial_delay: None,
         };
-        run_loop(&mut driver, &mut terminal, &mut events)?;
+        run_loop_with_state(&mut driver, &mut terminal, &mut events, &mut state)?;
         assert!(driver.actions.is_empty());
+        assert_eq!(state.composer(), "draft survives");
         assert!(rendered(&terminal).contains("scripted dispatch failure"));
         Ok(())
     }

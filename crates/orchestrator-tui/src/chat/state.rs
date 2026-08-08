@@ -1,9 +1,10 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::Rect;
 
 use super::input::{PaletteCommand, parse_palette_command, parse_submission};
 use crate::chat::{
-    ActionFeedback, ComposerTarget, LayoutMode, PrimaryView, TaskControlIntent, WorkspaceAction,
-    WorkspaceSnapshot,
+    ActionFeedback, ComposerBuffer, ComposerTarget, InsertOutcome, LayoutMode, MAX_COMPOSER_BYTES,
+    PrimaryView, TaskControlIntent, WorkspaceAction, WorkspaceSnapshot, compute_layout,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -37,9 +38,15 @@ pub enum Overlay {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UiEffect {
     None,
-    Dispatch(WorkspaceAction),
+    Dispatch(PreparedAction),
     Feedback(ActionFeedback),
     Redraw,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedAction {
+    pub action: WorkspaceAction,
+    pub clear_composer_on_success: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -49,24 +56,26 @@ pub struct WorkspaceState {
     selected_task: Option<String>,
     selected_task_index: Option<usize>,
     composer_target: ComposerTarget,
-    composer: String,
+    composer: ComposerBuffer,
     overlay: Option<Overlay>,
     conversation_scroll: usize,
     feedback: Option<ActionFeedback>,
+    quit_armed: bool,
 }
 
 impl Default for WorkspaceState {
     fn default() -> Self {
         Self {
-            focus: FocusPane::Conversation,
+            focus: FocusPane::Composer,
             primary_view: PrimaryView::Conversation,
             selected_task: None,
             selected_task_index: None,
             composer_target: ComposerTarget::Orchestrator,
-            composer: String::new(),
+            composer: ComposerBuffer::default(),
             overlay: None,
             conversation_scroll: 0,
             feedback: None,
+            quit_armed: false,
         }
     }
 }
@@ -107,11 +116,16 @@ impl WorkspaceState {
 
     #[must_use]
     pub fn composer(&self) -> &str {
-        &self.composer
+        self.composer.as_str()
     }
 
     pub fn set_composer(&mut self, value: impl Into<String>) {
-        self.composer = value.into();
+        let value = value.into();
+        let _ = self.composer.set(&value);
+    }
+
+    pub fn clear_composer(&mut self) {
+        self.composer.clear();
     }
 
     #[must_use]
@@ -183,48 +197,78 @@ impl WorkspaceState {
         &mut self,
         key: KeyEvent,
         snapshot: &WorkspaceSnapshot,
-        layout_mode: LayoutMode,
+        area: Rect,
     ) -> UiEffect {
+        let is_ctrl_c = key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Char('c' | 'C'));
+        if is_ctrl_c {
+            if self.composer.is_empty() || self.quit_armed {
+                return dispatch(WorkspaceAction::Quit, false);
+            }
+            self.quit_armed = true;
+            return UiEffect::Feedback(ActionFeedback::warning(
+                "draft is not empty; press Ctrl+C again to quit without sending",
+            ));
+        }
+        self.quit_armed = false;
+
+        let layout_mode = compute_layout(area, self.primary_view()).mode;
         if layout_mode == LayoutMode::TooSmall {
             return if matches!(key.code, KeyCode::Char('q') | KeyCode::Esc) {
-                UiEffect::Dispatch(WorkspaceAction::Quit)
+                dispatch(WorkspaceAction::Quit, false)
             } else {
                 UiEffect::Feedback(ActionFeedback::info(
                     "terminal is too narrow for mutations; resize to at least 60 columns",
                 ))
             };
         }
+        if key.code == KeyCode::F(1) && key.modifiers.is_empty() {
+            self.overlay = Some(Overlay::Help);
+            return UiEffect::Redraw;
+        }
         if self.overlay.is_some() {
             return self.handle_overlay_key(key, snapshot);
         }
-        if key.modifiers.contains(KeyModifiers::CONTROL) {
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+        {
             return self.handle_control_key(key.code, snapshot);
         }
+
         match key.code {
             KeyCode::Tab => {
                 self.set_focus(next_focus(self.focus, true));
-                UiEffect::Redraw
+                return UiEffect::Redraw;
             }
             KeyCode::BackTab => {
                 self.set_focus(next_focus(self.focus, false));
-                UiEffect::Redraw
-            }
-            KeyCode::Char('?') => {
-                self.overlay = Some(Overlay::Help);
-                UiEffect::Redraw
-            }
-            KeyCode::Char('/') => {
-                self.overlay = Some(Overlay::CommandPalette);
-                self.set_focus(FocusPane::Composer);
-                "/".clone_into(&mut self.composer);
-                UiEffect::Redraw
+                return UiEffect::Redraw;
             }
             KeyCode::Esc => {
                 self.overlay = None;
+                return UiEffect::Redraw;
+            }
+            _ => {}
+        }
+
+        if self.focus == FocusPane::Composer {
+            return self.handle_composer_key(key.code, snapshot);
+        }
+
+        match key.code {
+            KeyCode::Char('?') if key.modifiers.is_empty() => {
+                self.overlay = Some(Overlay::Help);
                 UiEffect::Redraw
             }
-            KeyCode::Char('q') if self.focus != FocusPane::Composer => {
-                UiEffect::Dispatch(WorkspaceAction::Quit)
+            KeyCode::Char('/') if key.modifiers.is_empty() => {
+                self.overlay = Some(Overlay::CommandPalette);
+                self.set_focus(FocusPane::Composer);
+                let _ = self.composer.set("/");
+                UiEffect::Redraw
+            }
+            KeyCode::Char('q') if key.modifiers.is_empty() => {
+                dispatch(WorkspaceAction::Quit, false)
             }
             KeyCode::Down | KeyCode::Char('j') if self.focus == FocusPane::Tasks => {
                 self.move_task_selection(snapshot, true);
@@ -242,22 +286,68 @@ impl WorkspaceState {
                 self.conversation_scroll = self.conversation_scroll.saturating_add(1);
                 UiEffect::Redraw
             }
-            KeyCode::Enter if self.focus == FocusPane::Composer => self.submit_composer(snapshot),
             KeyCode::Enter if self.focus == FocusPane::Tasks => {
                 self.primary_view = PrimaryView::Inspector;
                 UiEffect::Redraw
             }
-            KeyCode::Backspace if self.focus == FocusPane::Composer => {
-                self.composer.pop();
+            _ => UiEffect::None,
+        }
+    }
+
+    pub fn handle_paste(&mut self, value: &str) -> UiEffect {
+        self.quit_armed = false;
+        if self.focus != FocusPane::Composer
+            || self
+                .overlay
+                .as_ref()
+                .is_some_and(|overlay| *overlay != Overlay::CommandPalette)
+        {
+            return UiEffect::None;
+        }
+        match self.composer.insert_paste(value) {
+            InsertOutcome::Changed => UiEffect::Redraw,
+            InsertOutcome::Unchanged => UiEffect::None,
+            InsertOutcome::Truncated => UiEffect::Feedback(ActionFeedback::warning(format!(
+                "composer input was truncated at the {MAX_COMPOSER_BYTES}-byte limit"
+            ))),
+        }
+    }
+
+    fn handle_composer_key(&mut self, code: KeyCode, snapshot: &WorkspaceSnapshot) -> UiEffect {
+        match code {
+            KeyCode::Enter => self.submit_composer(snapshot),
+            KeyCode::Backspace => {
+                self.composer.backspace();
                 UiEffect::Redraw
             }
-            KeyCode::Char(character)
-                if self.focus == FocusPane::Composer
-                    && !character.is_control()
-                    && self.composer.len() + character.len_utf8() <= 4_096 =>
-            {
-                self.composer.push(character);
+            KeyCode::Delete => {
+                self.composer.delete();
                 UiEffect::Redraw
+            }
+            KeyCode::Left => {
+                self.composer.move_left();
+                UiEffect::Redraw
+            }
+            KeyCode::Right => {
+                self.composer.move_right();
+                UiEffect::Redraw
+            }
+            KeyCode::Home => {
+                self.composer.move_home();
+                UiEffect::Redraw
+            }
+            KeyCode::End => {
+                self.composer.move_end();
+                UiEffect::Redraw
+            }
+            KeyCode::Char(character) if !character.is_control() => {
+                match self.composer.insert_char(character) {
+                    InsertOutcome::Changed => UiEffect::Redraw,
+                    InsertOutcome::Unchanged => UiEffect::None,
+                    InsertOutcome::Truncated => UiEffect::Feedback(ActionFeedback::warning(
+                        format!("composer input is limited to {MAX_COMPOSER_BYTES} UTF-8 bytes"),
+                    )),
+                }
             }
             _ => UiEffect::None,
         }
@@ -338,18 +428,7 @@ impl WorkspaceState {
                     self.overlay = None;
                     self.submit_composer(snapshot)
                 }
-                KeyCode::Backspace => {
-                    self.composer.pop();
-                    UiEffect::Redraw
-                }
-                KeyCode::Char(character)
-                    if !character.is_control()
-                        && self.composer.len() + character.len_utf8() <= 4_096 =>
-                {
-                    self.composer.push(character);
-                    UiEffect::Redraw
-                }
-                _ => UiEffect::None,
+                code => self.handle_composer_key(code, snapshot),
             },
             Some(Overlay::ApprovalConfirmation {
                 ref revision_id,
@@ -362,7 +441,7 @@ impl WorkspaceState {
                         approved_by: "local-tui".to_owned(),
                     };
                     self.overlay = None;
-                    UiEffect::Dispatch(action)
+                    dispatch(action, true)
                 }
                 KeyCode::Char('n' | 'N') => {
                     self.overlay = None;
@@ -381,7 +460,7 @@ impl WorkspaceState {
                         approved_by: "local-tui".to_owned(),
                     };
                     self.overlay = None;
-                    UiEffect::Dispatch(action)
+                    dispatch(action, true)
                 }
                 KeyCode::Char('n' | 'N') => {
                     self.overlay = None;
@@ -419,14 +498,12 @@ impl WorkspaceState {
     }
 
     fn submit_composer(&mut self, snapshot: &WorkspaceSnapshot) -> UiEffect {
-        let value = self.composer.trim();
+        let value = self.composer.as_str().trim().to_owned();
         if value.starts_with('/') {
-            let effect = parse_palette_command(value).map_or_else(
+            return parse_palette_command(&value).map_or_else(
                 || UiEffect::Feedback(ActionFeedback::info("unknown command palette action")),
-                |command| self.palette_effect(command, snapshot),
+                |command| mark_clear_on_success(self.palette_effect(command, snapshot)),
             );
-            self.composer.clear();
-            return effect;
         }
         if snapshot.read_only_reason.is_some() {
             return UiEffect::Feedback(ActionFeedback::info(
@@ -436,11 +513,10 @@ impl WorkspaceState {
                     .unwrap_or("workspace is read-only"),
             ));
         }
-        let Some((target, content)) = parse_submission(value, &self.composer_target) else {
+        let Some((target, content)) = parse_submission(&value, &self.composer_target) else {
             return UiEffect::Feedback(ActionFeedback::info("message must not be blank"));
         };
-        self.composer.clear();
-        UiEffect::Dispatch(WorkspaceAction::SubmitMessage { target, content })
+        dispatch(WorkspaceAction::SubmitMessage { target, content }, true)
     }
 
     fn palette_effect(
@@ -461,7 +537,7 @@ impl WorkspaceState {
             PaletteCommand::Resume => self.task_control(snapshot, TaskControlIntent::Resume),
             PaletteCommand::Cancel => self.task_control(snapshot, TaskControlIntent::Cancel),
             PaletteCommand::Handover | PaletteCommand::Provider | PaletteCommand::Admin => {
-                UiEffect::Dispatch(WorkspaceAction::OpenAdministration)
+                dispatch(WorkspaceAction::OpenAdministration, false)
             }
             PaletteCommand::Retry => self.task_control(snapshot, TaskControlIntent::Retry),
             PaletteCommand::Checkpoint => {
@@ -491,9 +567,12 @@ impl WorkspaceState {
                     ))
                 },
                 |message| {
-                    UiEffect::Dispatch(WorkspaceAction::RequestPlan {
-                        goal_message_id: message.message_id.clone(),
-                    })
+                    dispatch(
+                        WorkspaceAction::RequestPlan {
+                            goal_message_id: message.message_id.clone(),
+                        },
+                        false,
+                    )
                 },
             )
     }
@@ -530,7 +609,7 @@ impl WorkspaceState {
         if let Some(reason) = snapshot.read_only_reason.as_deref() {
             return UiEffect::Feedback(ActionFeedback::info(reason));
         }
-        UiEffect::Dispatch(WorkspaceAction::RequestIntegration)
+        dispatch(WorkspaceAction::RequestIntegration, false)
     }
 
     fn request_resolution(snapshot: &WorkspaceSnapshot) -> UiEffect {
@@ -541,9 +620,12 @@ impl WorkspaceState {
             || UiEffect::Feedback(ActionFeedback::info("no integration preview is available")),
             |card| {
                 if card.resolution_available {
-                    UiEffect::Dispatch(WorkspaceAction::CreateResolutionTask {
-                        batch_id: card.batch_id.clone(),
-                    })
+                    dispatch(
+                        WorkspaceAction::CreateResolutionTask {
+                            batch_id: card.batch_id.clone(),
+                        },
+                        false,
+                    )
                 } else {
                     UiEffect::Feedback(ActionFeedback::info(
                         "the current blocker requires source remediation, not a resolution task",
@@ -560,12 +642,32 @@ impl WorkspaceState {
         self.selected_task.as_ref().map_or_else(
             || UiEffect::Feedback(ActionFeedback::info("select a task first")),
             |task_id| {
-                UiEffect::Dispatch(WorkspaceAction::RequestTaskControl {
-                    task_id: task_id.clone(),
-                    intent,
-                })
+                dispatch(
+                    WorkspaceAction::RequestTaskControl {
+                        task_id: task_id.clone(),
+                        intent,
+                    },
+                    false,
+                )
             },
         )
+    }
+}
+
+fn dispatch(action: WorkspaceAction, clear_composer_on_success: bool) -> UiEffect {
+    UiEffect::Dispatch(PreparedAction {
+        action,
+        clear_composer_on_success,
+    })
+}
+
+fn mark_clear_on_success(effect: UiEffect) -> UiEffect {
+    match effect {
+        UiEffect::Dispatch(mut prepared) => {
+            prepared.clear_composer_on_success = true;
+            UiEffect::Dispatch(prepared)
+        }
+        effect => effect,
     }
 }
 
@@ -581,11 +683,12 @@ const fn next_focus(focus: FocusPane, forward: bool) -> FocusPane {
 #[cfg(test)]
 mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::layout::Rect;
 
     use super::{FocusPane, Overlay, UiEffect, WorkspaceState};
     use crate::chat::{
         ComposerTarget, DaemonConnectivity, IntegrationApprovalCard, IntegrationSourceSummary,
-        LayoutMode, PlanApprovalCard, PlanNodeSummary, TaskControlIntent, TaskSummary,
+        MAX_COMPOSER_BYTES, PlanApprovalCard, PlanNodeSummary, TaskControlIntent, TaskSummary,
         TimelineEntry, WorkspaceAction, WorkspaceSnapshot,
     };
 
@@ -612,6 +715,178 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    const fn area(width: u16, height: u16) -> Rect {
+        Rect::new(0, 0, width, height)
+    }
+
+    fn expected_dispatch(action: WorkspaceAction) -> UiEffect {
+        let clear_composer_on_success = !matches!(&action, WorkspaceAction::Quit);
+        super::dispatch(action, clear_composer_on_success)
+    }
+
+    #[test]
+    fn composer_is_the_default_focus() {
+        assert_eq!(WorkspaceState::default().focus(), FocusPane::Composer);
+    }
+
+    #[test]
+    fn ordinary_composer_text_is_not_a_global_shortcut() {
+        let mut state = WorkspaceState::default();
+        let snapshot = snapshot();
+        for character in "/tmp/a?b q".chars() {
+            assert_eq!(
+                state.handle_key(key(KeyCode::Char(character)), &snapshot, area(110, 30)),
+                UiEffect::Redraw
+            );
+        }
+        assert_eq!(state.composer(), "/tmp/a?b q");
+        assert_eq!(state.overlay(), None);
+    }
+
+    #[test]
+    fn url_and_q_are_literal_composer_input() {
+        let mut state = WorkspaceState::default();
+        let snapshot = snapshot();
+        state.set_focus(FocusPane::Composer);
+        for character in "https://example.test/a?b=q".chars() {
+            assert_eq!(
+                state.handle_key(key(KeyCode::Char(character)), &snapshot, area(110, 30)),
+                UiEffect::Redraw
+            );
+        }
+        assert_eq!(state.composer(), "https://example.test/a?b=q");
+        assert_eq!(state.overlay(), None);
+    }
+
+    #[test]
+    fn f1_opens_help_without_consuming_composer_text() {
+        let mut state = WorkspaceState::default();
+        let snapshot = snapshot();
+        state.set_composer("draft");
+        assert_eq!(
+            state.handle_key(key(KeyCode::F(1)), &snapshot, area(110, 30)),
+            UiEffect::Redraw
+        );
+        assert_eq!(state.overlay(), Some(&Overlay::Help));
+        assert_eq!(state.composer(), "draft");
+    }
+
+    #[test]
+    fn control_alt_printable_input_is_inserted_literally() {
+        let mut state = WorkspaceState::default();
+        let snapshot = snapshot();
+        state.set_focus(FocusPane::Composer);
+        assert_eq!(
+            state.handle_key(
+                KeyEvent::new(
+                    KeyCode::Char('@'),
+                    KeyModifiers::CONTROL | KeyModifiers::ALT,
+                ),
+                &snapshot,
+                area(110, 30),
+            ),
+            UiEffect::Redraw
+        );
+        assert_eq!(state.composer(), "@");
+    }
+
+    #[test]
+    fn ctrl_c_requires_confirmation_before_discarding_a_draft() {
+        let mut state = WorkspaceState::default();
+        let snapshot = snapshot();
+        state.set_focus(FocusPane::Composer);
+        state.set_composer("keep me");
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(matches!(
+            state.handle_key(ctrl_c, &snapshot, area(110, 30)),
+            UiEffect::Feedback(_)
+        ));
+        assert_eq!(state.composer(), "keep me");
+        assert_eq!(
+            state.handle_key(ctrl_c, &snapshot, area(110, 30)),
+            expected_dispatch(WorkspaceAction::Quit)
+        );
+    }
+
+    #[test]
+    fn unknown_command_and_read_only_submission_preserve_the_draft() {
+        let snapshot = snapshot();
+        let mut state = WorkspaceState::default();
+        state.set_focus(FocusPane::Composer);
+        state.set_composer("/unknown");
+        assert!(matches!(
+            state.handle_key(key(KeyCode::Enter), &snapshot, area(110, 30)),
+            UiEffect::Feedback(_)
+        ));
+        assert_eq!(state.composer(), "/unknown");
+
+        let mut read_only = snapshot;
+        read_only.read_only_reason = Some("read only".to_owned());
+        state.set_composer("keep this message");
+        assert!(matches!(
+            state.handle_key(key(KeyCode::Enter), &read_only, area(110, 30)),
+            UiEffect::Feedback(_)
+        ));
+        assert_eq!(state.composer(), "keep this message");
+    }
+
+    #[test]
+    fn composer_cursor_supports_navigation_and_editing() {
+        let mut state = WorkspaceState::default();
+        let snapshot = snapshot();
+        state.set_focus(FocusPane::Composer);
+        state.set_composer("ac");
+        assert_eq!(
+            state.handle_key(key(KeyCode::Left), &snapshot, area(110, 30)),
+            UiEffect::Redraw
+        );
+        assert_eq!(
+            state.handle_key(key(KeyCode::Char('b')), &snapshot, area(110, 30)),
+            UiEffect::Redraw
+        );
+        assert_eq!(state.composer(), "abc");
+        assert_eq!(
+            state.handle_key(key(KeyCode::Left), &snapshot, area(110, 30)),
+            UiEffect::Redraw
+        );
+        assert_eq!(
+            state.handle_key(key(KeyCode::Delete), &snapshot, area(110, 30)),
+            UiEffect::Redraw
+        );
+        assert_eq!(state.composer(), "ac");
+        assert_eq!(
+            state.handle_key(key(KeyCode::Home), &snapshot, area(110, 30)),
+            UiEffect::Redraw
+        );
+        assert_eq!(
+            state.handle_key(key(KeyCode::Char('>')), &snapshot, area(110, 30)),
+            UiEffect::Redraw
+        );
+        assert_eq!(
+            state.handle_key(key(KeyCode::End), &snapshot, area(110, 30)),
+            UiEffect::Redraw
+        );
+        assert_eq!(
+            state.handle_key(key(KeyCode::Char('<')), &snapshot, area(110, 30)),
+            UiEffect::Redraw
+        );
+        assert_eq!(state.composer(), ">ac<");
+    }
+
+    #[test]
+    fn paste_truncation_reports_feedback_and_keeps_the_safe_prefix() {
+        let mut state = WorkspaceState::default();
+        let paste = "x".repeat(MAX_COMPOSER_BYTES + 1);
+        let effect = state.handle_paste(&paste);
+        assert!(matches!(effect, UiEffect::Feedback(_)));
+        let UiEffect::Feedback(feedback) = effect else {
+            return;
+        };
+        assert!(feedback.message.contains("4096-byte limit"));
+        assert_eq!(state.composer().len(), MAX_COMPOSER_BYTES);
+        assert!(state.composer().bytes().all(|byte| byte == b'x'));
     }
 
     fn planning_snapshot() -> WorkspaceSnapshot {
@@ -683,12 +958,12 @@ mod tests {
             state.handle_key(
                 KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
                 &snapshot,
-                LayoutMode::Wide,
+                area(110, 30),
             ),
             UiEffect::Redraw
         );
         assert_eq!(state.overlay(), Some(&Overlay::TargetPicker));
-        state.handle_key(key(KeyCode::Char('3')), &snapshot, LayoutMode::Wide);
+        state.handle_key(key(KeyCode::Char('3')), &snapshot, area(110, 30));
         assert_eq!(
             state.composer_target(),
             &ComposerTarget::Task("task-03".to_owned())
@@ -702,8 +977,8 @@ mod tests {
         state.set_focus(FocusPane::Composer);
         state.set_composer("@task-03 fix tests");
         assert_eq!(
-            state.handle_key(key(KeyCode::Enter), &snapshot, LayoutMode::Wide),
-            UiEffect::Dispatch(WorkspaceAction::SubmitMessage {
+            state.handle_key(key(KeyCode::Enter), &snapshot, area(110, 30)),
+            expected_dispatch(WorkspaceAction::SubmitMessage {
                 target: ComposerTarget::Task("task-03".to_owned()),
                 content: "fix tests".to_owned(),
             })
@@ -716,19 +991,19 @@ mod tests {
         let mut state = WorkspaceState::default();
         let snapshot = snapshot();
         assert_eq!(
-            state.handle_key(key(KeyCode::Char('/')), &snapshot, LayoutMode::Wide),
+            state.handle_key(key(KeyCode::Char('/')), &snapshot, area(110, 30)),
             UiEffect::Redraw
         );
         for character in "admin".chars() {
             assert_eq!(
-                state.handle_key(key(KeyCode::Char(character)), &snapshot, LayoutMode::Wide),
+                state.handle_key(key(KeyCode::Char(character)), &snapshot, area(110, 30)),
                 UiEffect::Redraw
             );
         }
         assert_eq!(state.composer(), "/admin");
         assert_eq!(
-            state.handle_key(key(KeyCode::Enter), &snapshot, LayoutMode::Wide),
-            UiEffect::Dispatch(WorkspaceAction::OpenAdministration)
+            state.handle_key(key(KeyCode::Enter), &snapshot, area(110, 30)),
+            expected_dispatch(WorkspaceAction::OpenAdministration)
         );
     }
 
@@ -739,12 +1014,12 @@ mod tests {
         state.set_focus(FocusPane::Composer);
         state.set_composer("run it");
         assert!(matches!(
-            state.handle_key(key(KeyCode::Enter), &snapshot, LayoutMode::TooSmall),
+            state.handle_key(key(KeyCode::Enter), &snapshot, area(59, 7)),
             UiEffect::Feedback(_)
         ));
         assert_eq!(
-            state.handle_key(key(KeyCode::Char('q')), &snapshot, LayoutMode::TooSmall),
-            UiEffect::Dispatch(WorkspaceAction::Quit)
+            state.handle_key(key(KeyCode::Char('q')), &snapshot, area(59, 7)),
+            expected_dispatch(WorkspaceAction::Quit)
         );
     }
 
@@ -756,15 +1031,15 @@ mod tests {
         state.set_focus(FocusPane::Composer);
         state.set_composer("/pause");
         assert_eq!(
-            state.handle_key(key(KeyCode::Enter), &snapshot, LayoutMode::Wide),
-            UiEffect::Dispatch(WorkspaceAction::RequestTaskControl {
+            state.handle_key(key(KeyCode::Enter), &snapshot, area(110, 30)),
+            expected_dispatch(WorkspaceAction::RequestTaskControl {
                 task_id: "task-02".to_owned(),
                 intent: TaskControlIntent::Pause,
             })
         );
         state.set_composer("/plan");
         assert_eq!(
-            state.handle_key(key(KeyCode::Enter), &snapshot, LayoutMode::Wide),
+            state.handle_key(key(KeyCode::Enter), &snapshot, area(110, 30)),
             UiEffect::Feedback(crate::chat::ActionFeedback::info(
                 "send a session-level user goal before requesting a plan"
             ))
@@ -778,15 +1053,15 @@ mod tests {
         state.set_focus(FocusPane::Composer);
         state.set_composer("/plan");
         assert_eq!(
-            state.handle_key(key(KeyCode::Enter), &snapshot, LayoutMode::Wide),
-            UiEffect::Dispatch(WorkspaceAction::RequestPlan {
+            state.handle_key(key(KeyCode::Enter), &snapshot, area(110, 30)),
+            expected_dispatch(WorkspaceAction::RequestPlan {
                 goal_message_id: "new-goal".to_owned(),
             })
         );
 
         state.set_composer("/approve");
         assert_eq!(
-            state.handle_key(key(KeyCode::Enter), &snapshot, LayoutMode::Wide),
+            state.handle_key(key(KeyCode::Enter), &snapshot, area(110, 30)),
             UiEffect::Redraw
         );
         assert_eq!(
@@ -797,12 +1072,12 @@ mod tests {
             })
         );
         assert_eq!(
-            state.handle_key(key(KeyCode::Char('x')), &snapshot, LayoutMode::Wide),
+            state.handle_key(key(KeyCode::Char('x')), &snapshot, area(110, 30)),
             UiEffect::None
         );
         assert_eq!(
-            state.handle_key(key(KeyCode::Char('y')), &snapshot, LayoutMode::Wide),
-            UiEffect::Dispatch(WorkspaceAction::ApproveGraph {
+            state.handle_key(key(KeyCode::Char('y')), &snapshot, area(110, 30)),
+            expected_dispatch(WorkspaceAction::ApproveGraph {
                 revision_id: "revision-01".to_owned(),
                 proposal_hash: "a".repeat(64),
                 approved_by: "local-tui".to_owned(),
@@ -817,15 +1092,15 @@ mod tests {
         let mut state = WorkspaceState::default();
         state.set_focus(FocusPane::Composer);
         state.set_composer("/approve");
-        state.handle_key(key(KeyCode::Enter), &snapshot, LayoutMode::Wide);
+        state.handle_key(key(KeyCode::Enter), &snapshot, area(110, 30));
         assert_eq!(
-            state.handle_key(key(KeyCode::Char('n')), &snapshot, LayoutMode::Wide),
+            state.handle_key(key(KeyCode::Char('n')), &snapshot, area(110, 30)),
             UiEffect::Redraw
         );
         assert_eq!(state.overlay(), None);
 
         state.set_composer("/approve");
-        state.handle_key(key(KeyCode::Enter), &snapshot, LayoutMode::Wide);
+        state.handle_key(key(KeyCode::Enter), &snapshot, area(110, 30));
         let mut changed = snapshot.clone();
         if let Some(plan) = changed.plan_approval.as_mut() {
             plan.proposal_hash = "b".repeat(64);
@@ -842,14 +1117,14 @@ mod tests {
         offline.read_only_reason = Some("daemon offline".to_owned());
         state.set_composer("/approve");
         assert!(matches!(
-            state.handle_key(key(KeyCode::Enter), &offline, LayoutMode::Wide),
+            state.handle_key(key(KeyCode::Enter), &offline, area(110, 30)),
             UiEffect::Feedback(_)
         ));
         let mut invalid = snapshot;
         invalid.plan_approval = None;
         state.set_composer("/approve");
         assert!(matches!(
-            state.handle_key(key(KeyCode::Enter), &invalid, LayoutMode::Wide),
+            state.handle_key(key(KeyCode::Enter), &invalid, area(110, 30)),
             UiEffect::Feedback(_)
         ));
     }
@@ -879,12 +1154,12 @@ mod tests {
 
         state.set_composer("/integrate");
         assert_eq!(
-            state.handle_key(key(KeyCode::Enter), &snapshot, LayoutMode::Wide),
-            UiEffect::Dispatch(WorkspaceAction::RequestIntegration)
+            state.handle_key(key(KeyCode::Enter), &snapshot, area(110, 30)),
+            expected_dispatch(WorkspaceAction::RequestIntegration)
         );
         state.set_composer("/approve");
         assert_eq!(
-            state.handle_key(key(KeyCode::Enter), &snapshot, LayoutMode::Wide),
+            state.handle_key(key(KeyCode::Enter), &snapshot, area(110, 30)),
             UiEffect::Redraw
         );
         assert_eq!(
@@ -895,8 +1170,8 @@ mod tests {
             })
         );
         assert_eq!(
-            state.handle_key(key(KeyCode::Char('y')), &snapshot, LayoutMode::Wide),
-            UiEffect::Dispatch(WorkspaceAction::ApproveIntegration {
+            state.handle_key(key(KeyCode::Char('y')), &snapshot, area(110, 30)),
+            expected_dispatch(WorkspaceAction::ApproveIntegration {
                 batch_id: "batch-01".to_owned(),
                 preview_hash: "c".repeat(64),
                 approved_by: "local-tui".to_owned(),
@@ -910,8 +1185,8 @@ mod tests {
         }
         state.set_composer("/resolve");
         assert_eq!(
-            state.handle_key(key(KeyCode::Enter), &snapshot, LayoutMode::Wide),
-            UiEffect::Dispatch(WorkspaceAction::CreateResolutionTask {
+            state.handle_key(key(KeyCode::Enter), &snapshot, area(110, 30)),
+            expected_dispatch(WorkspaceAction::CreateResolutionTask {
                 batch_id: "batch-01".to_owned(),
             })
         );
@@ -921,15 +1196,15 @@ mod tests {
     fn focus_and_overlay_bindings_follow_workspace_contract() {
         let mut state = WorkspaceState::default();
         let snapshot = snapshot();
-        state.handle_key(key(KeyCode::Tab), &snapshot, LayoutMode::Wide);
-        assert_eq!(state.focus(), FocusPane::Inspector);
+        state.handle_key(key(KeyCode::Tab), &snapshot, area(110, 30));
+        assert_eq!(state.focus(), FocusPane::Tasks);
         state.handle_key(
             KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
             &snapshot,
-            LayoutMode::Wide,
+            area(110, 30),
         );
         assert_eq!(state.overlay(), Some(&Overlay::TaskSwitcher));
-        state.handle_key(key(KeyCode::Esc), &snapshot, LayoutMode::Wide);
+        state.handle_key(key(KeyCode::Esc), &snapshot, area(110, 30));
         assert_eq!(state.overlay(), None);
     }
 }

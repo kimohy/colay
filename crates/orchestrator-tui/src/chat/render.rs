@@ -568,13 +568,13 @@ mod tests {
     use std::io;
 
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use ratatui::{Terminal, backend::TestBackend, buffer::Cell};
+    use ratatui::{Terminal, backend::TestBackend, buffer::Cell, layout::Rect};
 
     use super::render_workspace;
     use crate::chat::{
         AttentionItem, AttentionSeverity, DaemonConnectivity, FocusPane, IntegrationApprovalCard,
-        IntegrationSourceSummary, LayoutMode, PlanApprovalCard, PlanNodeSummary, TaskInspector,
-        TaskSummary, TimelineEntry, WorkspaceSnapshot, WorkspaceState,
+        IntegrationSourceSummary, PlanApprovalCard, PlanNodeSummary, TaskInspector, TaskSummary,
+        TimelineEntry, WorkspaceSnapshot, WorkspaceState,
     };
 
     fn snapshot() -> WorkspaceSnapshot {
@@ -680,7 +680,7 @@ mod tests {
         state.handle_key(
             KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
             &snapshot,
-            LayoutMode::Medium,
+            Rect::new(0, 0, 100, 30),
         );
         let overview = rendered_text(100, 30, &snapshot, &state)?;
         assert!(overview.contains("ORCHESTRATION OVERVIEW"));
@@ -761,7 +761,7 @@ mod tests {
         state.handle_key(
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             &snapshot,
-            LayoutMode::Wide,
+            Rect::new(0, 0, 160, 50),
         );
         let text = rendered_text(160, 50, &snapshot, &state)?;
         let proposal_hash = "a".repeat(64);
@@ -812,7 +812,7 @@ mod tests {
         state.handle_key(
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             &snapshot,
-            LayoutMode::Wide,
+            Rect::new(0, 0, 160, 50),
         );
         let text = rendered_text(160, 50, &snapshot, &state)?;
         for expected in [
