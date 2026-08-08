@@ -3,7 +3,7 @@ use ratatui::{
     layout::{Constraint, Flex, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap},
+    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
 
 use crate::chat::{
@@ -72,20 +72,18 @@ fn render_tasks(
         .tasks
         .iter()
         .map(|task| {
-            let selected = if state.selected_task() == Some(task.task_id.as_str()) {
-                "> "
-            } else {
-                "  "
-            };
             ListItem::new(vec![
                 Line::from(format!(
-                    "{selected}{} {} {}",
+                    "{} {} {}",
                     task.state_symbol, task.state, task.title
                 )),
                 Line::from(format!("    {}", task.dependency_status)),
             ])
         })
         .collect::<Vec<_>>();
+    if snapshot.tasks.is_empty() {
+        items.push(ListItem::new("No tasks yet"));
+    }
     if !snapshot.attention.is_empty() {
         items.push(ListItem::new(Line::from(Span::styled(
             "ATTENTION",
@@ -100,7 +98,21 @@ fn render_tasks(
             ListItem::new(format!(" {symbol} {}", attention.label))
         }));
     }
-    frame.render_widget(List::new(items).block(panel(title)), area);
+    let mut list_state =
+        ListState::default().with_selected(state.selected_task().and_then(|selected| {
+            snapshot
+                .tasks
+                .iter()
+                .position(|task| task.task_id == selected)
+        }));
+    frame.render_stateful_widget(
+        List::new(items)
+            .block(panel(title))
+            .highlight_symbol("> ")
+            .highlight_style(Style::default().add_modifier(Modifier::BOLD)),
+        area,
+        &mut list_state,
+    );
 }
 
 fn render_conversation(
@@ -118,6 +130,9 @@ fn render_conversation(
         usize::from(area.height.saturating_sub(3) / 3).clamp(1, MAX_RENDERED_MESSAGES);
     let start = end.saturating_sub(visible_message_capacity);
     let mut lines = Vec::new();
+    if snapshot.messages.is_empty() {
+        lines.push(Line::from("Send a goal to start this conversation"));
+    }
     if start > 0 || snapshot.has_older_messages {
         lines.push(Line::from("... more messages (scroll to load) ..."));
     }
@@ -286,23 +301,20 @@ fn render_overlay(
     snapshot: &WorkspaceSnapshot,
     state: &WorkspaceState,
 ) {
+    let overlay_area = centered_rect(area, 72, 70);
+    match overlay {
+        Overlay::TaskSwitcher { selected_index } => {
+            render_task_switcher(frame, overlay_area, snapshot, *selected_index);
+            return;
+        }
+        Overlay::TargetPicker { selected_index } => {
+            render_target_picker(frame, overlay_area, snapshot, *selected_index);
+            return;
+        }
+        _ => {}
+    }
     let (title, lines) = match overlay {
-        Overlay::TaskSwitcher => (
-            " TASK SWITCHER ",
-            snapshot
-                .tasks
-                .iter()
-                .enumerate()
-                .map(|(index, task)| {
-                    Line::from(format!(
-                        "{}: {} {}",
-                        index + 1,
-                        task.state_symbol,
-                        task.title
-                    ))
-                })
-                .collect(),
-        ),
+        Overlay::TaskSwitcher { .. } | Overlay::TargetPicker { .. } => unreachable!(),
         Overlay::Overview => (
             " ORCHESTRATION OVERVIEW ",
             vec![
@@ -323,17 +335,6 @@ fn render_overlay(
                 .map(|message| Line::from(format!("{}: {}", message.role, message.content)))
                 .collect(),
         ),
-        Overlay::TargetPicker => {
-            let mut lines = vec![Line::from("o: orchestrator"), Line::from("a: all running")];
-            lines.extend(
-                snapshot
-                    .tasks
-                    .iter()
-                    .enumerate()
-                    .map(|(index, task)| Line::from(format!("{}: {}", index + 1, task.task_id))),
-            );
-            (" COMPOSER TARGET ", lines)
-        }
         Overlay::CommandPalette => (
             " COMMAND PALETTE ",
             vec![Line::from(
@@ -377,7 +378,6 @@ fn render_overlay(
             integration_approval_lines(snapshot, batch_id, preview_hash),
         ),
     };
-    let overlay_area = centered_rect(area, 72, 70);
     frame.render_widget(Clear, overlay_area);
     frame.render_widget(
         Paragraph::new(lines)
@@ -386,6 +386,77 @@ fn render_overlay(
         overlay_area,
     );
     let _ = state;
+}
+
+fn render_task_switcher(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    snapshot: &WorkspaceSnapshot,
+    selected_index: Option<usize>,
+) {
+    let items = if snapshot.tasks.is_empty() {
+        vec![ListItem::new("No tasks yet")]
+    } else {
+        snapshot
+            .tasks
+            .iter()
+            .enumerate()
+            .map(|(index, task)| {
+                ListItem::new(format!(
+                    "{}: {} {}",
+                    index + 1,
+                    task.state_symbol,
+                    task.title
+                ))
+            })
+            .collect()
+    };
+    render_selection_list(frame, area, " TASK SWITCHER ", items, selected_index);
+}
+
+fn render_target_picker(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    snapshot: &WorkspaceSnapshot,
+    selected_index: usize,
+) {
+    let mut items = vec![
+        ListItem::new("o: orchestrator"),
+        ListItem::new("a: all running"),
+    ];
+    items.extend(
+        snapshot
+            .tasks
+            .iter()
+            .enumerate()
+            .map(|(index, task)| ListItem::new(format!("{}: {}", index + 1, task.task_id))),
+    );
+    render_selection_list(
+        frame,
+        area,
+        " COMPOSER TARGET ",
+        items,
+        Some(selected_index),
+    );
+}
+
+fn render_selection_list(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    title: &'static str,
+    items: Vec<ListItem<'_>>,
+    selected_index: Option<usize>,
+) {
+    let mut list_state = ListState::default().with_selected(selected_index);
+    frame.render_widget(Clear, area);
+    frame.render_stateful_widget(
+        List::new(items)
+            .block(panel(title))
+            .highlight_symbol("> ")
+            .highlight_style(Style::default().add_modifier(Modifier::BOLD)),
+        area,
+        &mut list_state,
+    );
 }
 
 fn integration_approval_lines(
@@ -593,6 +664,7 @@ mod tests {
                 state_symbol: "*".to_owned(),
                 dependency_status: "task-01 done".to_owned(),
                 needs_attention: true,
+                primary_control: Some(crate::chat::TaskPrimaryControl::Pause),
             }],
             messages: vec![TimelineEntry {
                 ordinal: 1,
@@ -684,6 +756,71 @@ mod tests {
         );
         let overview = rendered_text(100, 30, &snapshot, &state)?;
         assert!(overview.contains("ORCHESTRATION OVERVIEW"));
+        Ok(())
+    }
+
+    #[test]
+    fn medium_task_enter_renders_the_real_inspector_overlay() -> Result<(), io::Error> {
+        let snapshot = snapshot();
+        let mut state = WorkspaceState::default();
+        state.select_task(Some("task-03".to_owned()));
+        state.reconcile_snapshot(&snapshot);
+        state.set_focus(FocusPane::Tasks);
+        state.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &snapshot,
+            Rect::new(0, 0, 80, 24),
+        );
+
+        let text = rendered_text(80, 24, &snapshot, &state)?;
+        assert!(text.contains("INSPECTOR"));
+        assert!(text.contains("task-03"));
+        assert!(text.contains("premium/high"));
+        Ok(())
+    }
+
+    #[test]
+    fn task_switcher_keeps_task_one_hundred_visible() -> Result<(), io::Error> {
+        let mut snapshot = snapshot();
+        snapshot.tasks = (1..=100)
+            .map(|number| TaskSummary {
+                task_id: format!("task-{number:03}"),
+                title: format!("Task {number}"),
+                state: "running".to_owned(),
+                state_symbol: "*".to_owned(),
+                dependency_status: "ready".to_owned(),
+                needs_attention: false,
+                primary_control: Some(crate::chat::TaskPrimaryControl::Pause),
+            })
+            .collect();
+        let mut state = WorkspaceState::default();
+        state.handle_key(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+            &snapshot,
+            Rect::new(0, 0, 80, 24),
+        );
+        state.handle_key(
+            KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
+            &snapshot,
+            Rect::new(0, 0, 80, 24),
+        );
+
+        let text = rendered_text(80, 24, &snapshot, &state)?;
+        assert!(text.contains("Task 100"));
+        Ok(())
+    }
+
+    #[test]
+    fn empty_workspace_panes_offer_actionable_next_steps() -> Result<(), io::Error> {
+        let mut snapshot = snapshot();
+        snapshot.tasks.clear();
+        snapshot.messages.clear();
+        snapshot.attention.clear();
+        snapshot.inspector = None;
+
+        let text = rendered_text(110, 30, &snapshot, &WorkspaceState::default())?;
+        assert!(text.contains("No tasks yet"));
+        assert!(text.contains("Send a goal to start this conversation"));
         Ok(())
     }
 

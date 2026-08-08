@@ -24,8 +24,9 @@ use orchestrator_state::{
 use orchestrator_tui::chat::{
     ActionFeedback, AttentionItem, AttentionSeverity, ComposerTarget, DaemonConnectivity,
     DispatchOutcome, DriverError, IntegrationApprovalCard, IntegrationSourceSummary,
-    PlanApprovalCard, PlanNodeSummary, TaskControlIntent, TaskInspector, TaskSummary,
-    TimelineEntry, WorkspaceAction, WorkspaceCursor, WorkspaceDriver, WorkspaceSnapshot,
+    PlanApprovalCard, PlanNodeSummary, TaskControlIntent, TaskInspector, TaskPrimaryControl,
+    TaskSummary, TimelineEntry, WorkspaceAction, WorkspaceCursor, WorkspaceDriver,
+    WorkspaceSnapshot,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -839,6 +840,7 @@ fn projection_to_snapshot(
                 task_instruction_status(task)
             ),
             needs_attention: attention_task_ids.contains(&task.task.task_id),
+            primary_control: project_primary_control(task.task.state, task.task.paused),
         })
         .collect::<Vec<_>>();
     let latest_session_user_message_id = projection
@@ -1219,6 +1221,16 @@ const fn task_state_symbol(state: TaskState) -> &'static str {
     }
 }
 
+const fn project_primary_control(state: TaskState, paused: bool) -> Option<TaskPrimaryControl> {
+    if state.is_terminal() {
+        None
+    } else if paused {
+        Some(TaskPrimaryControl::Resume)
+    } else {
+        Some(TaskPrimaryControl::Pause)
+    }
+}
+
 fn driver_error(error: impl std::fmt::Display) -> DriverError {
     DriverError::new(error.to_string())
 }
@@ -1256,7 +1268,7 @@ mod tests {
         IntegrationPreview, IntegrationSource, ModelProfile, PlanningAttemptId, ProviderId,
         RepoPath, RequestPlanCommandPayload, RequirementRevision, RequirementRevisionId,
         RequirementSnapshot, RiskTag, SchemaVersion, SessionId, TaskGraphNode, TaskGraphProposal,
-        TaskId, VerificationCommand, VerificationId, validate_task_graph,
+        TaskId, TaskState, VerificationCommand, VerificationId, validate_task_graph,
         validate_task_graph_with_authority,
     };
     use orchestrator_process::{RedactionConfig, Redactor};
@@ -1266,13 +1278,33 @@ mod tests {
     };
     use orchestrator_tui::chat::{
         ActionFeedback, ComposerTarget, DaemonConnectivity, DispatchOutcome, TaskControlIntent,
-        WorkspaceAction, WorkspaceCursor, WorkspaceDriver,
+        TaskPrimaryControl, WorkspaceAction, WorkspaceCursor, WorkspaceDriver,
     };
 
     use super::{
         SqliteWorkspaceDriver, graph_revision_from_ipc_data, graph_revision_or_rejected,
-        integration_to_card,
+        integration_to_card, project_primary_control,
     };
+
+    #[test]
+    fn primary_control_projection_uses_paused_flag_and_terminal_state() {
+        assert_eq!(
+            project_primary_control(TaskState::Running, false),
+            Some(TaskPrimaryControl::Pause)
+        );
+        assert_eq!(
+            project_primary_control(TaskState::Running, true),
+            Some(TaskPrimaryControl::Resume)
+        );
+        for terminal in [
+            TaskState::Completed,
+            TaskState::Failed,
+            TaskState::Cancelled,
+        ] {
+            assert_eq!(project_primary_control(terminal, false), None);
+            assert_eq!(project_primary_control(terminal, true), None);
+        }
+    }
 
     fn test_with_database<T>(
         database: &Database,

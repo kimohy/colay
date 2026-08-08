@@ -38,6 +38,13 @@ pub enum DaemonConnectivity {
     Offline,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskPrimaryControl {
+    Pause,
+    Resume,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskSummary {
     pub task_id: String,
@@ -46,6 +53,8 @@ pub struct TaskSummary {
     pub state_symbol: String,
     pub dependency_status: String,
     pub needs_attention: bool,
+    #[serde(default)]
+    pub primary_control: Option<TaskPrimaryControl>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -450,7 +459,8 @@ fn valid_hex(value: &str, minimum: usize, maximum: usize) -> bool {
 mod tests {
     use super::{
         ComposerTarget, DaemonConnectivity, IntegrationApprovalCard, IntegrationSourceSummary,
-        TaskInspector, TaskSummary, TimelineEntry, WorkspaceModelError, WorkspaceSnapshot,
+        TaskInspector, TaskPrimaryControl, TaskSummary, TimelineEntry, WorkspaceModelError,
+        WorkspaceSnapshot,
     };
 
     fn task(task_id: &str) -> TaskSummary {
@@ -461,6 +471,7 @@ mod tests {
             state_symbol: "*".to_owned(),
             dependency_status: "ready".to_owned(),
             needs_attention: false,
+            primary_control: Some(TaskPrimaryControl::Pause),
         }
     }
 
@@ -514,6 +525,24 @@ mod tests {
             serde_json::from_str::<DaemonConnectivity>("\"stale\"")?,
             DaemonConnectivity::Stale
         );
+        Ok(())
+    }
+
+    #[test]
+    fn task_primary_control_is_typed_and_backward_compatible() -> Result<(), serde_json::Error> {
+        assert_eq!(
+            serde_json::to_string(&TaskPrimaryControl::Resume)?,
+            "\"resume\""
+        );
+        let summary: TaskSummary = serde_json::from_value(serde_json::json!({
+            "task_id": "task-01",
+            "title": "Task 1",
+            "state": "running",
+            "state_symbol": "RUN",
+            "dependency_status": "ready",
+            "needs_attention": false
+        }))?;
+        assert_eq!(summary.primary_control, None);
         Ok(())
     }
 

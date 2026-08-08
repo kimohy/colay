@@ -18,10 +18,14 @@ pub enum FocusPane {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Overlay {
-    TaskSwitcher,
+    TaskSwitcher {
+        selected_index: Option<usize>,
+    },
     Overview,
     FullLog,
-    TargetPicker,
+    TargetPicker {
+        selected_index: usize,
+    },
     CommandPalette,
     Help,
     Inspector,
@@ -191,6 +195,27 @@ impl WorkspaceState {
         self.conversation_scroll = self
             .conversation_scroll
             .min(snapshot.messages.len().saturating_sub(1));
+        match self.overlay.as_mut() {
+            Some(Overlay::TaskSwitcher { selected_index }) => {
+                *selected_index = selected_index
+                    .and_then(|index| (!snapshot.tasks.is_empty()).then_some(index))
+                    .map(|index| index.min(snapshot.tasks.len().saturating_sub(1)));
+            }
+            Some(Overlay::TargetPicker { selected_index }) => {
+                *selected_index = (*selected_index).min(snapshot.tasks.len().saturating_add(1));
+            }
+            _ => {}
+        }
+    }
+
+    pub fn reconcile_layout(&mut self, area: Rect) {
+        let mode = compute_layout(area, self.primary_view).mode;
+        if mode == LayoutMode::Medium && self.focus == FocusPane::Inspector {
+            self.set_focus(FocusPane::Tasks);
+            self.overlay = Some(Overlay::Inspector);
+        } else if mode == LayoutMode::Narrow {
+            self.primary_view = primary_view_for_focus(self.focus);
+        }
     }
 
     pub fn handle_key(
@@ -241,11 +266,11 @@ impl WorkspaceState {
 
         match key.code {
             KeyCode::Tab => {
-                self.set_focus(next_focus(self.focus, true));
+                self.set_focus(next_focus(self.focus, true, layout_mode));
                 return UiEffect::Redraw;
             }
             KeyCode::BackTab => {
-                self.set_focus(next_focus(self.focus, false));
+                self.set_focus(next_focus(self.focus, false, layout_mode));
                 return UiEffect::Redraw;
             }
             KeyCode::Esc => {
@@ -290,7 +315,14 @@ impl WorkspaceState {
                 UiEffect::Redraw
             }
             KeyCode::Enter if self.focus == FocusPane::Tasks => {
-                self.primary_view = PrimaryView::Inspector;
+                if layout_mode == LayoutMode::Medium {
+                    self.overlay = Some(Overlay::Inspector);
+                } else {
+                    self.primary_view = PrimaryView::Inspector;
+                    if layout_mode == LayoutMode::Narrow {
+                        self.focus = FocusPane::Inspector;
+                    }
+                }
                 UiEffect::Redraw
             }
             _ => UiEffect::None,
@@ -359,7 +391,7 @@ impl WorkspaceState {
     fn handle_control_key(&mut self, code: KeyCode, snapshot: &WorkspaceSnapshot) -> UiEffect {
         match code {
             KeyCode::Char('p' | 'P') => {
-                self.overlay = Some(Overlay::TaskSwitcher);
+                self.open_task_switcher(snapshot);
                 UiEffect::Redraw
             }
             KeyCode::Char('o' | 'O') => {
@@ -371,10 +403,10 @@ impl WorkspaceState {
                 UiEffect::Redraw
             }
             KeyCode::Char('t' | 'T') => {
-                self.overlay = Some(Overlay::TargetPicker);
+                self.open_target_picker(snapshot);
                 UiEffect::Redraw
             }
-            KeyCode::Char(' ') => self.task_control(snapshot, TaskControlIntent::Pause),
+            KeyCode::Char(' ') => self.primary_task_control(snapshot),
             _ => UiEffect::None,
         }
     }
@@ -386,7 +418,7 @@ impl WorkspaceState {
             return UiEffect::Redraw;
         }
         match self.overlay {
-            Some(Overlay::TargetPicker) => match key.code {
+            Some(Overlay::TargetPicker { .. }) => match key.code {
                 KeyCode::Char('o' | 'O') => {
                     self.composer_target = ComposerTarget::Orchestrator;
                     self.overlay = None;
@@ -409,18 +441,61 @@ impl WorkspaceState {
                     }
                     UiEffect::Redraw
                 }
-                _ => UiEffect::None,
-            },
-            Some(Overlay::TaskSwitcher) => match key.code {
-                KeyCode::Down | KeyCode::Char('j') => {
-                    self.move_task_selection(snapshot, true);
-                    UiEffect::Redraw
-                }
-                KeyCode::Up | KeyCode::Char('k') => {
-                    self.move_task_selection(snapshot, false);
+                KeyCode::Down
+                | KeyCode::Char('j' | 'k')
+                | KeyCode::Up
+                | KeyCode::PageDown
+                | KeyCode::PageUp
+                | KeyCode::Home
+                | KeyCode::End => {
+                    let item_count = snapshot.tasks.len().saturating_add(2);
+                    if let Some(Overlay::TargetPicker { selected_index }) = self.overlay.as_mut() {
+                        move_overlay_selection(selected_index, item_count, key.code);
+                    }
                     UiEffect::Redraw
                 }
                 KeyCode::Enter => {
+                    let selected_index = match self.overlay.as_ref() {
+                        Some(Overlay::TargetPicker { selected_index }) => *selected_index,
+                        _ => return UiEffect::None,
+                    };
+                    self.composer_target = match selected_index {
+                        0 => ComposerTarget::Orchestrator,
+                        1 => ComposerTarget::AllRunning,
+                        index => snapshot.tasks.get(index.saturating_sub(2)).map_or_else(
+                            || self.composer_target.clone(),
+                            |task| ComposerTarget::Task(task.task_id.clone()),
+                        ),
+                    };
+                    self.overlay = None;
+                    UiEffect::Redraw
+                }
+                _ => UiEffect::None,
+            },
+            Some(Overlay::TaskSwitcher { .. }) => match key.code {
+                KeyCode::Down
+                | KeyCode::Char('j' | 'k')
+                | KeyCode::Up
+                | KeyCode::PageDown
+                | KeyCode::PageUp
+                | KeyCode::Home
+                | KeyCode::End => {
+                    if let Some(Overlay::TaskSwitcher { selected_index }) = self.overlay.as_mut()
+                        && let Some(index) = selected_index.as_mut()
+                    {
+                        move_overlay_selection(index, snapshot.tasks.len(), key.code);
+                    }
+                    UiEffect::Redraw
+                }
+                KeyCode::Enter => {
+                    if let Some(Overlay::TaskSwitcher {
+                        selected_index: Some(index),
+                    }) = self.overlay.as_ref()
+                    {
+                        self.selected_task_index = Some(*index);
+                        self.selected_task =
+                            snapshot.tasks.get(*index).map(|task| task.task_id.clone());
+                    }
                     self.overlay = None;
                     UiEffect::Redraw
                 }
@@ -529,7 +604,7 @@ impl WorkspaceState {
     ) -> UiEffect {
         match command {
             PaletteCommand::Tasks => {
-                self.overlay = Some(Overlay::TaskSwitcher);
+                self.open_task_switcher(snapshot);
                 UiEffect::Redraw
             }
             PaletteCommand::Plan => Self::request_plan(snapshot),
@@ -655,6 +730,45 @@ impl WorkspaceState {
             },
         )
     }
+
+    fn primary_task_control(&self, snapshot: &WorkspaceSnapshot) -> UiEffect {
+        let Some(task_id) = self.selected_task.as_deref() else {
+            return UiEffect::Feedback(ActionFeedback::info("select a task first"));
+        };
+        let Some(task) = snapshot.tasks.iter().find(|task| task.task_id == task_id) else {
+            return UiEffect::Feedback(ActionFeedback::info("selected task is unavailable"));
+        };
+        let Some(control) = task.primary_control else {
+            return UiEffect::Feedback(ActionFeedback::info(
+                "the selected task has no pause or resume action",
+            ));
+        };
+        let intent = match control {
+            crate::chat::TaskPrimaryControl::Pause => TaskControlIntent::Pause,
+            crate::chat::TaskPrimaryControl::Resume => TaskControlIntent::Resume,
+        };
+        self.task_control(snapshot, intent)
+    }
+
+    fn open_task_switcher(&mut self, snapshot: &WorkspaceSnapshot) {
+        let selected_index = self
+            .selected_task_index
+            .or_else(|| (!snapshot.tasks.is_empty()).then_some(0));
+        self.overlay = Some(Overlay::TaskSwitcher { selected_index });
+    }
+
+    fn open_target_picker(&mut self, snapshot: &WorkspaceSnapshot) {
+        let selected_index = match &self.composer_target {
+            ComposerTarget::Orchestrator => 0,
+            ComposerTarget::AllRunning => 1,
+            ComposerTarget::Task(task_id) => snapshot
+                .tasks
+                .iter()
+                .position(|task| task.task_id == *task_id)
+                .map_or(0, |index| index.saturating_add(2)),
+        };
+        self.overlay = Some(Overlay::TargetPicker { selected_index });
+    }
 }
 
 fn dispatch(action: WorkspaceAction, clear_composer_on_success: bool) -> UiEffect {
@@ -674,13 +788,48 @@ fn mark_clear_on_success(effect: UiEffect) -> UiEffect {
     }
 }
 
-const fn next_focus(focus: FocusPane, forward: bool) -> FocusPane {
+fn next_focus(focus: FocusPane, forward: bool, mode: LayoutMode) -> FocusPane {
+    if mode == LayoutMode::Medium {
+        return match (focus, forward) {
+            (FocusPane::Tasks, true) | (FocusPane::Conversation, false) => FocusPane::Conversation,
+            (FocusPane::Conversation | FocusPane::Inspector, true)
+            | (FocusPane::Composer, false) => FocusPane::Composer,
+            (FocusPane::Composer, true) | (FocusPane::Tasks | FocusPane::Inspector, false) => {
+                FocusPane::Tasks
+            }
+        };
+    }
     match (focus, forward) {
         (FocusPane::Tasks, true) | (FocusPane::Conversation, false) => FocusPane::Conversation,
         (FocusPane::Conversation, true) | (FocusPane::Inspector, false) => FocusPane::Inspector,
         (FocusPane::Inspector, true) | (FocusPane::Composer, false) => FocusPane::Composer,
         (FocusPane::Composer, true) | (FocusPane::Tasks, false) => FocusPane::Tasks,
     }
+}
+
+const fn primary_view_for_focus(focus: FocusPane) -> PrimaryView {
+    match focus {
+        FocusPane::Tasks => PrimaryView::Tasks,
+        FocusPane::Inspector => PrimaryView::Inspector,
+        FocusPane::Conversation | FocusPane::Composer => PrimaryView::Conversation,
+    }
+}
+
+fn move_overlay_selection(selected_index: &mut usize, item_count: usize, code: KeyCode) {
+    if item_count == 0 {
+        *selected_index = 0;
+        return;
+    }
+    let last = item_count.saturating_sub(1);
+    *selected_index = match code {
+        KeyCode::Down | KeyCode::Char('j') => selected_index.saturating_add(1).min(last),
+        KeyCode::Up | KeyCode::Char('k') => selected_index.saturating_sub(1),
+        KeyCode::PageDown => selected_index.saturating_add(10).min(last),
+        KeyCode::PageUp => selected_index.saturating_sub(10),
+        KeyCode::Home => 0,
+        KeyCode::End => last,
+        _ => *selected_index,
+    };
 }
 
 #[cfg(test)]
@@ -691,8 +840,8 @@ mod tests {
     use super::{FocusPane, Overlay, UiEffect, WorkspaceState};
     use crate::chat::{
         ComposerTarget, DaemonConnectivity, IntegrationApprovalCard, IntegrationSourceSummary,
-        MAX_COMPOSER_BYTES, PlanApprovalCard, PlanNodeSummary, TaskControlIntent, TaskSummary,
-        TimelineEntry, WorkspaceAction, WorkspaceSnapshot,
+        MAX_COMPOSER_BYTES, PlanApprovalCard, PlanNodeSummary, TaskControlIntent,
+        TaskPrimaryControl, TaskSummary, TimelineEntry, WorkspaceAction, WorkspaceSnapshot,
     };
 
     fn snapshot() -> WorkspaceSnapshot {
@@ -710,6 +859,7 @@ mod tests {
                     state_symbol: "*".to_owned(),
                     dependency_status: "ready".to_owned(),
                     needs_attention: false,
+                    primary_control: Some(TaskPrimaryControl::Pause),
                 })
                 .collect(),
             ..WorkspaceSnapshot::default()
@@ -996,7 +1146,10 @@ mod tests {
             ),
             UiEffect::Redraw
         );
-        assert_eq!(state.overlay(), Some(&Overlay::TargetPicker));
+        assert_eq!(
+            state.overlay(),
+            Some(&Overlay::TargetPicker { selected_index: 0 })
+        );
         state.handle_key(key(KeyCode::Char('3')), &snapshot, area(110, 30));
         assert_eq!(
             state.composer_target(),
@@ -1237,8 +1390,159 @@ mod tests {
             &snapshot,
             area(110, 30),
         );
-        assert_eq!(state.overlay(), Some(&Overlay::TaskSwitcher));
+        assert_eq!(
+            state.overlay(),
+            Some(&Overlay::TaskSwitcher {
+                selected_index: Some(0)
+            })
+        );
         state.handle_key(key(KeyCode::Esc), &snapshot, area(110, 30));
         assert_eq!(state.overlay(), None);
+    }
+
+    #[test]
+    fn focus_ring_tracks_visible_panes_at_every_width_boundary() {
+        let snapshot = snapshot();
+        for (width, expected_effect, expected_focus) in [
+            (
+                59,
+                UiEffect::Feedback(crate::chat::ActionFeedback::info(
+                    "terminal is too narrow for mutations; resize to at least 60 columns",
+                )),
+                FocusPane::Conversation,
+            ),
+            (60, UiEffect::Redraw, FocusPane::Inspector),
+            (79, UiEffect::Redraw, FocusPane::Inspector),
+            (80, UiEffect::Redraw, FocusPane::Composer),
+            (109, UiEffect::Redraw, FocusPane::Composer),
+            (110, UiEffect::Redraw, FocusPane::Inspector),
+        ] {
+            let mut state = WorkspaceState::default();
+            state.set_focus(FocusPane::Conversation);
+            assert_eq!(
+                state.handle_key(key(KeyCode::Tab), &snapshot, area(width, 24)),
+                expected_effect,
+                "unexpected effect at width {width}",
+            );
+            assert_eq!(
+                state.focus(),
+                expected_focus,
+                "focus pointed at a hidden pane at width {width}",
+            );
+        }
+    }
+
+    #[test]
+    fn task_switcher_previews_without_committing_until_enter() {
+        let snapshot = snapshot();
+        let mut state = WorkspaceState::default();
+        state.select_task(Some("task-01".to_owned()));
+        state.reconcile_snapshot(&snapshot);
+
+        state.handle_key(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+            &snapshot,
+            area(110, 30),
+        );
+        state.handle_key(key(KeyCode::Down), &snapshot, area(110, 30));
+        assert_eq!(state.selected_task(), Some("task-01"));
+        state.handle_key(key(KeyCode::Esc), &snapshot, area(110, 30));
+        assert_eq!(state.selected_task(), Some("task-01"));
+
+        state.handle_key(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+            &snapshot,
+            area(110, 30),
+        );
+        state.handle_key(key(KeyCode::Down), &snapshot, area(110, 30));
+        state.handle_key(key(KeyCode::Enter), &snapshot, area(110, 30));
+        assert_eq!(state.selected_task(), Some("task-02"));
+    }
+
+    #[test]
+    fn target_picker_reaches_task_one_hundred_with_end_and_enter() {
+        let mut snapshot = snapshot();
+        snapshot.tasks = (1..=100)
+            .map(|number| TaskSummary {
+                task_id: format!("task-{number:03}"),
+                title: format!("Task {number}"),
+                state: "running".to_owned(),
+                state_symbol: "*".to_owned(),
+                dependency_status: "ready".to_owned(),
+                needs_attention: false,
+                primary_control: Some(TaskPrimaryControl::Pause),
+            })
+            .collect();
+        let mut state = WorkspaceState::default();
+        state.handle_key(
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+            &snapshot,
+            area(80, 24),
+        );
+        state.handle_key(key(KeyCode::End), &snapshot, area(80, 24));
+        state.handle_key(key(KeyCode::Enter), &snapshot, area(80, 24));
+        assert_eq!(
+            state.composer_target(),
+            &ComposerTarget::Task("task-100".to_owned())
+        );
+    }
+
+    #[test]
+    fn enter_on_a_medium_task_opens_the_inspector_overlay() {
+        let snapshot = snapshot();
+        let mut state = WorkspaceState::default();
+        state.select_task(Some("task-01".to_owned()));
+        state.reconcile_snapshot(&snapshot);
+        state.set_focus(FocusPane::Tasks);
+
+        assert_eq!(
+            state.handle_key(key(KeyCode::Enter), &snapshot, area(80, 24)),
+            UiEffect::Redraw
+        );
+        assert_eq!(state.overlay(), Some(&Overlay::Inspector));
+    }
+
+    #[test]
+    fn resizing_a_focused_wide_inspector_opens_the_medium_overlay() {
+        let mut state = WorkspaceState::default();
+        state.set_focus(FocusPane::Inspector);
+
+        state.reconcile_layout(area(80, 24));
+
+        assert_eq!(state.focus(), FocusPane::Tasks);
+        assert_eq!(state.overlay(), Some(&Overlay::Inspector));
+    }
+
+    #[test]
+    fn ctrl_space_uses_the_selected_tasks_typed_primary_control() {
+        let mut snapshot = snapshot();
+        let mut state = WorkspaceState::default();
+        state.select_task(Some("task-01".to_owned()));
+        state.reconcile_snapshot(&snapshot);
+        let ctrl_space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL);
+
+        snapshot.tasks[0].primary_control = Some(TaskPrimaryControl::Resume);
+        assert_eq!(
+            state.handle_key(ctrl_space, &snapshot, area(80, 24)),
+            super::dispatch(
+                WorkspaceAction::RequestTaskControl {
+                    task_id: "task-01".to_owned(),
+                    intent: TaskControlIntent::Resume,
+                },
+                false,
+            )
+        );
+
+        snapshot.tasks[0].primary_control = Some(TaskPrimaryControl::Pause);
+        assert_eq!(
+            state.handle_key(ctrl_space, &snapshot, area(80, 24)),
+            super::dispatch(
+                WorkspaceAction::RequestTaskControl {
+                    task_id: "task-01".to_owned(),
+                    intent: TaskControlIntent::Pause,
+                },
+                false,
+            )
+        );
     }
 }
