@@ -43,6 +43,13 @@ pub struct ReviewMetrics {
     pub safe_scroll: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CancelMetrics {
+    pub identity_visual_lines: usize,
+    pub footer_visual_lines: usize,
+    pub fully_visible: bool,
+}
+
 #[must_use]
 pub fn modal_geometry(area: Rect, document: &OverlayDocument) -> ModalGeometry {
     let modal = inset(area, HORIZONTAL_MARGIN, VERTICAL_MARGIN);
@@ -224,6 +231,39 @@ pub fn integration_document(card: &IntegrationApprovalCard) -> OverlayDocument {
         identity,
         body,
         approvable: card.approvable,
+    }
+}
+
+#[must_use]
+pub fn cancel_document(task_id: &str) -> OverlayDocument {
+    OverlayDocument {
+        title: " CANCEL EXACT TASK? ",
+        identity: vec![field("captured_task_id", task_id)],
+        body: vec![
+            "[READY] y cancel exact task".to_owned(),
+            "n/Esc close without cancelling".to_owned(),
+            "captured identity and action are fully visible".to_owned(),
+        ],
+        approvable: true,
+    }
+}
+
+#[must_use]
+pub fn cancel_metrics(document: &OverlayDocument, geometry: ModalGeometry) -> CancelMetrics {
+    let identity_inner = bordered_inner(geometry.identity);
+    let identity_visual_lines = visual_line_count(&document.identity, identity_inner.width);
+    let footer_visual_lines = visual_line_count(&document.body, geometry.footer.width);
+    let fully_visible = identity_inner.width > 0
+        && identity_inner.height > 0
+        && identity_visual_lines > 0
+        && identity_visual_lines <= usize::from(identity_inner.height)
+        && geometry.footer.width > 0
+        && geometry.footer.height == FOOTER_HEIGHT
+        && footer_visual_lines <= usize::from(geometry.footer.height);
+    CancelMetrics {
+        identity_visual_lines,
+        footer_visual_lines,
+        fully_visible,
     }
 }
 

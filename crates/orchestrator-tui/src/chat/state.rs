@@ -5,9 +5,9 @@ use super::input::{PaletteCommand, parse_palette_command, parse_submission};
 use crate::chat::{
     ActionFeedback, ComposerBuffer, ComposerTarget, InsertOutcome, LayoutMode, MAX_COMPOSER_BYTES,
     OverlayDocument, PrimaryView, ReviewLayoutKey, ReviewMetrics, TaskControlIntent,
-    WorkspaceAction, WorkspaceSnapshot, compute_layout, integration_authority,
-    integration_document, layout_key, modal_geometry, plan_authority, plan_document,
-    review_metrics,
+    WorkspaceAction, WorkspaceSnapshot, cancel_document, cancel_metrics, compute_layout,
+    integration_authority, integration_document, layout_key, modal_geometry, plan_authority,
+    plan_document, review_metrics,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -42,6 +42,7 @@ pub enum Overlay {
         scroll: usize,
         layout_key: ReviewLayoutKey,
         reviewed_key: Option<ReviewLayoutKey>,
+        observed_area: Rect,
     },
     IntegrationApprovalConfirmation {
         batch_id: String,
@@ -49,6 +50,7 @@ pub enum Overlay {
         scroll: usize,
         layout_key: ReviewLayoutKey,
         reviewed_key: Option<ReviewLayoutKey>,
+        observed_area: Rect,
     },
     CancelConfirmation {
         task_id: String,
@@ -185,20 +187,42 @@ impl WorkspaceState {
             Overlay::ApprovalConfirmation {
                 layout_key,
                 reviewed_key,
+                observed_area,
                 ..
             }
             | Overlay::IntegrationApprovalConfirmation {
                 layout_key,
                 reviewed_key,
+                observed_area,
                 ..
             } => {
-                layout_key == &current.key
+                observed_area == &area
+                    && layout_key == &current.key
                     && reviewed_key
                         .as_ref()
                         .is_some_and(|reviewed| reviewed == &current.key)
             }
             _ => false,
         }
+    }
+
+    #[must_use]
+    pub(crate) fn cancel_confirmation_ready(
+        &self,
+        snapshot: &WorkspaceSnapshot,
+        area: Rect,
+    ) -> bool {
+        let Some(Overlay::CancelConfirmation { task_id }) = self.overlay.as_ref() else {
+            return false;
+        };
+        if snapshot.read_only_reason.is_some()
+            || !snapshot.tasks.iter().any(|task| task.task_id == *task_id)
+        {
+            return false;
+        }
+        let document = cancel_document(task_id);
+        let geometry = modal_geometry(area, &document);
+        cancel_metrics(&document, geometry).fully_visible
     }
 
     pub fn reconcile_snapshot(&mut self, snapshot: &WorkspaceSnapshot) {
@@ -294,6 +318,13 @@ impl WorkspaceState {
     }
 
     pub fn reconcile_layout(&mut self, area: Rect) {
+        if let Some((scroll, _, reviewed_key, observed_area)) = review_state_mut(&mut self.overlay)
+            && *observed_area != area
+        {
+            *scroll = 0;
+            *reviewed_key = None;
+            *observed_area = area;
+        }
         let mode = compute_layout(area, self.primary_view).mode;
         if mode == LayoutMode::Medium && self.focus == FocusPane::Inspector {
             self.set_focus(FocusPane::Tasks);
@@ -635,6 +666,11 @@ impl WorkspaceState {
                         "task {task_id} is no longer available; cancel was not sent"
                     )));
                 }
+                if !self.cancel_confirmation_ready(snapshot, area) {
+                    return UiEffect::Feedback(ActionFeedback::warning(
+                        "cancel confirmation is locked; resize to review the full task identity and action",
+                    ));
+                }
                 let action = WorkspaceAction::RequestTaskControl {
                     task_id: task_id.clone(),
                     intent: TaskControlIntent::Cancel,
@@ -667,12 +703,14 @@ impl WorkspaceState {
         };
 
         let mut layout_changed = false;
-        if let Some((scroll, stored_layout, reviewed_key)) = review_state_mut(&mut self.overlay)
+        if let Some((scroll, stored_layout, reviewed_key, observed_area)) =
+            review_state_mut(&mut self.overlay)
             && stored_layout != &current.key
         {
             *stored_layout = current.key.clone();
             *reviewed_key = None;
-            *scroll = (*scroll).min(current.metrics.max_scroll);
+            *scroll = 0;
+            *observed_area = area;
             layout_changed = true;
         }
 
@@ -727,7 +765,10 @@ impl WorkspaceState {
         if !is_review_navigation(key) {
             return UiEffect::None;
         }
-        let Some((scroll, _, reviewed_key)) = review_state_mut(&mut self.overlay) else {
+        if layout_changed {
+            return UiEffect::Redraw;
+        }
+        let Some((scroll, _, reviewed_key, _)) = review_state_mut(&mut self.overlay) else {
             return UiEffect::None;
         };
         if !current.metrics.safe_scroll {
@@ -864,6 +905,7 @@ impl WorkspaceState {
                 scroll: 0,
                 layout_key: key,
                 reviewed_key,
+                observed_area: area,
             });
             return UiEffect::Redraw;
         }
@@ -879,6 +921,7 @@ impl WorkspaceState {
                 scroll: 0,
                 layout_key: key,
                 reviewed_key,
+                observed_area: area,
             });
             return UiEffect::Redraw;
         }
@@ -1071,20 +1114,23 @@ fn review_state_mut(
     &mut usize,
     &mut ReviewLayoutKey,
     &mut Option<ReviewLayoutKey>,
+    &mut Rect,
 )> {
     match overlay.as_mut()? {
         Overlay::ApprovalConfirmation {
             scroll,
             layout_key,
             reviewed_key,
+            observed_area,
             ..
         }
         | Overlay::IntegrationApprovalConfirmation {
             scroll,
             layout_key,
             reviewed_key,
+            observed_area,
             ..
-        } => Some((scroll, layout_key, reviewed_key)),
+        } => Some((scroll, layout_key, reviewed_key, observed_area)),
         _ => None,
     }
 }
@@ -1696,6 +1742,33 @@ mod tests {
     }
 
     #[test]
+    fn reconciled_a_b_a_resize_persistently_invalidates_review_without_query_mutation() {
+        let snapshot = long_planning_snapshot();
+        let area_a = area(110, 30);
+        let area_b = area(60, 20);
+        let mut state = WorkspaceState::default();
+        open_approval(&mut state, &snapshot, area_a);
+        state.handle_key(key(KeyCode::End), &snapshot, area_a);
+        assert!(state.confirmation_ready(&snapshot, area_a));
+
+        assert!(!state.confirmation_ready(&snapshot, area_b));
+        assert!(
+            state.confirmation_ready(&snapshot, area_a),
+            "read-only readiness queries must not mutate the review latch"
+        );
+
+        state.reconcile_layout(area_b);
+        state.reconcile_layout(area_a);
+        assert!(!state.confirmation_ready(&snapshot, area_a));
+        assert!(matches!(
+            state.handle_key(key(KeyCode::Char('y')), &snapshot, area_a),
+            UiEffect::Feedback(_)
+        ));
+        state.handle_key(key(KeyCode::End), &snapshot, area_a);
+        assert!(state.confirmation_ready(&snapshot, area_a));
+    }
+
+    #[test]
     fn changed_content_with_same_plan_identity_relocks_without_comma_collisions() {
         let snapshot = long_planning_snapshot();
         let review_area = area(80, 24);
@@ -1741,6 +1814,45 @@ mod tests {
             UiEffect::Feedback(_)
         ));
         assert!(!state.confirmation_ready(&shorter, review_area));
+    }
+
+    #[test]
+    fn first_navigation_after_document_change_only_invalidates_the_old_review() {
+        let snapshot = long_planning_snapshot();
+        let review_area = area(60, 20);
+        let mut changed = snapshot.clone();
+        let Some(plan) = changed.plan_approval.as_mut() else {
+            return;
+        };
+        plan.nodes.truncate(2);
+        plan.objective = "changed authoritative objective".to_owned();
+
+        let first_events = [
+            KeyEvent::new_with_kind(KeyCode::End, KeyModifiers::NONE, KeyEventKind::Press),
+            KeyEvent::new_with_kind(KeyCode::End, KeyModifiers::NONE, KeyEventKind::Repeat),
+            KeyEvent::new_with_kind(KeyCode::Down, KeyModifiers::NONE, KeyEventKind::Repeat),
+            KeyEvent::new_with_kind(KeyCode::PageDown, KeyModifiers::NONE, KeyEventKind::Repeat),
+        ];
+        for first_event in first_events {
+            let mut state = WorkspaceState::default();
+            open_approval(&mut state, &snapshot, review_area);
+            state.handle_key(key(KeyCode::End), &snapshot, review_area);
+            assert!(state.confirmation_ready(&snapshot, review_area));
+
+            assert_eq!(
+                state.handle_key(first_event, &changed, review_area),
+                UiEffect::Redraw
+            );
+            assert!(!state.confirmation_ready(&changed, review_area));
+            let mut premature_confirmation = state.clone();
+            assert!(matches!(
+                premature_confirmation.handle_key(key(KeyCode::Char('y')), &changed, review_area),
+                UiEffect::Feedback(_)
+            ));
+
+            state.handle_key(key(KeyCode::End), &changed, review_area);
+            assert!(state.confirmation_ready(&changed, review_area));
+        }
     }
 
     #[test]
@@ -1951,6 +2063,37 @@ mod tests {
                 UiEffect::Feedback(_)
             ));
             assert_eq!(state.composer(), "/cancel");
+        }
+    }
+
+    #[test]
+    fn cancel_requires_the_full_captured_identity_and_action_to_be_visible() {
+        for task_id in [
+            "123e4567-e89b-12d3-a456-426614174000".to_owned(),
+            format!("task-{}", "long-identity-".repeat(10)),
+        ] {
+            let mut snapshot = snapshot();
+            snapshot.tasks[0].task_id.clone_from(&task_id);
+            let mut state = WorkspaceState::default();
+            state.select_task(Some(task_id.clone()));
+            state.set_composer("/cancel");
+            assert_eq!(
+                state.handle_key(key(KeyCode::Enter), &snapshot, area(80, 24)),
+                UiEffect::Redraw
+            );
+
+            assert!(matches!(
+                state.handle_key(key(KeyCode::Char('y')), &snapshot, area(60, 8)),
+                UiEffect::Feedback(_)
+            ));
+            assert!(state.overlay().is_some());
+            assert_eq!(state.composer(), "/cancel");
+
+            assert!(matches!(
+                state.handle_key(key(KeyCode::Char('y')), &snapshot, Rect::default()),
+                UiEffect::Feedback(_)
+            ));
+            assert!(state.overlay().is_some());
         }
     }
 

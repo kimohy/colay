@@ -8,8 +8,8 @@ use ratatui::{
 
 use crate::chat::{
     AttentionSeverity, FocusPane, LayoutMode, Overlay, OverlayDocument, WorkspaceSnapshot,
-    WorkspaceState, compute_layout, integration_document, modal_geometry, plan_document,
-    review_metrics,
+    WorkspaceState, cancel_document, cancel_metrics, compute_layout, integration_document,
+    modal_geometry, plan_document, review_metrics,
 };
 
 const MAX_RENDERED_MESSAGES: usize = 100;
@@ -26,6 +26,9 @@ pub fn render_workspace(
             layout.compact_status.unwrap_or(frame.area()),
             snapshot,
         );
+        if let Some(overlay @ Overlay::CancelConfirmation { .. }) = state.overlay() {
+            render_overlay(frame, frame.area(), overlay, snapshot, state);
+        }
         return;
     }
     render_header(frame, layout.header, snapshot);
@@ -445,22 +448,57 @@ fn render_exact_action_overlay(
             true
         }
         Overlay::CancelConfirmation { task_id } => {
-            let overlay_area = centered_rect(area, 72, 40);
-            frame.render_widget(Clear, overlay_area);
-            frame.render_widget(
-                Paragraph::new(vec![
-                    Line::from(format!("task_id: {task_id}")),
-                    Line::default(),
-                    Line::from("y cancel exact task | n/Esc close without cancelling"),
-                ])
-                .block(panel(" CANCEL EXACT TASK? "))
-                .wrap(Wrap { trim: false }),
-                overlay_area,
-            );
+            render_cancel_overlay(frame, area, task_id, snapshot, state);
             true
         }
         _ => false,
     }
+}
+
+fn render_cancel_overlay(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    task_id: &str,
+    snapshot: &WorkspaceSnapshot,
+    state: &WorkspaceState,
+) {
+    let document = cancel_document(task_id);
+    let geometry = modal_geometry(area, &document);
+    let metrics = cancel_metrics(&document, geometry);
+    frame.render_widget(Clear, geometry.modal);
+    if geometry.identity.width > 0 && geometry.identity.height > 0 {
+        frame.render_widget(
+            Paragraph::new(string_lines(&document.identity))
+                .block(panel(document.title))
+                .wrap(Wrap { trim: false }),
+            geometry.identity,
+        );
+    }
+    if geometry.footer.width == 0 || geometry.footer.height == 0 {
+        return;
+    }
+    let footer = if !metrics.fully_visible {
+        vec![
+            "[LOCKED] resize to review full task identity".to_owned(),
+            "cancel action unavailable until fully visible".to_owned(),
+            "n/Esc close without cancelling".to_owned(),
+        ]
+    } else if state.cancel_confirmation_ready(snapshot, area) {
+        document.body
+    } else if snapshot.read_only_reason.is_some() {
+        vec![
+            "[LOCKED] workspace is read only".to_owned(),
+            "cancel action is unavailable".to_owned(),
+            "n/Esc close without cancelling".to_owned(),
+        ]
+    } else {
+        vec![
+            "[LOCKED] captured task is unavailable".to_owned(),
+            "cancel action was not retargeted".to_owned(),
+            "n/Esc close without cancelling".to_owned(),
+        ]
+    };
+    frame.render_widget(Paragraph::new(string_lines(&footer)), geometry.footer);
 }
 
 fn render_review_overlay(
@@ -666,8 +704,8 @@ mod tests {
     use super::render_workspace;
     use crate::chat::{
         AttentionItem, AttentionSeverity, DaemonConnectivity, FocusPane, IntegrationApprovalCard,
-        IntegrationSourceSummary, PlanApprovalCard, PlanNodeSummary, TaskInspector, TaskSummary,
-        TimelineEntry, WorkspaceSnapshot, WorkspaceState, plan_document,
+        IntegrationSourceSummary, Overlay, PlanApprovalCard, PlanNodeSummary, TaskInspector,
+        TaskSummary, TimelineEntry, WorkspaceSnapshot, WorkspaceState, plan_document,
     };
 
     fn snapshot() -> WorkspaceSnapshot {
@@ -797,6 +835,68 @@ mod tests {
             snapshot,
             Rect::new(0, 0, width, height),
         );
+    }
+
+    fn long_blocked_integration_snapshot() -> WorkspaceSnapshot {
+        let mut snapshot = snapshot();
+        snapshot.integration_approval = Some(IntegrationApprovalCard {
+            batch_id: "blocked-batch-reachability".to_owned(),
+            preview_hash: "c".repeat(64),
+            base_revision: "d".repeat(40),
+            destination: ".colay/integration/reachability".to_owned(),
+            sources: (1..=6)
+                .map(|number| IntegrationSourceSummary {
+                    task_id: format!("source-task-{number}"),
+                    checkpoint_id: format!("source-checkpoint-{number}"),
+                    verification_id: format!("source-verification-{number}"),
+                    diff_sha256: format!("{number}").repeat(64),
+                    changed_files: vec![
+                        format!("src/reachable-{number}-alpha.rs"),
+                        format!("src/reachable-{number}-omega.rs"),
+                    ],
+                })
+                .collect(),
+            blockers: vec![
+                "blocker-path-overlap-unique".to_owned(),
+                "blocker-verification-unique".to_owned(),
+            ],
+            approvable: false,
+            resolution_available: true,
+        });
+        snapshot
+    }
+
+    fn review_scroll(overlay: Option<&Overlay>) -> Option<usize> {
+        match overlay {
+            Some(
+                Overlay::ApprovalConfirmation { scroll, .. }
+                | Overlay::IntegrationApprovalConfirmation { scroll, .. },
+            ) => Some(*scroll),
+            _ => None,
+        }
+    }
+
+    fn scroll_through_review(
+        width: u16,
+        height: u16,
+        snapshot: &WorkspaceSnapshot,
+        state: &mut WorkspaceState,
+    ) -> Result<String, io::Error> {
+        let mut frames = Vec::new();
+        for _ in 0..512 {
+            frames.push(rendered_text(width, height, snapshot, state)?);
+            let before = review_scroll(state.overlay());
+            state.handle_key(
+                KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+                snapshot,
+                Rect::new(0, 0, width, height),
+            );
+            let after = review_scroll(state.overlay());
+            if after == before {
+                return Ok(frames.join("\n"));
+            }
+        }
+        Err(io::Error::other("review did not reach its final scroll"))
     }
 
     #[test]
@@ -1007,6 +1107,102 @@ mod tests {
     }
 
     #[test]
+    fn every_long_plan_field_is_reachable_by_scrolling_at_supported_sizes() -> Result<(), io::Error>
+    {
+        let snapshot = long_plan_snapshot();
+        for (width, height) in [(60, 20), (80, 24), (110, 30)] {
+            let mut state = WorkspaceState::default();
+            open_approval(&mut state, &snapshot, width, height);
+            let corpus = scroll_through_review(width, height, &snapshot, &mut state)?;
+            for expected in [
+                "revision-with-a-long-identity-01",
+                &"a".repeat(24),
+                "Review wrapped authoritative content",
+                "alpha, beta",
+                "gamma",
+                "external telemetry",
+                "all visible rows reviewed",
+                "orchestrator-tui",
+                "requirement-01",
+                &"b".repeat(24),
+                "C:/redacted/repository/root",
+                &"c".repeat(24),
+                "check-one",
+                "check-two",
+                "exact plan approval",
+                "proposed_parallelism: 3",
+                "top-level risk",
+                "repository_wide_write_scope: false",
+                "repository_wide_write_scope: true",
+            ] {
+                assert!(
+                    corpus.contains(expected),
+                    "missing reachable plan field `{expected}` at {width}x{height}"
+                );
+            }
+            for number in 1..=8 {
+                for expected in [
+                    format!("node-{number}"),
+                    format!("Node {number}"),
+                    format!("constraint,{number}"),
+                    format!("node {number} passes"),
+                    format!("crates/scope-{number}"),
+                    format!("risk-{number}"),
+                ] {
+                    assert!(
+                        corpus.contains(&expected),
+                        "missing reachable plan node field `{expected}` at {width}x{height}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn every_integration_source_and_blocker_is_reachable_at_supported_sizes()
+    -> Result<(), io::Error> {
+        let snapshot = long_blocked_integration_snapshot();
+        for (width, height) in [(60, 20), (80, 24), (110, 30)] {
+            let mut state = WorkspaceState::default();
+            open_approval(&mut state, &snapshot, width, height);
+            let corpus = scroll_through_review(width, height, &snapshot, &mut state)?;
+            for expected in [
+                "blocked-batch-reachability",
+                &"c".repeat(24),
+                &"d".repeat(24),
+                ".colay/integration/reachability",
+                "blocker-path-overlap-unique",
+                "blocker-verification-unique",
+                "approvable: false",
+                "resolution_available: true",
+                "[BLOCKED] /resolve available",
+            ] {
+                assert!(
+                    corpus.contains(expected),
+                    "missing reachable integration field `{expected}` at {width}x{height}"
+                );
+            }
+            for number in 1..=6 {
+                for expected in [
+                    format!("source-task-{number}"),
+                    format!("source-checkpoint-{number}"),
+                    format!("source-verification-{number}"),
+                    format!("src/reachable-{number}-alpha.rs"),
+                    format!("src/reachable-{number}-omega.rs"),
+                    format!("{number}").repeat(24),
+                ] {
+                    assert!(
+                        corpus.contains(&expected),
+                        "missing reachable integration source `{expected}` at {width}x{height}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn minimum_geometry_keeps_three_footer_rows_visible_and_locked() -> Result<(), io::Error> {
         let snapshot = long_plan_snapshot();
         let mut state = WorkspaceState::default();
@@ -1080,6 +1276,35 @@ mod tests {
         assert!(text.contains("CANCEL EXACT TASK"));
         assert!(text.contains("task-03"));
         assert!(text.contains("y cancel exact task"));
+        Ok(())
+    }
+
+    #[test]
+    fn clipped_cancel_identity_renders_locked_resize_guidance() -> Result<(), io::Error> {
+        let task_id = "123e4567-e89b-12d3-a456-426614174000";
+        let mut snapshot = snapshot();
+        snapshot.tasks[0].task_id = task_id.to_owned();
+        let mut state = WorkspaceState::default();
+        state.select_task(Some(task_id.to_owned()));
+        state.set_composer("/cancel");
+        state.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &snapshot,
+            Rect::new(0, 0, 80, 24),
+        );
+
+        let minimum = rendered_text(60, 8, &snapshot, &state)?;
+        assert!(minimum.contains("[LOCKED]"));
+        assert!(minimum.contains("resize"));
+        assert!(!minimum.contains("[READY] y cancel exact task"));
+
+        let too_small = rendered_text(59, 7, &snapshot, &state)?;
+        assert!(too_small.contains("[LOCKED]"));
+        assert!(too_small.contains("resize"));
+
+        let roomy = rendered_text(80, 24, &snapshot, &state)?;
+        assert!(roomy.contains(task_id));
+        assert!(roomy.contains("[READY] y cancel exact task"));
         Ok(())
     }
 
