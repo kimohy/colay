@@ -265,7 +265,9 @@ impl WorkspaceSnapshot {
     /// valid projection readable until a later authoritative refresh succeeds.
     pub fn degrade_local(&mut self, reason: impl Into<String>) {
         self.daemon = DaemonConnectivity::Offline;
-        self.read_only_reason = Some(escape_terminal_text(&reason.into()));
+        let mut reason = reason.into();
+        sanitize_field(&mut reason);
+        self.read_only_reason = Some(reason);
         self.plan_approval = None;
         self.integration_approval = None;
     }
@@ -493,36 +495,31 @@ pub enum DispatchOutcome {
 impl ActionFeedback {
     #[must_use]
     pub fn info(message: impl Into<String>) -> Self {
-        Self {
-            level: FeedbackLevel::Info,
-            message: escape_terminal_text(&message.into()),
-        }
+        Self::sanitized(FeedbackLevel::Info, message)
     }
 
     #[must_use]
     pub fn unavailable(feature: &str) -> Self {
-        Self {
-            level: FeedbackLevel::Warning,
-            message: escape_terminal_text(&format!(
-                "{feature} becomes available in a later orchestration phase"
-            )),
-        }
+        Self::sanitized(
+            FeedbackLevel::Warning,
+            format!("{feature} becomes available in a later orchestration phase"),
+        )
     }
 
     #[must_use]
     pub fn warning(message: impl Into<String>) -> Self {
-        Self {
-            level: FeedbackLevel::Warning,
-            message: escape_terminal_text(&message.into()),
-        }
+        Self::sanitized(FeedbackLevel::Warning, message)
     }
 
     #[must_use]
     pub fn error(message: impl Into<String>) -> Self {
-        Self {
-            level: FeedbackLevel::Error,
-            message: escape_terminal_text(&message.into()),
-        }
+        Self::sanitized(FeedbackLevel::Error, message)
+    }
+
+    fn sanitized(level: FeedbackLevel, message: impl Into<String>) -> Self {
+        let mut message = message.into();
+        sanitize_field(&mut message);
+        Self { level, message }
     }
 }
 
@@ -574,11 +571,15 @@ fn require_safe_identity(value: &str, field: &'static str) -> Result<(), Workspa
 }
 
 fn sanitize_field(value: &mut String) {
-    *value = escape_terminal_text(value);
+    if let std::borrow::Cow::Owned(escaped) = escape_terminal_text(value) {
+        *value = escaped;
+    }
 }
 
 fn sanitize_multiline_field(value: &mut String) {
-    *value = escape_terminal_text_preserving_newlines(value);
+    if let std::borrow::Cow::Owned(escaped) = escape_terminal_text_preserving_newlines(value) {
+        *value = escaped;
+    }
 }
 
 fn sanitize_optional_field(value: &mut Option<String>) {
@@ -599,7 +600,11 @@ fn valid_hex(value: &str, minimum: usize, maximum: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::io;
+    use std::{
+        hint::black_box,
+        io,
+        time::{Duration, Instant},
+    };
 
     use super::{
         ActionFeedback, AttentionItem, AttentionSeverity, ComposerTarget, DaemonConnectivity,
@@ -770,6 +775,44 @@ mod tests {
 
     fn required<T>(value: Option<T>, field: &str) -> Result<T, io::Error> {
         value.ok_or_else(|| io::Error::other(format!("test fixture is missing {field}")))
+    }
+
+    fn sanitizer_benchmark_snapshot(
+        message_count: usize,
+        message_bytes: usize,
+    ) -> WorkspaceSnapshot {
+        let content = "s".repeat(message_bytes);
+        WorkspaceSnapshot {
+            repository: "safe-repository".to_owned(),
+            session_id: "session-benchmark".to_owned(),
+            session_title: "safe benchmark".to_owned(),
+            session_state: "running".to_owned(),
+            messages: (0..message_count)
+                .map(|index| TimelineEntry {
+                    ordinal: i64::try_from(index).unwrap_or_default(),
+                    message_id: format!("message-{index}"),
+                    role: "agent".to_owned(),
+                    kind: "message".to_owned(),
+                    state: "final".to_owned(),
+                    content: content.clone(),
+                    created_at: "2026-08-09T00:00:00Z".to_owned(),
+                    ..TimelineEntry::default()
+                })
+                .collect(),
+            ..WorkspaceSnapshot::default()
+        }
+    }
+
+    fn benchmark_sanitizer(message_count: usize, message_bytes: usize) -> Duration {
+        const SAMPLES: u32 = 3;
+        let template = sanitizer_benchmark_snapshot(message_count, message_bytes);
+        let mut samples = (0..SAMPLES).map(|_| template.clone()).collect::<Vec<_>>();
+        let started = Instant::now();
+        for sample in &mut samples {
+            sample.sanitize_terminal_text();
+            black_box(sample);
+        }
+        started.elapsed() / SAMPLES
     }
 
     #[test]
@@ -1155,5 +1198,46 @@ mod tests {
         let mut snapshot = sample_snapshot();
         snapshot.degrade_local(HOSTILE_DISPLAY);
         assert_eq!(snapshot.read_only_reason.as_deref(), Some(ESCAPED_DISPLAY));
+    }
+
+    #[test]
+    fn sanitizing_large_safe_fields_preserves_their_string_allocations() -> Result<(), io::Error> {
+        let safe_single_line = "safe \u{d55c}\u{ae00} \u{1f469}\u{200d}\u{1f4bb} ".repeat(16_384);
+        let safe_multiline = format!("{safe_single_line}\n{safe_single_line}");
+        let mut snapshot = complete_snapshot("safe");
+        snapshot.repository = safe_single_line.clone();
+        snapshot.messages[0].content = safe_multiline.clone();
+        required(snapshot.inspector.as_mut(), "inspector")?.instructions[0] =
+            safe_multiline.clone();
+        let repository_pointer = snapshot.repository.as_ptr();
+        let message_pointer = snapshot.messages[0].content.as_ptr();
+        let instruction_pointer =
+            required(snapshot.inspector.as_ref(), "inspector")?.instructions[0].as_ptr();
+
+        snapshot.sanitize_terminal_text();
+
+        assert_eq!(snapshot.repository, safe_single_line);
+        assert_eq!(snapshot.messages[0].content, safe_multiline);
+        assert_eq!(snapshot.repository.as_ptr(), repository_pointer);
+        assert_eq!(snapshot.messages[0].content.as_ptr(), message_pointer);
+        assert_eq!(
+            required(snapshot.inspector.as_ref(), "inspector")?.instructions[0].as_ptr(),
+            instruction_pointer
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "manual allocation-aware sanitizer microbenchmark"]
+    fn sanitizer_microbenchmark() {
+        for (message_count, message_bytes) in
+            [(200_usize, 4_096_usize), (200, 16_384), (1, 1_048_576)]
+        {
+            let elapsed = benchmark_sanitizer(message_count, message_bytes);
+            eprintln!(
+                "sanitizer {message_count}x{message_bytes}: {:.3} ms",
+                elapsed.as_secs_f64() * 1_000.0
+            );
+        }
     }
 }

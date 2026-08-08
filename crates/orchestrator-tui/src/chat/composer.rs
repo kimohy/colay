@@ -137,7 +137,7 @@ impl ComposerBuffer {
         let mut used_columns: usize = 0;
 
         while start_index > 0 {
-            let candidate_width = UnicodeWidthStr::width(presented[start_index - 1].as_str());
+            let candidate_width = UnicodeWidthStr::width(presented[start_index - 1].as_ref());
             if used_columns.saturating_add(candidate_width) > available_columns {
                 break;
             }
@@ -147,7 +147,7 @@ impl ComposerBuffer {
 
         let cursor_column = used_columns;
         while end_index + 1 < boundaries.len() {
-            let candidate_width = UnicodeWidthStr::width(presented[end_index].as_str());
+            let candidate_width = UnicodeWidthStr::width(presented[end_index].as_ref());
             if used_columns.saturating_add(candidate_width) > available_columns {
                 break;
             }

@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 pub(crate) fn normalize_paste(value: &str) -> String {
     let mut normalized = String::with_capacity(value.len());
     let mut in_whitespace_run = false;
@@ -15,28 +17,83 @@ pub(crate) fn normalize_paste(value: &str) -> String {
     normalized
 }
 
-pub(crate) fn escape_terminal_text(value: &str) -> String {
+pub(crate) fn escape_terminal_text(value: &str) -> Cow<'_, str> {
     escape_terminal_text_impl(value, false)
 }
 
-pub(crate) fn escape_terminal_text_preserving_newlines(value: &str) -> String {
+pub(crate) fn escape_terminal_text_preserving_newlines(value: &str) -> Cow<'_, str> {
     escape_terminal_text_impl(value, true)
 }
 
-fn escape_terminal_text_impl(value: &str, preserve_newlines: bool) -> String {
-    value
-        .chars()
-        .map(|character| {
-            if preserve_newlines && character == '\n' {
-                return character.to_string();
-            }
-            if requires_visible_escape(character) {
-                format!("[U+{:04X}]", u32::from(character))
-            } else {
-                character.to_string()
-            }
-        })
-        .collect()
+fn escape_terminal_text_impl(value: &str, preserve_newlines: bool) -> Cow<'_, str> {
+    let additional_capacity = additional_escape_capacity(value, preserve_newlines);
+    if additional_capacity == 0 {
+        return Cow::Borrowed(value);
+    }
+
+    let mut escaped = String::with_capacity(value.len() + additional_capacity);
+    for character in value.chars() {
+        if should_escape(character, preserve_newlines) {
+            push_visible_escape(&mut escaped, character);
+        } else {
+            escaped.push(character);
+        }
+    }
+    Cow::Owned(escaped)
+}
+
+fn additional_escape_capacity(value: &str, preserve_newlines: bool) -> usize {
+    let mut ascii_additional_capacity = 0;
+    for byte in value.bytes() {
+        if !byte.is_ascii() {
+            return value
+                .chars()
+                .filter(|character| should_escape(*character, preserve_newlines))
+                .map(|character| visible_escape_len(character) - character.len_utf8())
+                .sum();
+        }
+        if should_escape(char::from(byte), preserve_newlines) {
+            ascii_additional_capacity += visible_escape_len(char::from(byte)) - 1;
+        }
+    }
+    ascii_additional_capacity
+}
+
+fn push_visible_escape(output: &mut String, character: char) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+
+    let code = u32::from(character);
+    let digit_count = visible_escape_digits(code);
+    let mut digits = [0_u8; 6];
+    let mut remaining = code;
+    for digit in digits[..digit_count].iter_mut().rev() {
+        *digit = HEX[(remaining & 0x0f) as usize];
+        remaining >>= 4;
+    }
+
+    output.push_str("[U+");
+    for digit in &digits[..digit_count] {
+        output.push(char::from(*digit));
+    }
+    output.push(']');
+}
+
+fn visible_escape_len(character: char) -> usize {
+    visible_escape_digits(u32::from(character)) + 4
+}
+
+const fn visible_escape_digits(code: u32) -> usize {
+    if code <= 0xffff {
+        4
+    } else if code <= 0xfffff {
+        5
+    } else {
+        6
+    }
+}
+
+const fn should_escape(character: char, preserve_newlines: bool) -> bool {
+    requires_visible_escape(character) && !(preserve_newlines && character == '\n')
 }
 
 pub(crate) fn contains_unsafe_terminal_text(value: &str) -> bool {
@@ -66,6 +123,8 @@ const fn requires_visible_escape(character: char) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::{borrow::Cow, io};
+
     use super::{
         contains_unsafe_terminal_text, escape_terminal_text,
         escape_terminal_text_preserving_newlines, normalize_paste,
@@ -118,6 +177,32 @@ mod tests {
             escape_terminal_text(&escape_terminal_text("\u{1b}\u{202e}")),
             "[U+001B][U+202E]"
         );
+    }
+
+    #[test]
+    fn escape_ownership_borrows_safe_text_and_owns_visible_replacements() -> Result<(), io::Error> {
+        let safe = "safe \u{d55c}\u{ae00} \u{1f469}\u{200d}\u{1f4bb}".repeat(1_024);
+        let Cow::Borrowed(borrowed) = escape_terminal_text(&safe) else {
+            return Err(io::Error::other(
+                "safe terminal text allocated a replacement",
+            ));
+        };
+        assert!(std::ptr::eq(borrowed.as_ptr(), safe.as_ptr()));
+        let safe_multiline = format!("{safe}\n{safe}");
+        let Cow::Borrowed(_) = escape_terminal_text_preserving_newlines(&safe_multiline) else {
+            return Err(io::Error::other(
+                "safe multiline text allocated a replacement",
+            ));
+        };
+        assert_eq!(
+            escape_terminal_text("unsafe \u{1b}\u{206a}"),
+            Cow::<str>::Owned("unsafe [U+001B][U+206A]".to_owned())
+        );
+        assert_eq!(
+            escape_terminal_text_preserving_newlines("unsafe\n\u{1b}"),
+            Cow::<str>::Owned("unsafe\n[U+001B]".to_owned())
+        );
+        Ok(())
     }
 
     #[test]

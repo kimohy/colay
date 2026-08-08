@@ -1314,7 +1314,9 @@ fn dashboard_authority_issue(value: &str, field: &str) -> Option<String> {
 }
 
 fn sanitize_dashboard_field(value: &mut String) {
-    *value = escape_terminal_text(value);
+    if let std::borrow::Cow::Owned(escaped) = escape_terminal_text(value) {
+        *value = escaped;
+    }
 }
 
 fn sanitize_dashboard_optional_field(value: &mut Option<String>) {

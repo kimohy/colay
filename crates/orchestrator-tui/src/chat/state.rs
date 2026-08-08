@@ -204,8 +204,14 @@ impl WorkspaceState {
         self.feedback.as_ref()
     }
 
-    pub fn set_feedback(&mut self, mut feedback: ActionFeedback) -> bool {
-        feedback.message = escape_terminal_text(&feedback.message);
+    pub fn set_feedback(&mut self, feedback: ActionFeedback) {
+        self.set_feedback_changed(feedback);
+    }
+
+    pub(crate) fn set_feedback_changed(&mut self, mut feedback: ActionFeedback) -> bool {
+        if let std::borrow::Cow::Owned(message) = escape_terminal_text(&feedback.message) {
+            feedback.message = message;
+        }
         let changed = self.feedback.as_ref() != Some(&feedback);
         self.feedback = Some(feedback);
         changed
@@ -1532,10 +1538,11 @@ mod tests {
         let raw = "raw \u{1b}]52;c;secret\u{7}\u{9b}\u{202e}\u{2066}\u{206a}";
         let mut state = WorkspaceState::default();
 
-        state.set_feedback(ActionFeedback {
+        let result: () = state.set_feedback(ActionFeedback {
             level: crate::chat::FeedbackLevel::Error,
             message: raw.to_owned(),
         });
+        assert_eq!(result, ());
 
         assert_eq!(
             state.feedback().map(|feedback| feedback.message.as_str()),

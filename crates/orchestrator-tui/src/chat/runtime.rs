@@ -140,8 +140,14 @@ where
 {
     let source_snapshot = driver
         .refresh(&WorkspaceCursor::default())
-        .map_err(|error| TuiError::Driver(escape_terminal_text(&error.to_string())))?;
-    let mut snapshot = presentation_workspace_snapshot(&source_snapshot)
+        .map_err(|error| {
+            let mut message = error.to_string();
+            if let std::borrow::Cow::Owned(escaped) = escape_terminal_text(&message) {
+                message = escaped;
+            }
+            TuiError::Driver(message)
+        })?;
+    let mut snapshot = presentation_workspace_snapshot(source_snapshot)
         .map_err(|error| TuiError::InvalidControlInput(error.to_string()))?;
     state.reconcile_snapshot(&snapshot);
     let mut last_refresh = Instant::now();
@@ -225,7 +231,7 @@ fn apply_local_effect(effect: UiEffect, state: &mut WorkspaceState) -> bool {
     match effect {
         UiEffect::None => false,
         UiEffect::Redraw => true,
-        UiEffect::Feedback(feedback) => state.set_feedback(feedback),
+        UiEffect::Feedback(feedback) => state.set_feedback_changed(feedback),
         UiEffect::Dispatch(_) => {
             debug_assert!(false, "paste handling must never dispatch");
             false
@@ -244,7 +250,9 @@ fn apply_runtime_effect<D: WorkspaceDriver>(
     match effect {
         UiEffect::None => RuntimeEffect::Continue(false),
         UiEffect::Redraw => RuntimeEffect::Continue(true),
-        UiEffect::Feedback(feedback) => RuntimeEffect::Continue(state.set_feedback(feedback)),
+        UiEffect::Feedback(feedback) => {
+            RuntimeEffect::Continue(state.set_feedback_changed(feedback))
+        }
         UiEffect::Dispatch(PreparedAction {
             action: WorkspaceAction::Quit,
             ..
@@ -268,7 +276,7 @@ fn apply_runtime_effect<D: WorkspaceDriver>(
                 RuntimeEffect::Continue(true)
             }
             Ok(DispatchOutcome::Rejected(feedback)) => {
-                RuntimeEffect::Continue(state.set_feedback(feedback))
+                RuntimeEffect::Continue(state.set_feedback_changed(feedback))
             }
             Err(error) => RuntimeEffect::Continue(latch_mutation_uncertainty(
                 snapshot,
@@ -288,10 +296,26 @@ fn refresh_snapshot<D: WorkspaceDriver>(
     last_refresh: &mut Instant,
     safety: &mut RuntimeSafety,
 ) -> bool {
+    refresh_snapshot_with_completion(driver, snapshot, state, last_refresh, safety, |_, _| {
+        Instant::now()
+    })
+}
+
+fn refresh_snapshot_with_completion<D, F>(
+    driver: &mut D,
+    snapshot: &mut WorkspaceSnapshot,
+    state: &mut WorkspaceState,
+    last_refresh: &mut Instant,
+    safety: &mut RuntimeSafety,
+    completion_time: F,
+) -> bool
+where
+    D: WorkspaceDriver,
+    F: FnOnce(&WorkspaceSnapshot, &WorkspaceState) -> Instant,
+{
     let result = driver.refresh(&snapshot.cursor);
-    *last_refresh = Instant::now();
-    match result {
-        Ok(candidate) => match presentation_workspace_snapshot(&candidate) {
+    let dirty = match result {
+        Ok(candidate) => match presentation_workspace_snapshot(candidate) {
             Ok(candidate) => {
                 let previous_snapshot = snapshot.clone();
                 let previous_state = state.clone();
@@ -319,16 +343,17 @@ fn refresh_snapshot<D: WorkspaceDriver>(
             "workspace refresh failed",
             &error.to_string(),
         ),
-    }
+    };
+    *last_refresh = completion_time(snapshot, state);
+    dirty
 }
 
 fn presentation_workspace_snapshot(
-    source: &WorkspaceSnapshot,
+    mut source: WorkspaceSnapshot,
 ) -> Result<WorkspaceSnapshot, WorkspaceModelError> {
     source.validate()?;
-    let mut presentation = source.clone();
-    presentation.sanitize_terminal_text();
-    Ok(presentation)
+    source.sanitize_terminal_text();
+    Ok(source)
 }
 
 #[derive(Clone)]
@@ -424,7 +449,7 @@ mod tests {
         collections::VecDeque,
         io,
         sync::{Arc, Mutex},
-        time::Duration,
+        time::{Duration, Instant},
     };
 
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -436,8 +461,9 @@ mod tests {
     };
 
     use super::{
-        DriverError, EventSource, INPUT_POLL_INTERVAL, LocalDegradation, WorkspaceDriver,
-        WorkspaceExit, apply_local_effect, run_loop, run_loop_with_state,
+        DriverError, EventSource, INPUT_POLL_INTERVAL, LocalDegradation, RuntimeSafety,
+        WorkspaceDriver, WorkspaceExit, apply_local_effect, presentation_workspace_snapshot,
+        refresh_snapshot_with_completion, run_loop, run_loop_with_state,
     };
     use crate::chat::{
         ActionFeedback, AdministrationIntent, ComposerTarget, DaemonConnectivity, DispatchOutcome,
@@ -1017,6 +1043,80 @@ mod tests {
         assert!(!output.contains('\u{7}'));
         assert_eq!(driver.snapshot, source_before);
         Ok(())
+    }
+
+    #[test]
+    fn accepting_an_owned_safe_snapshot_preserves_its_field_allocations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut source = valid_snapshot();
+        source.messages = vec![TimelineEntry {
+            ordinal: 1,
+            message_id: "message-01".to_owned(),
+            role: "worker".to_owned(),
+            kind: "status".to_owned(),
+            state: "running".to_owned(),
+            content: "safe multiline content\n".repeat(8_192),
+            created_at: "2026-08-09T00:00:00Z".to_owned(),
+            ..TimelineEntry::default()
+        }];
+        let content_pointer = source.messages[0].content.as_ptr();
+
+        let presentation = presentation_workspace_snapshot(source)?;
+
+        assert_eq!(presentation.messages[0].content.as_ptr(), content_pointer);
+        assert_eq!(
+            presentation.messages[0].content,
+            "safe multiline content\n".repeat(8_192)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_timestamp_is_recorded_after_acceptance_and_degradation_processing() {
+        let initial = valid_snapshot();
+        let mut accepted_driver = QueuedDriver::new(hostile_display_snapshot());
+        let mut accepted_snapshot = initial.clone();
+        let mut accepted_state = WorkspaceState::default();
+        let mut accepted_safety = RuntimeSafety::default();
+        let accepted_completion = Instant::now();
+        let mut last_refresh = accepted_completion;
+
+        refresh_snapshot_with_completion(
+            &mut accepted_driver,
+            &mut accepted_snapshot,
+            &mut accepted_state,
+            &mut last_refresh,
+            &mut accepted_safety,
+            |snapshot, _state| {
+                assert!(snapshot.repository.contains("[U+001B]"));
+                assert!(!snapshot.repository.contains('\u{1b}'));
+                accepted_completion
+            },
+        );
+        assert_eq!(last_refresh, accepted_completion);
+
+        let mut invalid = snapshot_with_two_tasks();
+        invalid.tasks[0].task_id = "task\u{202e}".to_owned();
+        let mut degraded_driver = QueuedDriver::new(invalid);
+        let mut degraded_snapshot = initial;
+        let mut degraded_state = WorkspaceState::default();
+        let mut degraded_safety = RuntimeSafety::default();
+        let degraded_completion = accepted_completion + Duration::from_secs(1);
+
+        refresh_snapshot_with_completion(
+            &mut degraded_driver,
+            &mut degraded_snapshot,
+            &mut degraded_state,
+            &mut last_refresh,
+            &mut degraded_safety,
+            |snapshot, state| {
+                assert_eq!(snapshot.daemon, DaemonConnectivity::Offline);
+                assert!(snapshot.read_only_reason.is_some());
+                assert!(state.feedback().is_some());
+                degraded_completion
+            },
+        );
+        assert_eq!(last_refresh, degraded_completion);
     }
 
     #[test]
