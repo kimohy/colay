@@ -130,10 +130,17 @@ also two-step: `/cancel` captures and displays the exact task identity, an
 unmodified `y` confirms only while that identity and the complete action remain
 visible and writable, and `n` or Esc closes without cancelling.
 
+Conversation renders a newest suffix of at most 100 loaded messages.
+`earlier loaded messages are omitted from this conversation tail` identifies
+that logical-entry cap. `earlier rendered rows are outside this visible tail`
+identifies local clipping after terminal-width wrapping. These are independent
+of `older durable messages are outside this loaded window`, which reports the
+daemon's durable-history boundary.
+
 `Ctrl+L` opens **Loaded Log**, which renders at most 100 messages from the
 snapshot already loaded in memory and anchors the visible content to the newest
 wrapped tail. `earlier loaded messages are omitted from this log tail` identifies
-the 100-message in-memory cap. `earlier loaded content is outside this visible
+the 100-message in-memory cap. `earlier rendered rows are outside this visible
 tail` identifies local visual clipping after wrapping. `older durable messages
 are outside this loaded window` means the daemon reports earlier durable history
 that this TUI does not paginate yet. None of these notices promises a

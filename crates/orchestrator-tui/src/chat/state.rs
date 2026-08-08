@@ -454,7 +454,10 @@ impl WorkspaceState {
                 UiEffect::Redraw
             }
             KeyCode::Up | KeyCode::Char('k') if self.focus == FocusPane::Conversation => {
-                self.conversation_scroll = self.conversation_scroll.saturating_add(1);
+                self.conversation_scroll = self
+                    .conversation_scroll
+                    .saturating_add(1)
+                    .min(snapshot.messages.len().saturating_sub(1));
                 UiEffect::Redraw
             }
             KeyCode::Enter if self.focus == FocusPane::Tasks => {
@@ -1397,6 +1400,56 @@ mod tests {
         }
         assert_eq!(state.composer(), "/tmp/a?b q");
         assert_eq!(state.overlay(), None);
+    }
+
+    #[test]
+    fn conversation_navigation_clamps_immediately_for_press_and_repeat_keys() {
+        let mut snapshot = snapshot();
+        snapshot.messages = (1..=3)
+            .map(|ordinal| TimelineEntry {
+                ordinal,
+                message_id: format!("message-{ordinal}"),
+                role: "agent".to_owned(),
+                kind: "agent_message".to_owned(),
+                state: "final".to_owned(),
+                content: format!("message {ordinal}"),
+                ..TimelineEntry::default()
+            })
+            .collect();
+        let mut state = WorkspaceState::default();
+        state.set_focus(FocusPane::Conversation);
+
+        for key in [
+            key(KeyCode::Up),
+            KeyEvent::new_with_kind(KeyCode::Char('k'), KeyModifiers::NONE, KeyEventKind::Repeat),
+        ] {
+            for _ in 0..8 {
+                assert_eq!(
+                    state.handle_key(key, &snapshot, area(60, 20)),
+                    UiEffect::Redraw
+                );
+            }
+            assert_eq!(state.conversation_scroll(), 2);
+        }
+
+        for key in [
+            key(KeyCode::Down),
+            KeyEvent::new_with_kind(KeyCode::Char('j'), KeyModifiers::NONE, KeyEventKind::Repeat),
+        ] {
+            for _ in 0..8 {
+                state.handle_key(key, &snapshot, area(60, 20));
+            }
+            assert_eq!(state.conversation_scroll(), 0);
+        }
+
+        snapshot.messages.truncate(1);
+        for key in [
+            key(KeyCode::Up),
+            KeyEvent::new_with_kind(KeyCode::Char('k'), KeyModifiers::NONE, KeyEventKind::Repeat),
+        ] {
+            state.handle_key(key, &snapshot, area(60, 20));
+            assert_eq!(state.conversation_scroll(), 0);
+        }
     }
 
     #[test]

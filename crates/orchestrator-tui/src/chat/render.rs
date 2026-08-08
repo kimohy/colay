@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use ratatui::{
     Frame,
     layout::{Constraint, Flex, Layout, Rect},
@@ -15,6 +17,11 @@ use crate::chat::{
 };
 
 const MAX_RENDERED_MESSAGES: usize = 100;
+const MAX_TAIL_RENDER_UNITS: usize = u16::MAX as usize;
+const CONVERSATION_CAP_NOTICE: &str =
+    "earlier loaded messages are omitted from this conversation tail";
+const VISUAL_TAIL_NOTICE: &str = "earlier rendered rows are outside this visible tail";
+const DURABLE_HISTORY_NOTICE: &str = "older durable messages are outside this loaded window";
 
 pub fn render_workspace(
     frame: &mut Frame<'_>,
@@ -145,12 +152,11 @@ fn render_conversation(
     } else {
         "older loaded view; Down returns toward newest".to_owned()
     }];
-    let clipping_notice = "earlier loaded content is outside this visible tail";
     if start > 0 {
-        notices.push(clipping_notice.to_owned());
+        notices.push(CONVERSATION_CAP_NOTICE.to_owned());
     }
     if snapshot.has_older_messages {
-        notices.push("older durable messages are outside this loaded window".to_owned());
+        notices.push(DURABLE_HISTORY_NOTICE.to_owned());
     }
     let mut lines = Vec::new();
     for (index, message) in snapshot.messages[start..end].iter().enumerate() {
@@ -177,7 +183,7 @@ fn render_conversation(
             lines.push(Line::from(message.content.as_str()));
         }
     }
-    render_tail_panel(frame, area, title, notices, lines, clipping_notice);
+    render_tail_panel(frame, area, title, notices, lines, VISUAL_TAIL_NOTICE);
 }
 
 fn render_inspector(
@@ -415,6 +421,10 @@ fn render_tail_panel(
         return;
     }
 
+    let (content, content_was_bounded) = bound_tail_lines(content, MAX_TAIL_RENDER_UNITS);
+    if content_was_bounded && !notices.iter().any(|notice| notice == clipping_notice) {
+        notices.push(clipping_notice.to_owned());
+    }
     let base_notice_lines = string_lines(&notices);
     let base_notice_height = wrapped_line_count(&base_notice_lines, inner.width);
     let content_height = wrapped_line_count(&content, inner.width);
@@ -447,13 +457,97 @@ fn render_tail_panel(
     }
     let total = wrapped_line_count(&content, content_area.width);
     let tail_scroll = total.saturating_sub(usize::from(content_area.height));
-    let tail_scroll = u16::try_from(tail_scroll).unwrap_or(u16::MAX);
+    let Ok(tail_scroll) = u16::try_from(tail_scroll) else {
+        let (fallback, _) = bound_tail_lines(content, usize::from(content_area.height));
+        frame.render_widget(
+            Paragraph::new(fallback).wrap(Wrap { trim: false }),
+            content_area,
+        );
+        return;
+    };
     frame.render_widget(
         Paragraph::new(content)
             .wrap(Wrap { trim: false })
             .scroll((tail_scroll, 0)),
         content_area,
     );
+}
+
+fn bound_tail_lines(lines: Vec<Line<'_>>, maximum_units: usize) -> (Vec<Line<'_>>, bool) {
+    let mut remaining = maximum_units;
+    let mut bounded = Vec::with_capacity(lines.len().min(maximum_units));
+    let mut clipped = false;
+
+    for line in lines.into_iter().rev() {
+        if remaining == 0 {
+            clipped = true;
+            break;
+        }
+        let (line, units, line_was_clipped) = bound_line_tail(line, remaining);
+        bounded.push(line);
+        remaining = remaining.saturating_sub(units);
+        if line_was_clipped {
+            clipped = true;
+            break;
+        }
+    }
+    bounded.reverse();
+    (bounded, clipped)
+}
+
+fn bound_line_tail(mut line: Line<'_>, maximum_units: usize) -> (Line<'_>, usize, bool) {
+    let mut remaining = maximum_units;
+    let mut retained = Vec::with_capacity(line.spans.len());
+    let mut clipped = false;
+    let mut retained_graphemes: usize = 0;
+
+    for span in line.spans.into_iter().rev() {
+        if span.content.is_empty() {
+            continue;
+        }
+        if remaining == 0 {
+            clipped = true;
+            break;
+        }
+        let (start, graphemes, has_earlier) = grapheme_suffix(&span.content, remaining);
+        retained_graphemes = retained_graphemes.saturating_add(graphemes);
+        remaining = remaining.saturating_sub(graphemes);
+        retained.push(span_suffix(span, start));
+        if has_earlier {
+            clipped = true;
+            break;
+        }
+    }
+    retained.reverse();
+    line.spans = retained;
+    let units = retained_graphemes.max(1);
+    (line, units, clipped)
+}
+
+fn grapheme_suffix(value: &str, maximum: usize) -> (usize, usize, bool) {
+    let mut graphemes = value.grapheme_indices(true).rev();
+    let mut start = value.len();
+    let mut retained = 0;
+    while retained < maximum {
+        let Some((index, _)) = graphemes.next() else {
+            return (start, retained, false);
+        };
+        start = index;
+        retained = retained.saturating_add(1);
+    }
+    (start, retained, graphemes.next().is_some())
+}
+
+fn span_suffix(span: Span<'_>, start: usize) -> Span<'_> {
+    if start == 0 {
+        return span;
+    }
+    let Span { content, style } = span;
+    let content = match content {
+        Cow::Borrowed(value) => Cow::Borrowed(&value[start..]),
+        Cow::Owned(value) => Cow::Owned(value[start..].to_owned()),
+    };
+    Span { content, style }
 }
 
 fn wrapped_line_count(lines: &[Line<'_>], width: u16) -> usize {
@@ -516,7 +610,8 @@ fn render_overlay(
         Overlay::Help => (
             " HELP ",
             vec![
-                Line::from("Tab/Shift+Tab panes | j/k move | Enter select/send"),
+                Line::from("Tab/Shift+Tab panes | j/k tasks/pickers | Enter select/send"),
+                Line::from("Review: arrows PageUp/PageDown Home/End"),
                 Line::from("Ctrl+P tasks | Ctrl+O overview | Ctrl+L log"),
                 Line::from("Ctrl+T target | Ctrl+Space pause/resume | / commands"),
                 Line::from("Esc close | q quit outside composer"),
@@ -562,7 +657,7 @@ fn render_loaded_log(frame: &mut Frame<'_>, area: Rect, snapshot: &WorkspaceSnap
             " LOADED LOG ",
             vec!["No messages in this loaded window".to_owned()],
             Vec::new(),
-            "earlier loaded content is outside this visible tail",
+            VISUAL_TAIL_NOTICE,
         );
         return;
     }
@@ -572,7 +667,7 @@ fn render_loaded_log(frame: &mut Frame<'_>, area: Rect, snapshot: &WorkspaceSnap
         notices.push("earlier loaded messages are omitted from this log tail".to_owned());
     }
     if snapshot.has_older_messages {
-        notices.push("older durable messages are outside this loaded window".to_owned());
+        notices.push(DURABLE_HISTORY_NOTICE.to_owned());
     }
     let lines = snapshot
         .messages
@@ -588,7 +683,7 @@ fn render_loaded_log(frame: &mut Frame<'_>, area: Rect, snapshot: &WorkspaceSnap
         " LOADED LOG ",
         notices,
         lines,
-        "earlier loaded content is outside this visible tail",
+        VISUAL_TAIL_NOTICE,
     );
 }
 
@@ -904,9 +999,14 @@ mod tests {
         backend::TestBackend,
         buffer::Cell,
         layout::{Position, Rect},
+        text::Line,
     };
+    use unicode_segmentation::UnicodeSegmentation;
 
-    use super::{render_composer, render_workspace};
+    use super::{
+        MAX_TAIL_RENDER_UNITS, bound_tail_lines, render_composer, render_tail_panel,
+        render_workspace,
+    };
     use crate::chat::{
         ActionFeedback, AttentionItem, AttentionSeverity, DaemonConnectivity, FocusPane,
         IntegrationApprovalCard, IntegrationSourceSummary, Overlay, PlanApprovalCard,
@@ -1728,7 +1828,8 @@ mod tests {
             .collect();
         snapshot.has_older_messages = true;
         let text = rendered_text(160, 40, &snapshot, &WorkspaceState::default())?;
-        assert!(text.contains("earlier loaded content is outside this visible tail"));
+        assert!(text.contains("earlier loaded messages are omitted from this conversation tail"));
+        assert!(text.contains("earlier rendered rows are outside this visible tail"));
         assert!(text.contains("older durable messages are outside this loaded window"));
         assert!(text.contains("message content 1000"));
         assert!(!text.contains("message content 1 "));
@@ -1760,7 +1861,7 @@ mod tests {
 
             let text = rendered_text(160, 40, &snapshot, &WorkspaceState::default())?;
             assert_eq!(
-                text.contains("earlier loaded content is outside this visible tail"),
+                text.contains("earlier rendered rows are outside this visible tail"),
                 loaded_copy
             );
             assert_eq!(
@@ -1809,7 +1910,7 @@ mod tests {
                 assert!(text.contains("older durable messages"));
                 assert!(text.contains("loaded"));
                 assert!(text.contains("window"));
-                assert!(text.contains("earlier loaded content"));
+                assert!(text.contains("earlier rendered rows"));
                 assert!(text.contains("visible tail"));
             }
         }
@@ -1856,6 +1957,79 @@ mod tests {
         );
         let returned = rendered_text(60, 20, &snapshot, &state)?;
         assert!(returned.contains("NAVIGATION-MARKER-3"));
+
+        for _ in 0..16 {
+            state.handle_key(
+                KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+                &snapshot,
+                Rect::new(0, 0, 60, 20),
+            );
+            state.handle_key(
+                KeyEvent::new_with_kind(
+                    KeyCode::Char('k'),
+                    KeyModifiers::NONE,
+                    crossterm::event::KeyEventKind::Repeat,
+                ),
+                &snapshot,
+                Rect::new(0, 0, 60, 20),
+            );
+        }
+        assert_eq!(state.conversation_scroll(), 2);
+        let oldest = rendered_text(60, 20, &snapshot, &state)?;
+        assert!(oldest.contains("NAVIGATION-MARKER-1"));
+        assert!(!oldest.contains("No messages"));
+
+        state.handle_key(
+            KeyEvent::new_with_kind(
+                KeyCode::Char('j'),
+                KeyModifiers::NONE,
+                crossterm::event::KeyEventKind::Repeat,
+            ),
+            &snapshot,
+            Rect::new(0, 0, 60, 20),
+        );
+        assert_eq!(state.conversation_scroll(), 1);
+        let newer = rendered_text(60, 20, &snapshot, &state)?;
+        assert!(newer.contains("NAVIGATION-MARKER-2"));
+        Ok(())
+    }
+
+    #[test]
+    fn conversation_notices_distinguish_cap_visual_and_durable_history() -> Result<(), io::Error> {
+        const CAP: &str = "earlier loaded messages are omitted from this conversation tail";
+        const VISUAL: &str = "earlier rendered rows are outside this visible tail";
+        const DURABLE: &str = "older durable messages are outside this loaded window";
+
+        for (name, count, height, durable, cap, visual) in [
+            ("cap-only", 101, 400, false, true, false),
+            ("visual-only", 12, 40, false, false, true),
+            ("both", 101, 40, false, true, true),
+            ("durable-only", 1, 40, true, false, false),
+            ("neither", 1, 40, false, false, false),
+        ] {
+            let mut snapshot = snapshot();
+            snapshot.messages = (1..=count)
+                .map(|ordinal| TimelineEntry {
+                    ordinal,
+                    message_id: format!("message-{ordinal}"),
+                    role: "agent".to_owned(),
+                    kind: "agent_message".to_owned(),
+                    state: "final".to_owned(),
+                    content: format!("message {ordinal}"),
+                    ..TimelineEntry::default()
+                })
+                .collect();
+            snapshot.has_older_messages = durable;
+
+            let text = rendered_text(160, height, &snapshot, &WorkspaceState::default())?;
+            assert_eq!(text.contains(CAP), cap, "cap mismatch for {name}");
+            assert_eq!(text.contains(VISUAL), visual, "visual mismatch for {name}");
+            assert_eq!(
+                text.contains(DURABLE),
+                durable,
+                "durable mismatch for {name}"
+            );
+        }
         Ok(())
     }
 
@@ -1932,10 +2106,120 @@ mod tests {
             if height > 8 {
                 assert!(text.contains("older durable messages"));
                 assert!(text.contains("loaded window"));
-                assert!(text.contains("earlier loaded content"));
+                assert!(text.contains("earlier rendered rows"));
                 assert!(text.contains("visible tail"));
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn loaded_log_notices_distinguish_cap_visual_and_durable_history() -> Result<(), io::Error> {
+        const CAP: &str = "earlier loaded messages are omitted from this log tail";
+        const VISUAL: &str = "earlier rendered rows are outside this visible tail";
+        const DURABLE: &str = "older durable messages are outside this loaded window";
+
+        for (name, count, height, durable, cap, visual) in [
+            ("cap-only", 101, 400, false, true, false),
+            ("visual-only", 30, 30, false, false, true),
+            ("both", 101, 30, false, true, true),
+            ("durable-only", 1, 30, true, false, false),
+            ("neither", 1, 30, false, false, false),
+        ] {
+            let mut snapshot = snapshot();
+            snapshot.messages = (1..=count)
+                .map(|ordinal| TimelineEntry {
+                    ordinal,
+                    message_id: format!("message-{ordinal}"),
+                    role: "agent".to_owned(),
+                    kind: "agent_message".to_owned(),
+                    state: "final".to_owned(),
+                    content: format!("message {ordinal}"),
+                    ..TimelineEntry::default()
+                })
+                .collect();
+            snapshot.has_older_messages = durable;
+            let mut state = WorkspaceState::default();
+            state.handle_key(
+                KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL),
+                &snapshot,
+                Rect::new(0, 0, 160, height),
+            );
+
+            let text = rendered_text(160, height, &snapshot, &state)?;
+            assert_eq!(text.contains(CAP), cap, "cap mismatch for {name}");
+            assert_eq!(text.contains(VISUAL), visual, "visual mismatch for {name}");
+            assert_eq!(
+                text.contains(DURABLE),
+                durable,
+                "durable mismatch for {name}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tail_panel_preserves_newest_marker_above_u16_wrapped_rows() -> Result<(), io::Error> {
+        let width = 12;
+        let height = 5;
+        let marker = "MARK";
+        let wrapped_prefix = "x".repeat((usize::from(u16::MAX) + 4) * 10);
+        let content = format!("{wrapped_prefix}e\u{301}{marker}");
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend)?;
+        terminal.draw(|frame| {
+            render_tail_panel(
+                frame,
+                frame.area(),
+                " TAIL ",
+                vec!["newest".to_owned()],
+                vec![Line::from(content.as_str())],
+                "earlier rendered rows are outside this visible tail",
+            );
+        })?;
+        let text = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(Cell::symbol)
+            .collect::<String>();
+        assert!(text.contains(marker), "newest tail missing from {text:?}");
+        assert!(text.contains("earlier"));
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_tail_slices_only_at_a_grapheme_boundary() {
+        let marker = "MARK";
+        let content = format!("ze\u{301}{}{marker}", "x".repeat(MAX_TAIL_RENDER_UNITS - 5));
+        let (bounded, clipped) =
+            bound_tail_lines(vec![Line::from(content.as_str())], MAX_TAIL_RENDER_UNITS);
+        let retained = bounded[0]
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>();
+
+        assert!(clipped);
+        assert!(retained.starts_with("e\u{301}"));
+        assert!(retained.ends_with(marker));
+        assert_eq!(retained.graphemes(true).count(), MAX_TAIL_RENDER_UNITS);
+    }
+
+    #[test]
+    fn help_scopes_picker_and_exact_review_navigation() -> Result<(), io::Error> {
+        let snapshot = snapshot();
+        let mut state = WorkspaceState::default();
+        state.handle_key(
+            KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE),
+            &snapshot,
+            Rect::new(0, 0, 160, 50),
+        );
+
+        let text = rendered_text(160, 50, &snapshot, &state)?;
+        assert!(text.contains("j/k tasks/pickers"));
+        assert!(text.contains("Review: arrows PageUp/PageDown Home/End"));
         Ok(())
     }
 

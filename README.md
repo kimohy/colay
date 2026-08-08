@@ -103,9 +103,10 @@ the exact selected task; only a subsequent unmodified `y` cancels, while `n` or
 Esc closes it. `/admin` opens the preserved five-panel administration dashboard
 and returns to chat without losing the explicit target. The Loaded Log renders
 at most 100 messages from the current loaded projection and anchors its visible
-content to the newest wrapped tail. Separate notices identify local visual
-clipping, the in-memory cap, and older durable history; no notice promises
-load-on-scroll pagination.
+content to the newest wrapped tail. Conversation also bounds each rendered tail
+to 100 logical entries. Separate notices identify the Conversation or Loaded Log
+entry cap, local wrapped-row clipping, and older durable history; no notice
+promises load-on-scroll pagination.
 
 `colay daemon start` is idempotent while its user-global owner lease is healthy; one process serves
 all registered workspaces in that native OS user environment.
