@@ -1,6 +1,7 @@
 //! Terminal dashboard for orchestrator status.
 
 pub mod chat;
+pub(crate) mod terminal_text;
 
 use std::io;
 use std::time::Duration;
