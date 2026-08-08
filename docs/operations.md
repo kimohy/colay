@@ -92,23 +92,48 @@ preparation guidance without creating tasks or leases.
 The text layout and bindings are:
 
 ```text
-wide (>=110):  tasks | conversation | inspector
+wide (>=110):    tasks | conversation | inspector
 medium (80-109): tasks | conversation, inspector overlay
-narrow (60-79): one primary view selected by focus/overview
-compact (<60): status and resize guidance, no mutation
+narrow (60-79):  one primary view selected by focus/overview
+compact (<60 columns or <8 rows): exact dimensions/status, no mutation
 
-Tab / Shift+Tab   traverse panes
-Ctrl+P, /tasks    task switcher
-Ctrl+O            overview
-Ctrl+L            full log
-Ctrl+T            explicit composer target
-?                 help
-/plan             revalidate the newest complete requirement (read-only)
-/integrate        build a read-only sealed result preview
-/approve          confirm the exact current graph or integration hash
-/resolve          create one task for a resolvable integration conflict
-/admin            five-panel administration compatibility view
+default focus          Composer; printable / ? q are text
+Left/Right/Home/End    move the Composer caret by Unicode grapheme
+Backspace/Delete       edit around the grapheme caret
+bracketed paste        normalize to one line; never submit; 4,096-byte limit
+Tab / Shift+Tab        traverse visible panes
+arrows, j/k            move task/picker/review selection
+PageUp/PageDown        move picker/review by a page
+Home/End               first/last picker row or review boundary
+Ctrl+P, /tasks         task switcher
+Ctrl+O                 overview
+Ctrl+L                 Loaded Log (current loaded window only)
+Ctrl+T                 explicit Composer target
+F1                     help from any pane
+?                      help outside Composer; text inside Composer
+/                      commands outside Composer; text inside Composer
+Ctrl+C                 exit; with a draft, press twice consecutively
+q                      exit outside Composer; text inside Composer
+/plan                  revalidate newest complete requirement (read-only)
+/integrate             build a read-only sealed result preview
+/approve               review the exact current graph/integration hash
+/cancel                open exact selected-task Cancel confirmation
+/resolve               create one task for a resolvable integration conflict
+/admin                 five-panel administration compatibility view
 ```
+
+Exact plan and integration reviews use Up/Down, PageUp/PageDown, Home, and End.
+When content does not fit, approval remains locked until the visible end has been
+reached; resize or authoritative-content changes relock the review. Cancel is
+also two-step: `/cancel` captures and displays the exact task identity, an
+unmodified `y` confirms only while that identity and the complete action remain
+visible and writable, and `n` or Esc closes without cancelling.
+
+`Ctrl+L` opens **Loaded Log**, which renders at most 100 messages from the
+snapshot already loaded in memory. `more loaded messages above` means the local
+view clipped part of that snapshot. `older durable messages are outside this
+loaded window` means the daemon reports earlier durable history that this TUI
+does not paginate yet. Neither phrase promises a load-on-scroll operation.
 
 Task selection never changes the composer target. `@task-<id>` is a one-message
 override that atomically records an ordered instruction for that graph task.

@@ -86,7 +86,7 @@ fn render_tasks(
         })
         .collect::<Vec<_>>();
     if snapshot.tasks.is_empty() {
-        items.push(ListItem::new("No tasks yet"));
+        items.push(ListItem::new("No tasks; type a goal"));
     }
     if !snapshot.attention.is_empty() {
         items.push(ListItem::new(Line::from(Span::styled(
@@ -135,10 +135,15 @@ fn render_conversation(
     let start = end.saturating_sub(visible_message_capacity);
     let mut lines = Vec::new();
     if snapshot.messages.is_empty() {
-        lines.push(Line::from("Send a goal to start this conversation"));
+        lines.push(Line::from("No messages; type a goal below and press Enter"));
     }
-    if start > 0 || snapshot.has_older_messages {
-        lines.push(Line::from("... more messages (scroll to load) ..."));
+    if start > 0 {
+        lines.push(Line::from("... more loaded messages above ..."));
+    }
+    if snapshot.has_older_messages {
+        lines.push(Line::from(
+            "older durable messages are outside this loaded window",
+        ));
     }
     for message in &snapshot.messages[start..end] {
         let target = message
@@ -178,7 +183,7 @@ fn render_inspector(
 ) {
     let title = focused_title("INSPECTOR", state.focus() == FocusPane::Inspector);
     let lines = snapshot.inspector.as_ref().map_or_else(
-        || vec![Line::from("Select a task to inspect")],
+        || vec![Line::from("No task; select one")],
         |inspector| {
             let mut lines = vec![
                 Line::from(Span::styled(
@@ -244,19 +249,23 @@ fn render_composer(
     snapshot: &WorkspaceSnapshot,
     state: &WorkspaceState,
 ) {
-    let read_only = snapshot
-        .read_only_reason
-        .as_deref()
-        .map(|reason| format!("READ ONLY: {reason}"));
-    let feedback = state
-        .feedback()
-        .map(|feedback| feedback.message.clone())
-        .or(read_only)
-        .unwrap_or_else(|| "Enter send | Ctrl+T target | / commands | ? help".to_owned());
+    let mut footer = Vec::with_capacity(2);
+    if let Some(reason) = snapshot.read_only_reason.as_deref() {
+        footer.push(format!("READ ONLY: {reason}"));
+    }
+    if let Some(feedback) = state.feedback() {
+        footer.push(format!("{} {}", feedback.level.label(), feedback.message));
+    }
+    let footer = if footer.is_empty() {
+        "Enter send | Ctrl+T target | / commands | ? help".to_owned()
+    } else {
+        footer.join(" | ")
+    };
+    let viewport = state.composer_viewport(area.width);
     let input = if state.composer().is_empty() {
         "Message or /command..."
     } else {
-        state.composer()
+        viewport.text.as_str()
     };
     let lines = vec![
         Line::from(format!(
@@ -269,27 +278,75 @@ fn render_composer(
             state.composer_target().label()
         )),
         Line::from(input),
-        Line::from(feedback),
+        Line::from(footer),
     ];
     frame.render_widget(Paragraph::new(lines), area);
+    let editor_is_active = matches!(state.overlay(), None | Some(Overlay::CommandPalette));
+    if area.width >= 2
+        && area.height >= 2
+        && state.focus() == FocusPane::Composer
+        && editor_is_active
+    {
+        frame.set_cursor_position((
+            area.x.saturating_add(viewport.cursor_column),
+            area.y.saturating_add(1),
+        ));
+    }
 }
 
 fn render_compact(frame: &mut Frame<'_>, area: Rect, snapshot: &WorkspaceSnapshot) {
-    let text = vec![
-        Line::from(Span::styled(
-            "COLAY - safe compact status",
-            Style::default().add_modifier(Modifier::BOLD),
-        )),
+    let (connectivity, execution) = match snapshot.daemon {
+        crate::chat::DaemonConnectivity::Online => {
+            snapshot.read_only_reason.as_deref().map_or_else(
+                || {
+                    (
+                        "daemon online".to_owned(),
+                        "execution may continue in the repository daemon",
+                    )
+                },
+                |reason| {
+                    (
+                        format!("daemon online - READ ONLY: {reason}"),
+                        "execution may continue; controls are disabled",
+                    )
+                },
+            )
+        }
+        crate::chat::DaemonConnectivity::Stale => (
+            snapshot.read_only_reason.as_deref().map_or_else(
+                || "daemon stale - READ ONLY".to_owned(),
+                |reason| format!("daemon stale - READ ONLY: {reason}"),
+            ),
+            "execution status is unknown; controls are disabled",
+        ),
+        crate::chat::DaemonConnectivity::Offline => (
+            snapshot.read_only_reason.as_deref().map_or_else(
+                || "daemon offline - READ ONLY".to_owned(),
+                |reason| format!("daemon offline - READ ONLY: {reason}"),
+            ),
+            "execution status is unknown; controls are disabled",
+        ),
+    };
+    let mut text = vec![Line::from(format!(
+        "terminal {}x{}; minimum interactive size is 60x8",
+        area.width, area.height
+    ))];
+    if area.width < 60 {
+        text.push(Line::from("resize width to at least 60 columns"));
+    }
+    if area.height < 8 {
+        text.push(Line::from("resize height to at least 8 rows"));
+    }
+    text.extend([
+        Line::from(connectivity),
+        Line::from(execution),
         Line::from(format!("session: {}", snapshot.session_title)),
         Line::from(format!(
             "{} running / {} blocked",
             snapshot.running_count, snapshot.blocked_count
         )),
-        Line::default(),
-        Line::from("terminal too narrow; resize to at least 60 columns"),
-        Line::from("execution continues in the repository daemon"),
         Line::from("q or Esc: exit"),
-    ];
+    ]);
     frame.render_widget(
         Paragraph::new(text)
             .block(panel(" COMPACT "))
@@ -335,17 +392,32 @@ fn render_overlay(
                 Line::from(format!("attention {}", snapshot.attention.len())),
             ],
         ),
-        Overlay::FullLog => (
-            " FULL LOG ",
-            snapshot
-                .messages
-                .iter()
-                .rev()
-                .take(MAX_RENDERED_MESSAGES)
-                .rev()
-                .map(|message| Line::from(format!("{}: {}", message.role, message.content)))
-                .collect(),
-        ),
+        Overlay::FullLog => {
+            let mut lines = Vec::new();
+            if snapshot.messages.len() > MAX_RENDERED_MESSAGES {
+                lines.push(Line::from(
+                    "earlier loaded messages are omitted from this view",
+                ));
+            }
+            if snapshot.has_older_messages {
+                lines.push(Line::from(
+                    "older durable messages are outside this loaded window",
+                ));
+            }
+            if snapshot.messages.is_empty() {
+                lines.push(Line::from("No messages in this loaded window"));
+            }
+            lines.extend(
+                snapshot
+                    .messages
+                    .iter()
+                    .rev()
+                    .take(MAX_RENDERED_MESSAGES)
+                    .rev()
+                    .map(|message| Line::from(format!("{}: {}", message.role, message.content))),
+            );
+            (" LOADED LOG ", lines)
+        }
         Overlay::CommandPalette => (
             " COMMAND PALETTE ",
             vec![Line::from(
@@ -605,7 +677,7 @@ fn render_task_switcher(
     selected_index: Option<usize>,
 ) {
     let items = if snapshot.tasks.is_empty() {
-        vec![ListItem::new("No tasks yet")]
+        vec![ListItem::new("No tasks yet; send a goal in Composer")]
     } else {
         snapshot
             .tasks
@@ -699,13 +771,19 @@ mod tests {
     use std::io;
 
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use ratatui::{Terminal, backend::TestBackend, buffer::Cell, layout::Rect};
+    use ratatui::{
+        Terminal,
+        backend::TestBackend,
+        buffer::Cell,
+        layout::{Position, Rect},
+    };
 
-    use super::render_workspace;
+    use super::{render_composer, render_workspace};
     use crate::chat::{
-        AttentionItem, AttentionSeverity, DaemonConnectivity, FocusPane, IntegrationApprovalCard,
-        IntegrationSourceSummary, Overlay, PlanApprovalCard, PlanNodeSummary, TaskInspector,
-        TaskSummary, TimelineEntry, WorkspaceSnapshot, WorkspaceState, plan_document,
+        ActionFeedback, AttentionItem, AttentionSeverity, DaemonConnectivity, FocusPane,
+        IntegrationApprovalCard, IntegrationSourceSummary, Overlay, PlanApprovalCard,
+        PlanNodeSummary, TaskInspector, TaskSummary, TimelineEntry, UiEffect, WorkspaceSnapshot,
+        WorkspaceState, plan_document,
     };
 
     fn snapshot() -> WorkspaceSnapshot {
@@ -778,6 +856,45 @@ mod tests {
             .iter()
             .map(Cell::symbol)
             .collect())
+    }
+
+    fn rendered_cursor(
+        width: u16,
+        height: u16,
+        snapshot: &WorkspaceSnapshot,
+        state: &WorkspaceState,
+    ) -> Result<Position, io::Error> {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend)?;
+        terminal.draw(|frame| render_workspace(frame, snapshot, state))?;
+        terminal.get_cursor_position()
+    }
+
+    fn cursor_after_render_from(
+        width: u16,
+        height: u16,
+        initial: Position,
+        snapshot: &WorkspaceSnapshot,
+        state: &WorkspaceState,
+    ) -> Result<Position, io::Error> {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend)?;
+        terminal.set_cursor_position(initial)?;
+        terminal.draw(|frame| render_workspace(frame, snapshot, state))?;
+        terminal.get_cursor_position()
+    }
+
+    fn composer_cursor_in_area(
+        area: Rect,
+        initial: Position,
+        snapshot: &WorkspaceSnapshot,
+        state: &WorkspaceState,
+    ) -> Result<Position, io::Error> {
+        let backend = TestBackend::new(30, 12);
+        let mut terminal = Terminal::new(backend)?;
+        terminal.set_cursor_position(initial)?;
+        terminal.draw(|frame| render_composer(frame, area, snapshot, state))?;
+        terminal.get_cursor_position()
     }
 
     fn long_plan_snapshot() -> WorkspaceSnapshot {
@@ -972,6 +1089,247 @@ mod tests {
     }
 
     #[test]
+    fn focused_composer_places_unicode_aware_cursor_at_every_supported_size()
+    -> Result<(), io::Error> {
+        let snapshot = snapshot();
+        for (width, height, input_y) in [(60, 20, 18), (80, 24, 22), (110, 30, 28), (160, 50, 48)] {
+            for (input, expected_x) in [("abc", 3), ("한글", 4), ("🙂a", 3)] {
+                let mut state = WorkspaceState::default();
+                state.set_composer(input);
+
+                assert_eq!(
+                    rendered_cursor(width, height, &snapshot, &state)?,
+                    Position::new(expected_x, input_y),
+                    "wrong cursor for `{input}` at {width}x{height}"
+                );
+            }
+
+            let mut state = WorkspaceState::default();
+            state.set_composer("x".repeat(usize::from(width) + 8));
+            assert_eq!(
+                rendered_cursor(width, height, &snapshot, &state)?,
+                Position::new(width - 1, input_y),
+                "long-input cursor escaped {width}x{height}"
+            );
+            let text = rendered_text(width, height, &snapshot, &state)?;
+            assert!(text.contains(&"x".repeat(usize::from(width - 1))));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn composer_cursor_respects_nonzero_origin_combining_graphemes_and_middle_edits()
+    -> Result<(), io::Error> {
+        let snapshot = snapshot();
+        let mut state = WorkspaceState::default();
+        state.set_composer("Ae\u{301}🙂z");
+        state.handle_key(
+            KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
+            &snapshot,
+            Rect::new(0, 0, 80, 24),
+        );
+        state.handle_key(
+            KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
+            &snapshot,
+            Rect::new(0, 0, 80, 24),
+        );
+
+        assert_eq!(
+            composer_cursor_in_area(
+                Rect::new(5, 4, 10, 3),
+                Position::new(1, 1),
+                &snapshot,
+                &state,
+            )?,
+            Position::new(7, 5)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn composer_rectangles_smaller_than_two_cells_do_not_place_a_cursor() -> Result<(), io::Error> {
+        let snapshot = snapshot();
+        let state = WorkspaceState::default();
+        let sentinel = Position::new(9, 9);
+        for area in [
+            Rect::new(3, 3, 0, 0),
+            Rect::new(3, 3, 1, 3),
+            Rect::new(3, 3, 3, 1),
+        ] {
+            assert_eq!(
+                composer_cursor_in_area(area, sentinel, &snapshot, &state)?,
+                sentinel
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_editor_overlay_keeps_the_composer_caret_visible() -> Result<(), io::Error> {
+        let snapshot = snapshot();
+        let sentinel = Position::new(7, 6);
+
+        let mut command_palette = WorkspaceState::default();
+        command_palette.set_composer("abc");
+        command_palette.set_focus(FocusPane::Tasks);
+        command_palette.handle_key(
+            KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
+            &snapshot,
+            Rect::new(0, 0, 80, 24),
+        );
+        command_palette.set_focus(FocusPane::Composer);
+        assert!(matches!(
+            command_palette.overlay(),
+            Some(Overlay::CommandPalette)
+        ));
+        assert_eq!(
+            cursor_after_render_from(80, 24, sentinel, &snapshot, &command_palette)?,
+            Position::new(1, 22)
+        );
+
+        let mut overview = WorkspaceState::default();
+        overview.set_composer("abc");
+        overview.handle_key(
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+            &snapshot,
+            Rect::new(0, 0, 80, 24),
+        );
+        assert_eq!(
+            cursor_after_render_from(80, 24, sentinel, &snapshot, &overview)?,
+            sentinel
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn composer_cursor_is_not_moved_when_composer_is_hidden_or_unfocused() -> Result<(), io::Error>
+    {
+        let snapshot = snapshot();
+        let sentinel = Position::new(7, 6);
+
+        let compact =
+            cursor_after_render_from(59, 30, sentinel, &snapshot, &WorkspaceState::default())?;
+        assert_eq!(compact, sentinel);
+
+        let mut unfocused = WorkspaceState::default();
+        unfocused.set_focus(FocusPane::Tasks);
+        unfocused.set_composer("draft");
+        let normal = cursor_after_render_from(80, 24, sentinel, &snapshot, &unfocused)?;
+        assert_eq!(normal, sentinel);
+        Ok(())
+    }
+
+    #[test]
+    fn zero_and_tiny_geometry_render_without_panicking() -> Result<(), io::Error> {
+        for (width, height) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+            let text = rendered_text(width, height, &snapshot(), &WorkspaceState::default())?;
+            assert_eq!(
+                text.chars().count(),
+                usize::from(width) * usize::from(height)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compact_mode_reports_exact_dimension_and_connectivity_limits() -> Result<(), io::Error> {
+        for (width, height, needs_width, needs_height) in [
+            (59, 30, true, false),
+            (80, 7, false, true),
+            (59, 7, true, true),
+        ] {
+            let text = rendered_text(width, height, &snapshot(), &WorkspaceState::default())?;
+            assert!(text.contains(&format!(
+                "terminal {width}x{height}; minimum interactive size is 60x8"
+            )));
+            assert_eq!(
+                text.contains("resize width to at least 60 columns"),
+                needs_width
+            );
+            assert_eq!(
+                text.contains("resize height to at least 8 rows"),
+                needs_height
+            );
+            assert!(text.contains("daemon online"));
+            assert!(text.contains("execution may continue"));
+            assert!(!text.contains("status is unknown"));
+        }
+
+        for daemon in [DaemonConnectivity::Stale, DaemonConnectivity::Offline] {
+            let mut unavailable = snapshot();
+            unavailable.daemon = daemon;
+            unavailable.read_only_reason = Some("maintenance".to_owned());
+            let text = rendered_text(80, 7, &unavailable, &WorkspaceState::default())?;
+            assert!(text.contains("READ ONLY: maintenance"));
+            assert!(text.contains("execution status is unknown; controls are disabled"));
+            assert!(!text.contains("execution may continue"));
+        }
+
+        let mut online_read_only = snapshot();
+        online_read_only.read_only_reason = Some("policy lock".to_owned());
+        let text = rendered_text(80, 7, &online_read_only, &WorkspaceState::default())?;
+        assert!(text.contains("daemon online - READ ONLY: policy lock"));
+        assert!(text.contains("execution may continue; controls are disabled"));
+        Ok(())
+    }
+
+    #[test]
+    fn compact_reducer_feedback_names_the_missing_dimension() {
+        let snapshot = snapshot();
+        for (width, height, expected) in [
+            (59, 30, "width"),
+            (80, 7, "height"),
+            (59, 7, "width and height"),
+        ] {
+            let mut state = WorkspaceState::default();
+            let effect = state.handle_key(
+                KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+                &snapshot,
+                Rect::new(0, 0, width, height),
+            );
+            let UiEffect::Feedback(feedback) = effect else {
+                assert!(
+                    matches!(effect, UiEffect::Feedback(_)),
+                    "compact input did not return feedback at {width}x{height}"
+                );
+                continue;
+            };
+            assert!(feedback.message.contains(expected));
+            assert!(feedback.message.contains("60x8"));
+        }
+    }
+
+    #[test]
+    fn feedback_severity_cannot_hide_the_read_only_guard() -> Result<(), io::Error> {
+        let mut snapshot = snapshot();
+        snapshot.daemon = DaemonConnectivity::Offline;
+        snapshot.read_only_reason = Some("refresh failed; controls disabled".to_owned());
+        for feedback in [
+            ActionFeedback::info("informational detail"),
+            ActionFeedback::warning("warning detail"),
+            ActionFeedback::error(
+                "dispatch outcome unknown and this deliberately long detail may be clipped",
+            ),
+        ] {
+            let label = feedback.level.label();
+            let mut state = WorkspaceState::default();
+            state.set_feedback(feedback);
+
+            let text = rendered_text(80, 24, &snapshot, &state)?;
+            assert!(text.contains("READ ONLY: refresh failed; controls disabled"));
+            assert!(text.contains(label));
+            let Some(read_only) = text.find("READ ONLY") else {
+                return Err(io::Error::other("read-only guard missing"));
+            };
+            let Some(severity) = text.find(label) else {
+                return Err(io::Error::other("severity label missing"));
+            };
+            assert!(read_only < severity);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn medium_layout_uses_inspector_overlay() -> Result<(), io::Error> {
         let snapshot = snapshot();
         let mut state = WorkspaceState::default();
@@ -1034,7 +1392,63 @@ mod tests {
         );
 
         let text = rendered_text(80, 24, &snapshot, &state)?;
-        assert!(text.contains("Task 100"));
+        assert!(text.contains("> 100: * Task 100"));
+        Ok(())
+    }
+
+    #[test]
+    fn task_panel_keeps_the_selected_task_one_hundred_marked_and_visible() -> Result<(), io::Error>
+    {
+        let mut snapshot = snapshot();
+        snapshot.tasks = (1..=100)
+            .map(|number| TaskSummary {
+                task_id: format!("task-{number:03}"),
+                title: format!("Task {number}"),
+                state: "running".to_owned(),
+                state_symbol: "*".to_owned(),
+                dependency_status: "ready".to_owned(),
+                needs_attention: false,
+                primary_control: Some(crate::chat::TaskPrimaryControl::Pause),
+            })
+            .collect();
+        snapshot.inspector = None;
+        let mut state = WorkspaceState::default();
+        state.select_task(Some("task-100".to_owned()));
+        state.reconcile_snapshot(&snapshot);
+
+        let text = rendered_text(80, 24, &snapshot, &state)?;
+        assert!(text.contains("> * running Task 100"));
+        Ok(())
+    }
+
+    #[test]
+    fn target_picker_keeps_task_one_hundred_marked_and_visible() -> Result<(), io::Error> {
+        let mut snapshot = snapshot();
+        snapshot.tasks = (1..=100)
+            .map(|number| TaskSummary {
+                task_id: format!("task-{number:03}"),
+                title: format!("Task {number}"),
+                state: "running".to_owned(),
+                state_symbol: "*".to_owned(),
+                dependency_status: "ready".to_owned(),
+                needs_attention: false,
+                primary_control: Some(crate::chat::TaskPrimaryControl::Pause),
+            })
+            .collect();
+        let mut state = WorkspaceState::default();
+        state.handle_key(
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+            &snapshot,
+            Rect::new(0, 0, 80, 24),
+        );
+        state.handle_key(
+            KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
+            &snapshot,
+            Rect::new(0, 0, 80, 24),
+        );
+
+        let text = rendered_text(80, 24, &snapshot, &state)?;
+        assert!(text.contains("> 100: task-100"));
         Ok(())
     }
 
@@ -1047,8 +1461,18 @@ mod tests {
         snapshot.inspector = None;
 
         let text = rendered_text(110, 30, &snapshot, &WorkspaceState::default())?;
-        assert!(text.contains("No tasks yet"));
-        assert!(text.contains("Send a goal to start this conversation"));
+        assert!(text.contains("No tasks; type a goal"));
+        assert!(text.contains("No messages; type a goal below and press Enter"));
+        assert!(text.contains("No task; select one"));
+
+        let mut switcher = WorkspaceState::default();
+        switcher.handle_key(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+            &snapshot,
+            Rect::new(0, 0, 110, 30),
+        );
+        let switcher_text = rendered_text(110, 30, &snapshot, &switcher)?;
+        assert!(switcher_text.contains("No tasks yet; send a goal in Composer"));
         Ok(())
     }
 
@@ -1094,7 +1518,7 @@ mod tests {
         assert!(!narrow.contains("TASK GRAPH"));
 
         let compact = rendered_text(59, 20, &snapshot(), &WorkspaceState::default())?;
-        assert!(compact.contains("terminal too narrow"));
+        assert!(compact.contains("terminal 59x20; minimum interactive size is 60x8"));
         assert!(!compact.contains("Message or /command"));
         Ok(())
     }
@@ -1115,9 +1539,118 @@ mod tests {
             .collect();
         snapshot.has_older_messages = true;
         let text = rendered_text(160, 40, &snapshot, &WorkspaceState::default())?;
-        assert!(text.contains("more messages"));
+        assert!(text.contains("more loaded messages above"));
+        assert!(text.contains("older durable messages are outside this loaded window"));
         assert!(text.contains("message content 1000"));
         assert!(!text.contains("message content 1 "));
+        Ok(())
+    }
+
+    #[test]
+    fn conversation_history_copy_distinguishes_loaded_clipping_from_durable_history()
+    -> Result<(), io::Error> {
+        for (message_count, durable_older, loaded_copy, durable_copy) in [
+            (12, false, true, false),
+            (1, true, false, true),
+            (12, true, true, true),
+            (1, false, false, false),
+        ] {
+            let mut snapshot = snapshot();
+            snapshot.messages = (1..=message_count)
+                .map(|ordinal| TimelineEntry {
+                    ordinal,
+                    message_id: format!("message-{ordinal}"),
+                    role: "agent".to_owned(),
+                    kind: "agent_message".to_owned(),
+                    state: "final".to_owned(),
+                    content: format!("message {ordinal}"),
+                    ..TimelineEntry::default()
+                })
+                .collect();
+            snapshot.has_older_messages = durable_older;
+
+            let text = rendered_text(160, 40, &snapshot, &WorkspaceState::default())?;
+            assert_eq!(text.contains("more loaded messages above"), loaded_copy);
+            assert_eq!(
+                text.contains("older durable messages are outside this loaded window"),
+                durable_copy
+            );
+            assert!(!text.contains("scroll to load"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn loaded_log_names_and_explains_its_honest_history_window() -> Result<(), io::Error> {
+        let mut snapshot = snapshot();
+        snapshot.messages = (1..=105)
+            .map(|ordinal| TimelineEntry {
+                ordinal,
+                message_id: format!("message-{ordinal}"),
+                role: "agent".to_owned(),
+                kind: "agent_message".to_owned(),
+                state: "final".to_owned(),
+                content: format!("loaded message {ordinal}"),
+                ..TimelineEntry::default()
+            })
+            .collect();
+        snapshot.has_older_messages = true;
+        let mut state = WorkspaceState::default();
+        state.handle_key(
+            KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL),
+            &snapshot,
+            Rect::new(0, 0, 110, 30),
+        );
+
+        let text = rendered_text(110, 30, &snapshot, &state)?;
+        assert!(text.contains("LOADED LOG"));
+        assert!(text.contains("earlier loaded messages are omitted from this view"));
+        assert!(text.contains("older durable messages are outside this loaded window"));
+        assert!(!text.contains("FULL LOG"));
+        assert!(!text.contains("scroll to load"));
+        Ok(())
+    }
+
+    #[test]
+    fn empty_loaded_log_explains_that_no_messages_are_loaded() -> Result<(), io::Error> {
+        let mut snapshot = snapshot();
+        snapshot.messages.clear();
+        snapshot.has_older_messages = false;
+        let mut state = WorkspaceState::default();
+        state.handle_key(
+            KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL),
+            &snapshot,
+            Rect::new(0, 0, 110, 30),
+        );
+
+        let text = rendered_text(110, 30, &snapshot, &state)?;
+        assert!(text.contains("LOADED LOG"));
+        assert!(text.contains("No messages in this loaded window"));
+        Ok(())
+    }
+
+    #[test]
+    fn responsive_render_boundaries_change_only_at_documented_widths() -> Result<(), io::Error> {
+        for (width, compact, tasks, inspector) in [
+            (59, true, false, false),
+            (60, false, false, false),
+            (79, false, false, false),
+            (80, false, true, false),
+            (109, false, true, false),
+            (110, false, true, true),
+        ] {
+            let text = rendered_text(width, 30, &snapshot(), &WorkspaceState::default())?;
+            assert_eq!(text.contains("COMPACT"), compact, "compact at {width}");
+            assert_eq!(text.contains("TASK GRAPH"), tasks, "tasks at {width}");
+            assert_eq!(
+                text.contains("INSPECTOR"),
+                inspector,
+                "inspector at {width}"
+            );
+            if !compact {
+                assert!(text.contains("CONVERSATION"));
+            }
+        }
         Ok(())
     }
 

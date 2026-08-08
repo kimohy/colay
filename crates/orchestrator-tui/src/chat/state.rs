@@ -3,12 +3,23 @@ use ratatui::layout::Rect;
 
 use super::input::{PaletteCommand, parse_palette_command, parse_submission};
 use crate::chat::{
-    ActionFeedback, AdministrationIntent, ComposerBuffer, ComposerTarget, InsertOutcome,
-    LayoutMode, MAX_COMPOSER_BYTES, OverlayDocument, PrimaryView, ReviewLayoutKey, ReviewMetrics,
-    TaskControlIntent, WorkspaceAction, WorkspaceSnapshot, cancel_document, cancel_metrics,
-    compute_layout, integration_authority, integration_document, layout_key, modal_geometry,
-    plan_authority, plan_document, review_metrics,
+    ActionFeedback, AdministrationIntent, ComposerBuffer, ComposerTarget, ComposerViewport,
+    FeedbackLevel, InsertOutcome, LayoutMode, MAX_COMPOSER_BYTES, OverlayDocument, PrimaryView,
+    ReviewLayoutKey, ReviewMetrics, TaskControlIntent, WorkspaceAction, WorkspaceSnapshot,
+    cancel_document, cancel_metrics, compute_layout, integration_authority, integration_document,
+    layout_key, modal_geometry, plan_authority, plan_document, review_metrics,
 };
+
+impl FeedbackLevel {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Info => "[INFO]",
+            Self::Warning => "[WARN]",
+            Self::Error => "[ERROR]",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FocusPane {
@@ -139,6 +150,11 @@ impl WorkspaceState {
     #[must_use]
     pub fn composer(&self) -> &str {
         self.composer.as_str()
+    }
+
+    #[must_use]
+    pub fn composer_viewport(&self, width: u16) -> ComposerViewport {
+        self.composer.display_window(width)
     }
 
     pub fn set_composer(&mut self, value: impl Into<String>) {
@@ -375,9 +391,7 @@ impl WorkspaceState {
             return if matches!(key.code, KeyCode::Char('q') | KeyCode::Esc) {
                 dispatch(WorkspaceAction::Quit, false)
             } else {
-                UiEffect::Feedback(ActionFeedback::info(
-                    "terminal is too narrow for mutations; resize to at least 60 columns",
-                ))
+                compact_dimension_feedback(area)
             };
         }
         if key.code == KeyCode::F(1) && key.modifiers.is_empty() {
@@ -1106,6 +1120,19 @@ impl WorkspaceState {
             selected_target,
         });
     }
+}
+
+fn compact_dimension_feedback(area: Rect) -> UiEffect {
+    let missing = match (area.width < 60, area.height < 8) {
+        (true, true) => "width and height",
+        (true, false) => "width",
+        (false, true) => "height",
+        (false, false) => unreachable!("TooSmall has a missing dimension"),
+    };
+    UiEffect::Feedback(ActionFeedback::info(format!(
+        "terminal is {}x{}; {missing} is below the interactive minimum 60x8",
+        area.width, area.height
+    )))
 }
 
 struct CurrentReview {
@@ -2625,7 +2652,7 @@ mod tests {
             (
                 59,
                 UiEffect::Feedback(crate::chat::ActionFeedback::info(
-                    "terminal is too narrow for mutations; resize to at least 60 columns",
+                    "terminal is 59x24; width is below the interactive minimum 60x8",
                 )),
                 FocusPane::Conversation,
             ),
