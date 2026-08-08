@@ -148,17 +148,11 @@ where
     let mut area = Rect::new(0, 0, terminal_size.width, terminal_size.height);
     state.reconcile_layout(area);
     let mut dirty = true;
-    let mut degradation_feedback = None;
+    let mut safety = RuntimeSafety::default();
 
     loop {
         if last_refresh.elapsed() >= SNAPSHOT_REFRESH_INTERVAL {
-            dirty |= refresh_snapshot(
-                driver,
-                &mut snapshot,
-                state,
-                &mut last_refresh,
-                &mut degradation_feedback,
-            );
+            dirty |= refresh_snapshot(driver, &mut snapshot, state, &mut last_refresh, &mut safety);
         }
         if dirty {
             terminal.draw(|frame| render_workspace(frame, &snapshot, state))?;
@@ -167,13 +161,7 @@ where
         let remaining_refresh = SNAPSHOT_REFRESH_INTERVAL.saturating_sub(last_refresh.elapsed());
         let event_ready = events.poll(INPUT_POLL_INTERVAL.min(remaining_refresh))?;
         if last_refresh.elapsed() >= SNAPSHOT_REFRESH_INTERVAL {
-            dirty |= refresh_snapshot(
-                driver,
-                &mut snapshot,
-                state,
-                &mut last_refresh,
-                &mut degradation_feedback,
-            );
+            dirty |= refresh_snapshot(driver, &mut snapshot, state, &mut last_refresh, &mut safety);
         }
         if !event_ready {
             continue;
@@ -186,7 +174,9 @@ where
                 dirty = true;
             }
             Event::Paste(value) => {
-                dirty |= apply_local_effect(state.handle_paste(&value), state);
+                let previous_state = state.clone();
+                let effect = state.handle_paste(&value);
+                dirty |= apply_local_effect(effect, state) || *state != previous_state;
             }
             Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
                 let previous_selection = state.selected_task().map(str::to_owned);
@@ -199,10 +189,10 @@ where
                         && let Err(error) = driver.selection_changed(state.selected_task())
                     {
                         state.restore_selection(selection_checkpoint);
-                        dirty |= degrade_snapshot(
+                        dirty |= latch_mutation_uncertainty(
                             &mut snapshot,
                             state,
-                            &mut degradation_feedback,
+                            &mut safety,
                             "selection persistence is uncertain",
                             &error.to_string(),
                         );
@@ -214,7 +204,7 @@ where
                     &mut snapshot,
                     state,
                     &mut last_refresh,
-                    &mut degradation_feedback,
+                    &mut safety,
                 ) {
                     RuntimeEffect::Continue(effect_dirty) => dirty |= effect_dirty,
                     RuntimeEffect::Exit(exit) => return Ok(exit),
@@ -252,7 +242,7 @@ fn apply_runtime_effect<D: WorkspaceDriver>(
     snapshot: &mut WorkspaceSnapshot,
     state: &mut WorkspaceState,
     last_refresh: &mut Instant,
-    degradation_feedback: &mut Option<ActionFeedback>,
+    safety: &mut RuntimeSafety,
 ) -> RuntimeEffect {
     match effect {
         UiEffect::None => RuntimeEffect::Continue(false),
@@ -281,8 +271,7 @@ fn apply_runtime_effect<D: WorkspaceDriver>(
                     state.clear_composer();
                 }
                 state.set_feedback(feedback);
-                let _ =
-                    refresh_snapshot(driver, snapshot, state, last_refresh, degradation_feedback);
+                let _ = refresh_snapshot(driver, snapshot, state, last_refresh, safety);
                 RuntimeEffect::Continue(true)
             }
             Ok(DispatchOutcome::Rejected(feedback)) => {
@@ -290,10 +279,10 @@ fn apply_runtime_effect<D: WorkspaceDriver>(
                 state.set_feedback(feedback);
                 RuntimeEffect::Continue(changed)
             }
-            Err(error) => RuntimeEffect::Continue(degrade_snapshot(
+            Err(error) => RuntimeEffect::Continue(latch_mutation_uncertainty(
                 snapshot,
                 state,
-                degradation_feedback,
+                safety,
                 "dispatch acceptance is uncertain",
                 &error.to_string(),
             )),
@@ -306,7 +295,7 @@ fn refresh_snapshot<D: WorkspaceDriver>(
     snapshot: &mut WorkspaceSnapshot,
     state: &mut WorkspaceState,
     last_refresh: &mut Instant,
-    degradation_feedback: &mut Option<ActionFeedback>,
+    safety: &mut RuntimeSafety,
 ) -> bool {
     let result = driver.refresh(&snapshot.cursor);
     *last_refresh = Instant::now();
@@ -317,46 +306,116 @@ fn refresh_snapshot<D: WorkspaceDriver>(
                 let previous_state = state.clone();
                 *snapshot = candidate;
                 state.reconcile_snapshot(snapshot);
-                if let Some(feedback) = degradation_feedback.take() {
-                    let _ = state.clear_feedback_if(&feedback);
+                if let Some(degradation) = safety.mutation_uncertain.as_ref() {
+                    apply_degradation(snapshot, state, degradation);
+                } else if let Some(degradation) = safety.refresh_degradation.take() {
+                    clear_recovered_feedback(state, &degradation);
                 }
                 *snapshot != previous_snapshot || *state != previous_state
             }
-            Err(error) => degrade_snapshot(
+            Err(error) => degrade_for_refresh(
                 snapshot,
                 state,
-                degradation_feedback,
+                safety,
                 "refreshed workspace validation failed",
                 &error.to_string(),
             ),
         },
-        Err(error) => degrade_snapshot(
+        Err(error) => degrade_for_refresh(
             snapshot,
             state,
-            degradation_feedback,
+            safety,
             "workspace refresh failed",
             &error.to_string(),
         ),
     }
 }
 
-fn degrade_snapshot(
+#[derive(Clone)]
+struct LocalDegradation {
+    feedback: ActionFeedback,
+    read_only_reason: String,
+}
+
+impl LocalDegradation {
+    fn sticky_mutation(context: &str, detail: &str) -> Self {
+        Self {
+            feedback: ActionFeedback::error(format!("{context}: {detail}")),
+            read_only_reason: format!(
+                "{context}: {detail}; controls are disabled for this TUI session; exit and re-enter to reconcile authoritative state"
+            ),
+        }
+    }
+
+    fn recoverable_refresh(context: &str, detail: &str) -> Self {
+        Self {
+            feedback: ActionFeedback::error(format!("{context}: {detail}")),
+            read_only_reason: format!(
+                "{context}: {detail}; controls are disabled until a valid refresh succeeds"
+            ),
+        }
+    }
+}
+
+#[derive(Default)]
+struct RuntimeSafety {
+    refresh_degradation: Option<LocalDegradation>,
+    mutation_uncertain: Option<LocalDegradation>,
+}
+
+fn latch_mutation_uncertainty(
     snapshot: &mut WorkspaceSnapshot,
     state: &mut WorkspaceState,
-    degradation_feedback: &mut Option<ActionFeedback>,
+    safety: &mut RuntimeSafety,
     context: &str,
     detail: &str,
 ) -> bool {
+    safety.refresh_degradation = None;
+    let degradation = safety
+        .mutation_uncertain
+        .get_or_insert_with(|| LocalDegradation::sticky_mutation(context, detail));
+    apply_degradation(snapshot, state, degradation)
+}
+
+fn degrade_for_refresh(
+    snapshot: &mut WorkspaceSnapshot,
+    state: &mut WorkspaceState,
+    safety: &mut RuntimeSafety,
+    context: &str,
+    detail: &str,
+) -> bool {
+    if let Some(degradation) = safety.mutation_uncertain.as_ref() {
+        return apply_degradation(snapshot, state, degradation);
+    }
+    let degradation = LocalDegradation::recoverable_refresh(context, detail);
+    let dirty = apply_degradation(snapshot, state, &degradation);
+    safety.refresh_degradation = Some(degradation);
+    dirty
+}
+
+fn apply_degradation(
+    snapshot: &mut WorkspaceSnapshot,
+    state: &mut WorkspaceState,
+    degradation: &LocalDegradation,
+) -> bool {
     let previous_snapshot = snapshot.clone();
     let previous_state = state.clone();
-    let feedback = ActionFeedback::error(format!("{context}: {detail}"));
-    snapshot.degrade_local(format!(
-        "{context}: {detail}; controls are disabled until a valid refresh succeeds"
-    ));
+    snapshot.degrade_local(degradation.read_only_reason.clone());
     state.reconcile_snapshot(snapshot);
-    state.set_feedback(feedback.clone());
-    *degradation_feedback = Some(feedback);
+    state.set_feedback(degradation.feedback.clone());
     *snapshot != previous_snapshot || *state != previous_state
+}
+
+fn clear_recovered_feedback(state: &mut WorkspaceState, degradation: &LocalDegradation) {
+    let obsolete = state
+        .feedback()
+        .filter(|feedback| {
+            **feedback == degradation.feedback || feedback.message == degradation.read_only_reason
+        })
+        .cloned();
+    if let Some(feedback) = obsolete {
+        let _ = state.clear_feedback_if(&feedback);
+    }
 }
 
 #[cfg(test)]
@@ -377,13 +436,13 @@ mod tests {
     };
 
     use super::{
-        DriverError, EventSource, INPUT_POLL_INTERVAL, WorkspaceDriver, WorkspaceExit, run_loop,
-        run_loop_with_state,
+        DriverError, EventSource, INPUT_POLL_INTERVAL, LocalDegradation, WorkspaceDriver,
+        WorkspaceExit, run_loop, run_loop_with_state,
     };
     use crate::chat::{
         ActionFeedback, AdministrationIntent, ComposerTarget, DaemonConnectivity, DispatchOutcome,
-        FocusPane, PlanApprovalCard, PlanNodeSummary, TaskSummary, WorkspaceAction,
-        WorkspaceCursor, WorkspaceSnapshot, WorkspaceState,
+        FocusPane, PlanApprovalCard, PlanNodeSummary, TaskPrimaryControl, TaskSummary,
+        WorkspaceAction, WorkspaceCursor, WorkspaceSnapshot, WorkspaceState,
     };
 
     struct FakeDriver {
@@ -671,6 +730,17 @@ mod tests {
             .collect(),
             initial_delay: None,
         }
+    }
+
+    #[test]
+    fn mutation_uncertainty_copy_requires_reentry_instead_of_promising_refresh_recovery() {
+        let degradation = LocalDegradation::sticky_mutation("dispatch uncertain", "response lost");
+        assert!(degradation.read_only_reason.contains("exit and re-enter"));
+        assert!(
+            !degradation
+                .read_only_reason
+                .contains("until a valid refresh succeeds")
+        );
     }
 
     #[test]
@@ -1076,6 +1146,84 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_uncertainty_stays_read_only_across_any_valid_refreshes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let online = valid_snapshot();
+        let mut driver = QueuedDriver::new(online.clone());
+        driver.fallback_snapshot = online;
+        driver
+            .dispatches
+            .push_back(Err(DriverError::new("response lost after dispatch")));
+        let mut state = WorkspaceState::default();
+        state.set_composer("preserve this exact draft");
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScheduledEvents::new([
+            (Duration::ZERO, key(KeyCode::Enter, KeyModifiers::NONE)),
+            (
+                Duration::from_millis(610),
+                key(KeyCode::Enter, KeyModifiers::NONE),
+            ),
+            (Duration::from_millis(205), Event::FocusGained),
+            (Duration::ZERO, key(KeyCode::Tab, KeyModifiers::NONE)),
+            (Duration::ZERO, key(KeyCode::Char('q'), KeyModifiers::NONE)),
+        ]);
+
+        assert_eq!(
+            run_loop_with_state(&mut driver, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+        assert_eq!(driver.actions.len(), 1);
+        assert_eq!(state.composer(), "preserve this exact draft");
+        let output = rendered(&terminal);
+        assert!(output.contains("READ ONLY"), "{output}");
+        assert!(output.contains("[ERROR]"), "{output}");
+        Ok(())
+    }
+
+    #[test]
+    fn dispatch_uncertainty_blocks_queued_administration_after_valid_refreshes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut online = snapshot_with_two_tasks();
+        online.tasks[0].primary_control = Some(TaskPrimaryControl::Pause);
+        let mut driver = QueuedDriver::new(online.clone());
+        driver.fallback_snapshot = online;
+        driver
+            .dispatches
+            .push_back(Err(DriverError::new("response lost after task control")));
+        let mut state = WorkspaceState::default();
+        state.select_task(Some("task-a".to_owned()));
+        state.set_composer("/admin");
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScheduledEvents::new([
+            (
+                Duration::ZERO,
+                key(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            ),
+            (
+                Duration::from_millis(410),
+                key(KeyCode::Enter, KeyModifiers::NONE),
+            ),
+            (
+                Duration::ZERO,
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            ),
+            (
+                Duration::ZERO,
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            ),
+        ]);
+
+        assert_eq!(
+            run_loop_with_state(&mut driver, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+        assert_eq!(driver.actions.len(), 1);
+        assert_eq!(state.composer(), "/admin");
+        assert!(rendered(&terminal).contains("READ ONLY"));
+        Ok(())
+    }
+
+    #[test]
     fn selection_persistence_error_restores_exact_selection_and_target_then_degrades()
     -> Result<(), Box<dyn std::error::Error>> {
         let snapshot = snapshot_with_two_tasks();
@@ -1130,6 +1278,128 @@ mod tests {
     }
 
     #[test]
+    fn selection_uncertainty_blocks_more_persistence_and_administration_after_refreshes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let snapshot = snapshot_with_two_tasks();
+        let mut driver = QueuedDriver::new(snapshot.clone());
+        driver.fallback_snapshot = snapshot;
+        driver
+            .selection_results
+            .push_back(Err(DriverError::new("selection response lost")));
+        let mut state = WorkspaceState::default();
+        state.select_task(Some("task-a".to_owned()));
+        state.reconcile_snapshot(&driver.fallback_snapshot);
+        state.set_composer("/provider");
+        state.set_focus(FocusPane::Tasks);
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScheduledEvents::new([
+            (Duration::ZERO, key(KeyCode::Down, KeyModifiers::NONE)),
+            (
+                Duration::from_millis(410),
+                key(KeyCode::Down, KeyModifiers::NONE),
+            ),
+            (Duration::ZERO, key(KeyCode::Tab, KeyModifiers::NONE)),
+            (Duration::ZERO, key(KeyCode::Tab, KeyModifiers::NONE)),
+            (Duration::ZERO, key(KeyCode::Tab, KeyModifiers::NONE)),
+            (Duration::ZERO, key(KeyCode::Enter, KeyModifiers::NONE)),
+            (
+                Duration::ZERO,
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            ),
+            (
+                Duration::ZERO,
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            ),
+        ]);
+
+        assert_eq!(
+            run_loop_with_state(&mut driver, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+        assert_eq!(driver.selection_calls, vec![Some("task-b".to_owned())]);
+        assert_eq!(state.composer(), "/provider");
+        assert!(rendered(&terminal).contains("READ ONLY"));
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_degradation_blocks_queued_administration() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let online = valid_snapshot();
+        let mut driver = QueuedDriver::new(online.clone());
+        driver.refreshes = [
+            Ok(online.clone()),
+            Err(DriverError::new("refresh unavailable")),
+        ]
+        .into_iter()
+        .collect();
+        driver.fallback_snapshot = online;
+        let mut state = WorkspaceState::default();
+        state.set_composer("/handover");
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScheduledEvents::new([
+            (
+                Duration::from_millis(205),
+                key(KeyCode::Enter, KeyModifiers::NONE),
+            ),
+            (
+                Duration::ZERO,
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            ),
+            (
+                Duration::ZERO,
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            ),
+        ]);
+
+        assert_eq!(
+            run_loop_with_state(&mut driver, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+        assert!(driver.actions.is_empty());
+        assert_eq!(state.composer(), "/handover");
+        assert!(rendered(&terminal).contains("READ ONLY"));
+        Ok(())
+    }
+
+    #[test]
+    fn valid_refresh_clears_recoverable_guard_feedback_after_a_blocked_action()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let online = valid_snapshot();
+        let mut driver = QueuedDriver::new(online.clone());
+        driver.refreshes = [
+            Ok(online.clone()),
+            Err(DriverError::new("brief refresh outage")),
+            Ok(online.clone()),
+        ]
+        .into_iter()
+        .collect();
+        driver.fallback_snapshot = online;
+        let mut state = WorkspaceState::default();
+        state.set_composer("blocked while offline");
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScheduledEvents::new([
+            (
+                Duration::from_millis(205),
+                key(KeyCode::Enter, KeyModifiers::NONE),
+            ),
+            (Duration::from_millis(205), Event::FocusGained),
+            (Duration::ZERO, key(KeyCode::Tab, KeyModifiers::NONE)),
+            (Duration::ZERO, key(KeyCode::Char('q'), KeyModifiers::NONE)),
+        ]);
+
+        assert_eq!(
+            run_loop_with_state(&mut driver, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+        assert_eq!(state.feedback(), None);
+        let output = rendered(&terminal);
+        assert!(!output.contains("READ ONLY"), "{output}");
+        assert!(!output.contains("controls are disabled"), "{output}");
+        Ok(())
+    }
+
+    #[test]
     fn locally_read_only_navigation_never_persists_selection()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut snapshot = snapshot_with_two_tasks();
@@ -1177,6 +1447,86 @@ mod tests {
         run_loop_with_state(&mut driver, &mut terminal, &mut events, &mut state)?;
         assert_eq!(state.composer(), "hello world");
         assert!(driver.actions.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn partial_truncated_paste_draws_once_even_when_warning_is_unchanged()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut driver = QueuedDriver::new(valid_snapshot());
+        let frames = Arc::new(Mutex::new(0));
+        let mut terminal = Terminal::new(CountingBackend::new(110, 30, Arc::clone(&frames)))?;
+        let mut state = WorkspaceState::default();
+        state.set_composer("x".repeat(4095));
+        state.set_feedback(ActionFeedback::warning(
+            "composer input was truncated at the 4096-byte limit",
+        ));
+        let mut events = ScriptedEvents {
+            events: [
+                Event::Paste("yz".to_owned()),
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            ]
+            .into_iter()
+            .collect(),
+            initial_delay: None,
+        };
+
+        assert_eq!(
+            run_loop_with_state(&mut driver, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+        assert_eq!(state.composer(), format!("{}y", "x".repeat(4095)));
+        assert_eq!(
+            *frames
+                .lock()
+                .map_err(|_| io::Error::other("frame counter was poisoned"))?,
+            3
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn full_truncated_paste_with_unchanged_warning_schedules_no_draw()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut driver = QueuedDriver::new(valid_snapshot());
+        let frames = Arc::new(Mutex::new(0));
+        let mut terminal = Terminal::new(CountingBackend::new(110, 30, Arc::clone(&frames)))?;
+        let mut state = WorkspaceState::default();
+        state.set_composer("x".repeat(4096));
+        assert!(matches!(
+            state.handle_key(
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &valid_snapshot(),
+                Rect::new(0, 0, 110, 30),
+            ),
+            crate::chat::UiEffect::Feedback(_)
+        ));
+        state.set_feedback(ActionFeedback::warning(
+            "composer input was truncated at the 4096-byte limit",
+        ));
+        let mut events = ScriptedEvents {
+            events: [
+                Event::Paste("y".to_owned()),
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            ]
+            .into_iter()
+            .collect(),
+            initial_delay: None,
+        };
+
+        assert_eq!(
+            run_loop_with_state(&mut driver, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+        assert_eq!(state.composer(), "x".repeat(4096));
+        assert_eq!(
+            *frames
+                .lock()
+                .map_err(|_| io::Error::other("frame counter was poisoned"))?,
+            1
+        );
         Ok(())
     }
 

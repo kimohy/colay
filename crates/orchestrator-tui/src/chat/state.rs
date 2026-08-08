@@ -423,11 +423,7 @@ impl WorkspaceState {
             return effect;
         }
         if layout_mode == LayoutMode::TooSmall {
-            return if matches!(key.code, KeyCode::Char('q') | KeyCode::Esc) {
-                dispatch(WorkspaceAction::Quit, false)
-            } else {
-                compact_dimension_feedback(area)
-            };
+            return Self::handle_too_small_key(key, area);
         }
         if key.code == KeyCode::F(1) && key.modifiers.is_empty() {
             self.overlay = Some(Overlay::Help);
@@ -543,6 +539,17 @@ impl WorkspaceState {
         Some(UiEffect::None)
     }
 
+    fn handle_too_small_key(key: KeyEvent, area: Rect) -> UiEffect {
+        if !matches!(key.code, KeyCode::Char('q') | KeyCode::Esc) {
+            return compact_dimension_feedback(area);
+        }
+        if key.kind == KeyEventKind::Press && key.modifiers.is_empty() {
+            dispatch(WorkspaceAction::Quit, false)
+        } else {
+            UiEffect::None
+        }
+    }
+
     pub fn handle_paste(&mut self, value: &str) -> UiEffect {
         if self.focus != FocusPane::Composer
             || self
@@ -552,8 +559,12 @@ impl WorkspaceState {
         {
             return UiEffect::None;
         }
-        self.quit_armed = false;
-        match self.composer.insert_paste(value) {
+        let previous_composer = self.composer.clone();
+        let outcome = self.composer.insert_paste(value);
+        if self.composer != previous_composer {
+            self.quit_armed = false;
+        }
+        match outcome {
             InsertOutcome::Changed => UiEffect::Redraw,
             InsertOutcome::Unchanged => UiEffect::None,
             InsertOutcome::Truncated => UiEffect::Feedback(ActionFeedback::warning(format!(
@@ -563,6 +574,11 @@ impl WorkspaceState {
     }
 
     fn repeat_allowed(&self, key: KeyEvent) -> bool {
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+        {
+            return false;
+        }
         let editor_is_active = self.focus == FocusPane::Composer
             && self
                 .overlay
@@ -1009,9 +1025,15 @@ impl WorkspaceState {
             PaletteCommand::Pause => self.task_control(snapshot, TaskControlIntent::Pause),
             PaletteCommand::Resume => self.task_control(snapshot, TaskControlIntent::Resume),
             PaletteCommand::Cancel => self.request_cancel(snapshot),
-            PaletteCommand::Handover => self.open_administration(AdministrationIntent::Handover),
-            PaletteCommand::Provider => self.open_administration(AdministrationIntent::Provider),
-            PaletteCommand::Admin => self.open_administration(AdministrationIntent::Dashboard),
+            PaletteCommand::Handover => {
+                self.open_administration(snapshot, AdministrationIntent::Handover)
+            }
+            PaletteCommand::Provider => {
+                self.open_administration(snapshot, AdministrationIntent::Provider)
+            }
+            PaletteCommand::Admin => {
+                self.open_administration(snapshot, AdministrationIntent::Dashboard)
+            }
             PaletteCommand::Retry => self.task_control(snapshot, TaskControlIntent::Retry),
             PaletteCommand::Checkpoint => {
                 self.task_control(snapshot, TaskControlIntent::Checkpoint)
@@ -1019,7 +1041,14 @@ impl WorkspaceState {
         }
     }
 
-    fn open_administration(&self, intent: AdministrationIntent) -> UiEffect {
+    fn open_administration(
+        &self,
+        snapshot: &WorkspaceSnapshot,
+        intent: AdministrationIntent,
+    ) -> UiEffect {
+        if let Some(reason) = snapshot.read_only_reason.as_deref() {
+            return UiEffect::Feedback(ActionFeedback::info(reason));
+        }
         dispatch(
             WorkspaceAction::OpenAdministration {
                 task_id: self.selected_task.clone(),
@@ -1448,10 +1477,10 @@ mod tests {
 
     use super::{FocusPane, Overlay, UiEffect, WorkspaceState};
     use crate::chat::{
-        AdministrationIntent, ComposerTarget, DaemonConnectivity, IntegrationApprovalCard,
-        IntegrationSourceSummary, MAX_COMPOSER_BYTES, OverlayDocument, PlanApprovalCard,
-        PlanNodeSummary, TaskControlIntent, TaskPrimaryControl, TaskSummary, TimelineEntry,
-        WorkspaceAction, WorkspaceSnapshot, modal_geometry, review_metrics,
+        ActionFeedback, AdministrationIntent, ComposerTarget, DaemonConnectivity,
+        IntegrationApprovalCard, IntegrationSourceSummary, MAX_COMPOSER_BYTES, OverlayDocument,
+        PlanApprovalCard, PlanNodeSummary, TaskControlIntent, TaskPrimaryControl, TaskSummary,
+        TimelineEntry, WorkspaceAction, WorkspaceSnapshot, modal_geometry, review_metrics,
     };
 
     fn snapshot() -> WorkspaceSnapshot {
@@ -1515,6 +1544,24 @@ mod tests {
             |code, modifiers| KeyEvent::new_with_kind(code, modifiers, KeyEventKind::Repeat);
         let mut state = WorkspaceState::default();
 
+        for area in [area(110, 30), area(80, 24), area(60, 20), area(59, 20)] {
+            for code in [
+                KeyCode::Char(' '),
+                KeyCode::Char('p'),
+                KeyCode::Char('o'),
+                KeyCode::Char('l'),
+                KeyCode::Char('t'),
+            ] {
+                assert_eq!(
+                    state.handle_key(repeat(code, KeyModifiers::CONTROL), &snapshot, area),
+                    UiEffect::None,
+                    "repeated control shortcut {code:?} activated at {area:?}"
+                );
+                assert_eq!(state.overlay(), None);
+                assert_eq!(state.composer(), "");
+            }
+        }
+
         assert_eq!(
             state.handle_key(
                 repeat(KeyCode::Char('x'), KeyModifiers::NONE),
@@ -1533,6 +1580,19 @@ mod tests {
             UiEffect::Redraw
         );
         assert_eq!(state.composer(), "");
+
+        assert_eq!(
+            state.handle_key(
+                repeat(
+                    KeyCode::Char('@'),
+                    KeyModifiers::CONTROL | KeyModifiers::ALT,
+                ),
+                &snapshot,
+                area(110, 30),
+            ),
+            UiEffect::Redraw
+        );
+        assert_eq!(state.composer(), "@");
 
         state.set_focus(FocusPane::Tasks);
         state.select_task(Some("task-01".to_owned()));
@@ -1574,6 +1634,36 @@ mod tests {
             UiEffect::None
         );
         assert_eq!(state.composer(), "/admin");
+    }
+
+    #[test]
+    fn too_small_quit_requires_an_unmodified_press() {
+        let snapshot = snapshot();
+        for code in [KeyCode::Char('q'), KeyCode::Esc] {
+            for ignored in [
+                KeyEvent::new_with_kind(code, KeyModifiers::NONE, KeyEventKind::Repeat),
+                KeyEvent::new_with_kind(code, KeyModifiers::NONE, KeyEventKind::Release),
+                KeyEvent::new_with_kind(code, KeyModifiers::ALT, KeyEventKind::Press),
+                KeyEvent::new_with_kind(code, KeyModifiers::CONTROL, KeyEventKind::Press),
+            ] {
+                let mut state = WorkspaceState::default();
+                assert_eq!(
+                    state.handle_key(ignored, &snapshot, area(59, 20)),
+                    UiEffect::None,
+                    "{ignored:?} unexpectedly quit in too-small mode"
+                );
+            }
+
+            let mut state = WorkspaceState::default();
+            assert_eq!(
+                state.handle_key(
+                    KeyEvent::new_with_kind(code, KeyModifiers::NONE, KeyEventKind::Press),
+                    &snapshot,
+                    area(59, 20),
+                ),
+                expected_dispatch(WorkspaceAction::Quit)
+            );
+        }
     }
 
     #[test]
@@ -1645,6 +1735,25 @@ mod tests {
                 &snapshot,
                 area(110, 30),
             ),
+            expected_dispatch(WorkspaceAction::Quit)
+        );
+    }
+
+    #[test]
+    fn full_composer_paste_is_a_true_no_op_and_keeps_quit_confirmation_armed() {
+        let snapshot = snapshot();
+        let mut state = WorkspaceState::default();
+        state.set_composer("x".repeat(MAX_COMPOSER_BYTES));
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(matches!(
+            state.handle_key(ctrl_c, &snapshot, area(110, 30)),
+            UiEffect::Feedback(_)
+        ));
+
+        assert!(matches!(state.handle_paste("y"), UiEffect::Feedback(_)));
+        assert_eq!(state.composer(), "x".repeat(MAX_COMPOSER_BYTES));
+        assert_eq!(
+            state.handle_key(ctrl_c, &snapshot, area(110, 30)),
             expected_dispatch(WorkspaceAction::Quit)
         );
     }
@@ -2693,6 +2802,23 @@ mod tests {
                 }),
                 "command {command} did not preserve its exact target and intent"
             );
+        }
+    }
+
+    #[test]
+    fn administration_commands_fail_closed_for_a_read_only_projection() {
+        let mut read_only = snapshot();
+        read_only.read_only_reason = Some("mutation outcome is uncertain".to_owned());
+        for command in ["/admin", "/handover", "/provider"] {
+            let mut state = WorkspaceState::default();
+            state.select_task(Some("task-02".to_owned()));
+            state.set_composer(command);
+            assert_eq!(
+                state.handle_key(key(KeyCode::Enter), &read_only, area(80, 24)),
+                UiEffect::Feedback(ActionFeedback::info("mutation outcome is uncertain")),
+                "{command} escaped the read-only workspace"
+            );
+            assert_eq!(state.composer(), command);
         }
     }
 

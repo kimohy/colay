@@ -249,12 +249,21 @@ impl<C: TerminalControl> TerminalGuard<C> {
             alternate_screen_entered: false,
             bracketed_paste_enabled: false,
         };
-        guard.control.enable_raw_mode()?;
         guard.raw_mode_enabled = true;
-        guard.control.enter_alternate_screen()?;
+        if let Err(error) = guard.control.enable_raw_mode() {
+            let _ = guard.restore();
+            return Err(error);
+        }
         guard.alternate_screen_entered = true;
-        guard.control.enable_bracketed_paste()?;
+        if let Err(error) = guard.control.enter_alternate_screen() {
+            let _ = guard.restore();
+            return Err(error);
+        }
         guard.bracketed_paste_enabled = true;
+        if let Err(error) = guard.control.enable_bracketed_paste() {
+            let _ = guard.restore();
+            return Err(error);
+        }
         Ok(guard)
     }
 
@@ -347,14 +356,61 @@ fn run_with_intent_terminal(
     terminal.clear()?;
 
     let mut state = InteractionState::for_intent(intent, snapshot);
+    let mut events = CrosstermLegacyEventSource;
+    run_legacy_loop(snapshot, &mut state, &mut terminal, &mut events)
+}
+
+trait LegacyEventSource {
+    fn poll(&mut self, timeout: Duration) -> io::Result<bool>;
+    fn read(&mut self) -> io::Result<Event>;
+}
+
+struct CrosstermLegacyEventSource;
+
+impl LegacyEventSource for CrosstermLegacyEventSource {
+    fn poll(&mut self, timeout: Duration) -> io::Result<bool> {
+        event::poll(timeout)
+    }
+
+    fn read(&mut self) -> io::Result<Event> {
+        event::read()
+    }
+}
+
+fn run_legacy_loop<B, E>(
+    snapshot: &DashboardSnapshot,
+    state: &mut InteractionState,
+    terminal: &mut Terminal<B>,
+    events: &mut E,
+) -> Result<LegacyTuiExit, TuiError>
+where
+    B: Backend,
+    E: LegacyEventSource,
+{
+    let mut area = terminal_area(terminal)?;
+    let mut dirty = true;
     loop {
-        terminal.draw(|frame| render_interactive(frame, snapshot, &state))?;
-        if event::poll(Duration::from_millis(250))?
-            && let Event::Key(key) = event::read()?
-            && let Some(exit) =
-                legacy_action_for_key(key, snapshot, &mut state, terminal_area(&terminal)?)?
-        {
-            return Ok(exit);
+        if dirty {
+            terminal.draw(|frame| render_interactive(frame, snapshot, state))?;
+            dirty = false;
+        }
+        if !events.poll(Duration::from_millis(250))? {
+            continue;
+        }
+        match events.read()? {
+            Event::Resize(width, height) => {
+                area = Rect::new(0, 0, width, height);
+                terminal.resize(area)?;
+                dirty = true;
+            }
+            Event::Key(key) => {
+                let previous_state = state.clone();
+                if let Some(exit) = legacy_action_for_key(key, snapshot, state, area)? {
+                    return Ok(exit);
+                }
+                dirty |= *state != previous_state;
+            }
+            Event::FocusGained | Event::FocusLost | Event::Mouse(_) | Event::Paste(_) => {}
         }
     }
 }
@@ -519,7 +575,7 @@ impl PickerPurpose {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct PickerState {
     purpose: PickerPurpose,
     selected: Option<usize>,
@@ -535,7 +591,7 @@ enum UsageEditorField {
     Confirm,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct UsageEditorState {
     provider: String,
     used: String,
@@ -545,7 +601,7 @@ struct UsageEditorState {
     field: UsageEditorField,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct ProfileListState {
     selected: Option<usize>,
 }
@@ -558,7 +614,7 @@ enum ProfileEditorField {
     Confirm,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ProfileEditorState {
     provider: String,
     profile: String,
@@ -567,7 +623,7 @@ struct ProfileEditorState {
     field: ProfileEditorField,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ProfileResetConfirmation {
     provider: String,
     profile: String,
@@ -605,7 +661,7 @@ impl UsageEditorState {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct InteractionState {
     picker: Option<PickerState>,
     usage_editor: Option<UsageEditorState>,
@@ -1672,10 +1728,17 @@ pub fn draw_once<B: Backend>(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::{
+        collections::VecDeque,
+        sync::{Arc, Mutex},
+    };
 
     use super::*;
-    use ratatui::backend::TestBackend;
+    use ratatui::{
+        backend::{TestBackend, WindowSize},
+        buffer::Cell,
+        layout::{Position, Size},
+    };
 
     fn key(code: KeyCode) -> crossterm::event::KeyEvent {
         crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
@@ -1685,10 +1748,171 @@ mod tests {
         Rect::new(0, 0, width, height)
     }
 
+    struct LegacyScriptedEvents {
+        steps: VecDeque<Option<Event>>,
+        ready: Option<Event>,
+    }
+
+    impl LegacyScriptedEvents {
+        fn new(steps: impl IntoIterator<Item = Option<Event>>) -> Self {
+            Self {
+                steps: steps.into_iter().collect(),
+                ready: None,
+            }
+        }
+    }
+
+    impl LegacyEventSource for LegacyScriptedEvents {
+        fn poll(&mut self, _timeout: Duration) -> io::Result<bool> {
+            let step = self
+                .steps
+                .pop_front()
+                .ok_or_else(|| io::Error::other("legacy event script exhausted"))?;
+            self.ready = step;
+            Ok(self.ready.is_some())
+        }
+
+        fn read(&mut self) -> io::Result<Event> {
+            self.ready
+                .take()
+                .ok_or_else(|| io::Error::other("legacy event was not ready"))
+        }
+    }
+
+    struct LegacyCountingBackend {
+        inner: TestBackend,
+        frames: Arc<Mutex<usize>>,
+    }
+
+    impl LegacyCountingBackend {
+        fn new(width: u16, height: u16, frames: Arc<Mutex<usize>>) -> Self {
+            Self {
+                inner: TestBackend::new(width, height),
+                frames,
+            }
+        }
+    }
+
+    impl Backend for LegacyCountingBackend {
+        fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
+        where
+            I: Iterator<Item = (u16, u16, &'a Cell)>,
+        {
+            self.inner.draw(content)
+        }
+
+        fn hide_cursor(&mut self) -> io::Result<()> {
+            self.inner.hide_cursor()
+        }
+
+        fn show_cursor(&mut self) -> io::Result<()> {
+            self.inner.show_cursor()
+        }
+
+        fn get_cursor_position(&mut self) -> io::Result<Position> {
+            self.inner.get_cursor_position()
+        }
+
+        fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> io::Result<()> {
+            self.inner.set_cursor_position(position)
+        }
+
+        fn clear(&mut self) -> io::Result<()> {
+            self.inner.clear()
+        }
+
+        fn size(&self) -> io::Result<Size> {
+            self.inner.size()
+        }
+
+        fn window_size(&mut self) -> io::Result<WindowSize> {
+            self.inner.window_size()
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            *self
+                .frames
+                .lock()
+                .map_err(|_| io::Error::other("legacy frame counter was poisoned"))? += 1;
+            self.inner.flush()
+        }
+    }
+
+    #[test]
+    fn legacy_idle_and_ignored_events_do_not_draw() -> Result<(), Box<dyn std::error::Error>> {
+        let snapshot = DashboardSnapshot::default();
+        let frames = Arc::new(Mutex::new(0));
+        let mut terminal = Terminal::new(LegacyCountingBackend::new(120, 40, Arc::clone(&frames)))?;
+        let mut events = LegacyScriptedEvents::new([
+            None,
+            None,
+            Some(Event::FocusGained),
+            Some(Event::Paste("ignored".to_owned())),
+            Some(Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Char('m'),
+                KeyModifiers::NONE,
+                KeyEventKind::Release,
+            ))),
+            Some(Event::Key(KeyEvent::new(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+            ))),
+        ]);
+        let mut state = InteractionState::default();
+
+        assert_eq!(
+            run_legacy_loop(&snapshot, &mut state, &mut terminal, &mut events,)?,
+            LegacyTuiExit::ExitClient
+        );
+        assert_eq!(
+            *frames
+                .lock()
+                .map_err(|_| io::Error::other("legacy frame counter was poisoned"))?,
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_state_change_and_resize_each_draw_once() -> Result<(), Box<dyn std::error::Error>> {
+        let snapshot = DashboardSnapshot {
+            task: TaskPanel {
+                id: "task-1".to_owned(),
+                ..TaskPanel::default()
+            },
+            ..DashboardSnapshot::default()
+        };
+        let frames = Arc::new(Mutex::new(0));
+        let mut terminal = Terminal::new(LegacyCountingBackend::new(120, 40, Arc::clone(&frames)))?;
+        let mut events = LegacyScriptedEvents::new([
+            Some(Event::Key(key(KeyCode::Char('c')))),
+            Some(Event::Resize(30, 6)),
+            Some(Event::Key(key(KeyCode::Char('y')))),
+            Some(Event::Key(KeyEvent::new(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+            ))),
+        ]);
+        let mut state = InteractionState::default();
+
+        assert_eq!(
+            run_legacy_loop(&snapshot, &mut state, &mut terminal, &mut events,)?,
+            LegacyTuiExit::ExitClient
+        );
+        assert_eq!(
+            *frames
+                .lock()
+                .map_err(|_| io::Error::other("legacy frame counter was poisoned"))?,
+            3
+        );
+        Ok(())
+    }
+
     #[derive(Clone)]
     struct FakeTerminalControl {
         calls: Arc<Mutex<Vec<&'static str>>>,
         fail_operations: Vec<&'static str>,
+        apply_then_error_operations: Vec<&'static str>,
     }
 
     impl FakeTerminalControl {
@@ -1702,6 +1926,10 @@ mod tests {
             self.record(operation);
             if self.fail_operations.contains(&operation) {
                 Err(io::Error::other(format!("injected {operation} failure")))
+            } else if self.apply_then_error_operations.contains(&operation) {
+                Err(io::Error::other(format!(
+                    "injected {operation} apply-then-error"
+                )))
             } else {
                 Ok(())
             }
@@ -1735,13 +1963,18 @@ mod tests {
     }
 
     #[test]
-    fn every_terminal_setup_failure_unwinds_only_completed_stages_in_reverse_order()
+    fn every_terminal_setup_failure_conservatively_unwinds_the_attempted_stage_in_reverse_order()
     -> Result<(), Box<dyn std::error::Error>> {
         for (failure, expected) in [
-            ("enable_raw", vec!["enable_raw"]),
+            ("enable_raw", vec!["enable_raw", "disable_raw"]),
             (
                 "enter_alternate",
-                vec!["enable_raw", "enter_alternate", "disable_raw"],
+                vec![
+                    "enable_raw",
+                    "enter_alternate",
+                    "leave_alternate",
+                    "disable_raw",
+                ],
             ),
             (
                 "enable_bracketed_paste",
@@ -1749,23 +1982,65 @@ mod tests {
                     "enable_raw",
                     "enter_alternate",
                     "enable_bracketed_paste",
+                    "disable_bracketed_paste",
                     "leave_alternate",
                     "disable_raw",
                 ],
             ),
         ] {
-            let calls = Arc::new(Mutex::new(Vec::new()));
-            let result = TerminalGuard::enter(FakeTerminalControl {
-                calls: Arc::clone(&calls),
-                fail_operations: vec![failure],
-            });
-            assert!(result.is_err());
-            let recorded = calls
+            for apply_then_error in [false, true] {
+                let calls = Arc::new(Mutex::new(Vec::new()));
+                let result = TerminalGuard::enter(FakeTerminalControl {
+                    calls: Arc::clone(&calls),
+                    fail_operations: (!apply_then_error).then_some(failure).into_iter().collect(),
+                    apply_then_error_operations: apply_then_error
+                        .then_some(failure)
+                        .into_iter()
+                        .collect(),
+                });
+                assert!(result.is_err());
+                let recorded = calls
+                    .lock()
+                    .map_err(|_| io::Error::other("fake terminal call log was poisoned"))?
+                    .clone();
+                assert_eq!(
+                    recorded, expected,
+                    "setup failure at {failure}, apply_then_error={apply_then_error}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn setup_error_remains_primary_and_drop_retries_a_failed_conservative_inverse()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let Err(error) = TerminalGuard::enter(FakeTerminalControl {
+            calls: Arc::clone(&calls),
+            fail_operations: vec!["disable_bracketed_paste"],
+            apply_then_error_operations: vec!["enable_bracketed_paste"],
+        }) else {
+            return Err(io::Error::other("setup unexpectedly succeeded").into());
+        };
+
+        assert!(error.to_string().contains("enable_bracketed_paste"));
+        assert!(error.to_string().contains("apply-then-error"));
+        assert_eq!(
+            calls
                 .lock()
                 .map_err(|_| io::Error::other("fake terminal call log was poisoned"))?
-                .clone();
-            assert_eq!(recorded, expected, "setup failure at {failure}");
-        }
+                .as_slice(),
+            [
+                "enable_raw",
+                "enter_alternate",
+                "enable_bracketed_paste",
+                "disable_bracketed_paste",
+                "leave_alternate",
+                "disable_raw",
+                "disable_bracketed_paste",
+            ]
+        );
         Ok(())
     }
 
@@ -1776,6 +2051,7 @@ mod tests {
         let mut guard = TerminalGuard::enter(FakeTerminalControl {
             calls: Arc::clone(&calls),
             fail_operations: Vec::new(),
+            apply_then_error_operations: Vec::new(),
         })?;
 
         guard.restore()?;
@@ -1807,6 +2083,7 @@ mod tests {
         let mut guard = TerminalGuard::enter(FakeTerminalControl {
             calls: Arc::clone(&calls),
             fail_operations: vec!["disable_bracketed_paste", "leave_alternate"],
+            apply_then_error_operations: Vec::new(),
         })?;
 
         let Err(error) = guard.restore() else {
@@ -1855,6 +2132,7 @@ mod tests {
         let mut guard = TerminalGuard::enter(FakeTerminalControl {
             calls,
             fail_operations: vec!["disable_bracketed_paste"],
+            apply_then_error_operations: Vec::new(),
         })?;
         let Err(body_error) = finish_with_terminal_restore::<(), _>(
             Err(TuiError::Driver("body failed".to_owned())),
@@ -1871,6 +2149,7 @@ mod tests {
         let mut guard = TerminalGuard::enter(FakeTerminalControl {
             calls,
             fail_operations: vec!["disable_bracketed_paste"],
+            apply_then_error_operations: Vec::new(),
         })?;
         let Err(restore_error) = finish_with_terminal_restore(Ok(()), &mut guard) else {
             return Err(io::Error::other("restore error was not surfaced").into());
