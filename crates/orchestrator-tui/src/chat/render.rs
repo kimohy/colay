@@ -7,8 +7,9 @@ use ratatui::{
 };
 
 use crate::chat::{
-    AttentionSeverity, FocusPane, LayoutMode, Overlay, WorkspaceSnapshot, WorkspaceState,
-    compute_layout,
+    AttentionSeverity, FocusPane, LayoutMode, Overlay, OverlayDocument, WorkspaceSnapshot,
+    WorkspaceState, compute_layout, integration_document, modal_geometry, plan_document,
+    review_metrics,
 };
 
 const MAX_RENDERED_MESSAGES: usize = 100;
@@ -301,6 +302,9 @@ fn render_overlay(
     snapshot: &WorkspaceSnapshot,
     state: &WorkspaceState,
 ) {
+    if render_exact_action_overlay(frame, area, overlay, snapshot, state) {
+        return;
+    }
     let overlay_area = centered_rect(area, 72, 70);
     match overlay {
         Overlay::TaskSwitcher { selected_index, .. } => {
@@ -314,7 +318,11 @@ fn render_overlay(
         _ => {}
     }
     let (title, lines) = match overlay {
-        Overlay::TaskSwitcher { .. } | Overlay::TargetPicker { .. } => unreachable!(),
+        Overlay::TaskSwitcher { .. }
+        | Overlay::TargetPicker { .. }
+        | Overlay::ApprovalConfirmation { .. }
+        | Overlay::IntegrationApprovalConfirmation { .. }
+        | Overlay::CancelConfirmation { .. } => unreachable!(),
         Overlay::Overview => (
             " ORCHESTRATION OVERVIEW ",
             vec![
@@ -371,20 +379,6 @@ fn render_overlay(
                 );
             (" INSPECTOR ", lines)
         }
-        Overlay::ApprovalConfirmation {
-            revision_id,
-            proposal_hash,
-        } => (
-            " APPROVE EXACT TASK GRAPH? ",
-            approval_confirmation_lines(snapshot, revision_id, proposal_hash),
-        ),
-        Overlay::IntegrationApprovalConfirmation {
-            batch_id,
-            preview_hash,
-        } => (
-            " APPROVE EXACT INTEGRATION PREVIEW? ",
-            integration_approval_lines(snapshot, batch_id, preview_hash),
-        ),
     };
     frame.render_widget(Clear, overlay_area);
     frame.render_widget(
@@ -393,7 +387,177 @@ fn render_overlay(
             .wrap(Wrap { trim: false }),
         overlay_area,
     );
-    let _ = state;
+}
+
+fn render_exact_action_overlay(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    overlay: &Overlay,
+    snapshot: &WorkspaceSnapshot,
+    state: &WorkspaceState,
+) -> bool {
+    match overlay {
+        Overlay::ApprovalConfirmation {
+            revision_id,
+            proposal_hash,
+            scroll,
+            ..
+        } => {
+            let document = snapshot
+                .plan_approval
+                .as_ref()
+                .filter(|plan| {
+                    plan.revision_id == *revision_id && plan.proposal_hash == *proposal_hash
+                })
+                .map(plan_document);
+            render_review_overlay(
+                frame,
+                area,
+                document.as_ref(),
+                *scroll,
+                snapshot,
+                state,
+                false,
+            );
+            true
+        }
+        Overlay::IntegrationApprovalConfirmation {
+            batch_id,
+            preview_hash,
+            scroll,
+            ..
+        } => {
+            let card = snapshot
+                .integration_approval
+                .as_ref()
+                .filter(|card| card.batch_id == *batch_id && card.preview_hash == *preview_hash);
+            let resolution_available = card.is_some_and(|card| card.resolution_available);
+            let document = card.map(integration_document);
+            render_review_overlay(
+                frame,
+                area,
+                document.as_ref(),
+                *scroll,
+                snapshot,
+                state,
+                resolution_available,
+            );
+            true
+        }
+        Overlay::CancelConfirmation { task_id } => {
+            let overlay_area = centered_rect(area, 72, 40);
+            frame.render_widget(Clear, overlay_area);
+            frame.render_widget(
+                Paragraph::new(vec![
+                    Line::from(format!("task_id: {task_id}")),
+                    Line::default(),
+                    Line::from("y cancel exact task | n/Esc close without cancelling"),
+                ])
+                .block(panel(" CANCEL EXACT TASK? "))
+                .wrap(Wrap { trim: false }),
+                overlay_area,
+            );
+            true
+        }
+        _ => false,
+    }
+}
+
+fn render_review_overlay(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    document: Option<&OverlayDocument>,
+    scroll: usize,
+    snapshot: &WorkspaceSnapshot,
+    state: &WorkspaceState,
+    resolution_available: bool,
+) {
+    let Some(document) = document else {
+        let overlay_area = centered_rect(area, 72, 40);
+        frame.render_widget(Clear, overlay_area);
+        frame.render_widget(
+            Paragraph::new("Approval card changed or disappeared. Reopen /approve.")
+                .block(panel(" STALE REVIEW "))
+                .wrap(Wrap { trim: false }),
+            overlay_area,
+        );
+        return;
+    };
+    let geometry = modal_geometry(area, document);
+    let metrics = review_metrics(document, geometry);
+    frame.render_widget(Clear, geometry.modal);
+    if geometry.identity.width > 0 && geometry.identity.height > 0 {
+        frame.render_widget(
+            Paragraph::new(string_lines(&document.identity))
+                .block(panel(document.title))
+                .wrap(Wrap { trim: false }),
+            geometry.identity,
+        );
+    }
+    if geometry.body.width > 0 && geometry.body.height > 0 {
+        frame.render_widget(panel(" AUTHORITATIVE BODY "), geometry.body);
+    }
+    if geometry.body_inner.width > 0 && geometry.body_inner.height > 0 {
+        let scroll_u16 = if metrics.safe_scroll {
+            u16::try_from(scroll.min(metrics.max_scroll)).unwrap_or_default()
+        } else {
+            0
+        };
+        frame.render_widget(
+            Paragraph::new(string_lines(&document.body))
+                .wrap(Wrap { trim: false })
+                .scroll((scroll_u16, 0)),
+            geometry.body_inner,
+        );
+    }
+    if geometry.footer.height == 0 || geometry.footer.width == 0 {
+        return;
+    }
+    let status = if !document.approvable {
+        if resolution_available {
+            "[BLOCKED] /resolve available after reviewing blockers".to_owned()
+        } else {
+            "[BLOCKED] source remediation required".to_owned()
+        }
+    } else if !metrics.safe_scroll {
+        if geometry.body_inner.height == 0 {
+            "[LOCKED] no visible review body".to_owned()
+        } else {
+            "[LOCKED] document exceeds safe review scroll limit".to_owned()
+        }
+    } else if state.confirmation_ready(snapshot, area) {
+        match document.title {
+            " APPROVE EXACT TASK GRAPH? " => "[READY] y approve exact plan".to_owned(),
+            _ => "[READY] y approve exact integration".to_owned(),
+        }
+    } else {
+        "[LOCKED] review to end before y".to_owned()
+    };
+    let position = if metrics.safe_scroll {
+        let current_scroll = scroll.min(metrics.max_scroll);
+        let first = current_scroll.saturating_add(1);
+        let last = current_scroll
+            .saturating_add(usize::from(geometry.body_inner.height))
+            .min(metrics.total_visual_lines);
+        format!("line {first}-{last}/{}", metrics.total_visual_lines)
+    } else {
+        format!("line 0/{}", metrics.total_visual_lines)
+    };
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(status),
+            Line::from(position),
+            Line::from("Up/Down PageUp/PageDown Home/End"),
+        ]),
+        geometry.footer,
+    );
+}
+
+fn string_lines(values: &[String]) -> Vec<Line<'_>> {
+    values
+        .iter()
+        .map(|value| Line::from(value.as_str()))
+        .collect()
 }
 
 fn render_task_switcher(
@@ -467,156 +631,6 @@ fn render_selection_list(
     );
 }
 
-fn integration_approval_lines(
-    snapshot: &WorkspaceSnapshot,
-    batch_id: &str,
-    preview_hash: &str,
-) -> Vec<Line<'static>> {
-    let Some(card) = snapshot.integration_approval.as_ref().filter(|card| {
-        card.approvable && card.batch_id == batch_id && card.preview_hash == preview_hash
-    }) else {
-        return vec![Line::from(
-            "Integration preview changed. Close and reopen /approve.",
-        )];
-    };
-    let mut lines = vec![
-        Line::from(format!("batch       {}", card.batch_id)),
-        Line::from(format!("SHA-256     {}", card.preview_hash)),
-        Line::from(format!("base        {}", card.base_revision)),
-        Line::from(format!("destination {}", card.destination)),
-        Line::from(format!("blockers    {}", list_or_none(&card.blockers))),
-        Line::default(),
-    ];
-    for source in &card.sources {
-        lines.extend([
-            Line::from(Span::styled(
-                format!("source {}", source.task_id),
-                Style::default().add_modifier(Modifier::BOLD),
-            )),
-            Line::from(format!("  checkpoint   {}", source.checkpoint_id)),
-            Line::from(format!("  verification {}", source.verification_id)),
-            Line::from(format!("  diff SHA-256 {}", source.diff_sha256)),
-            Line::from(format!(
-                "  changed files {}",
-                list_or_none(&source.changed_files)
-            )),
-            Line::default(),
-        ]);
-    }
-    lines.push(Line::from(Span::styled(
-        "y: apply this exact preview in its integration worktree | n/Esc: cancel",
-        Style::default().add_modifier(Modifier::BOLD),
-    )));
-    lines
-}
-
-fn approval_confirmation_lines(
-    snapshot: &WorkspaceSnapshot,
-    revision_id: &str,
-    proposal_hash: &str,
-) -> Vec<Line<'static>> {
-    let Some(plan) = snapshot
-        .plan_approval
-        .as_ref()
-        .filter(|plan| plan.revision_id == revision_id && plan.proposal_hash == proposal_hash)
-    else {
-        return vec![Line::from(
-            "Plan revision changed. Close and reopen /approve.",
-        )];
-    };
-    let mut lines = vec![
-        Line::from(format!("revision    {}", plan.revision_id)),
-        Line::from(format!("SHA-256     {}", plan.proposal_hash)),
-        Line::from(format!(
-            "requirement {}",
-            plan.requirement_revision_id
-                .as_deref()
-                .unwrap_or("compatibility plan")
-        )),
-        Line::from(format!("objective   {}", plan.objective)),
-        Line::from(format!("in scope    {}", list_or_none(&plan.in_scope))),
-        Line::from(format!("out of scope {}", list_or_none(&plan.out_of_scope))),
-        Line::from(format!(
-            "acceptance  {}",
-            list_or_none(&plan.acceptance_criteria)
-        )),
-        Line::from(format!(
-            "verification {}",
-            list_or_none(&plan.verification_commands)
-        )),
-        Line::from(format!(
-            "Git root    {}",
-            plan.git_root_redacted.as_deref().unwrap_or("not sealed")
-        )),
-        Line::from(format!(
-            "base commit {}",
-            plan.base_commit.as_deref().unwrap_or("not sealed")
-        )),
-        Line::from(format!(
-            "validation  {}",
-            plan.validation_hash.as_deref().unwrap_or("not sealed")
-        )),
-        Line::from(format!(
-            "checks      {}",
-            list_or_none(&plan.validation_checks)
-        )),
-        Line::from(format!("parallelism {}", plan.proposed_parallelism)),
-        Line::from(format!(
-            "approvals   {}",
-            list_or_none(&plan.required_approvals)
-        )),
-        Line::from(format!("all risks    {}", list_or_none(&plan.risks))),
-        Line::default(),
-    ];
-    for node in &plan.nodes {
-        lines.extend([
-            Line::from(Span::styled(
-                format!("{} — {}", node.key, node.title),
-                Style::default().add_modifier(Modifier::BOLD),
-            )),
-            Line::from(format!("  objective    {}", node.objective)),
-            Line::from(format!(
-                "  dependencies {}",
-                list_or_none(&node.dependencies)
-            )),
-            Line::from(format!("  provider     {}/{}", node.provider, node.profile)),
-            Line::from(format!(
-                "  write scopes {}{}",
-                list_or_none(&node.write_scopes),
-                if node.repository_wide_write_scope {
-                    " (repository-wide)"
-                } else {
-                    ""
-                }
-            )),
-            Line::from(format!(
-                "  constraints  {}",
-                list_or_none(&node.constraints)
-            )),
-            Line::from(format!(
-                "  acceptance   {}",
-                list_or_none(&node.acceptance_criteria)
-            )),
-            Line::from(format!("  risks        {}", list_or_none(&node.risks))),
-            Line::from(format!("  parallel     {}", node.parallel_safety)),
-            Line::default(),
-        ]);
-    }
-    lines.push(Line::from(Span::styled(
-        "y: approve exact revision | n/Esc: cancel",
-        Style::default().add_modifier(Modifier::BOLD),
-    )));
-    lines
-}
-
-fn list_or_none(values: &[String]) -> String {
-    if values.is_empty() {
-        "none".to_owned()
-    } else {
-        values.join(", ")
-    }
-}
-
 fn centered_rect(area: Rect, horizontal_percent: u16, vertical_percent: u16) -> Rect {
     let [area] = Layout::horizontal([Constraint::Percentage(horizontal_percent)])
         .flex(Flex::Center)
@@ -653,7 +667,7 @@ mod tests {
     use crate::chat::{
         AttentionItem, AttentionSeverity, DaemonConnectivity, FocusPane, IntegrationApprovalCard,
         IntegrationSourceSummary, PlanApprovalCard, PlanNodeSummary, TaskInspector, TaskSummary,
-        TimelineEntry, WorkspaceSnapshot, WorkspaceState,
+        TimelineEntry, WorkspaceSnapshot, WorkspaceState, plan_document,
     };
 
     fn snapshot() -> WorkspaceSnapshot {
@@ -726,6 +740,63 @@ mod tests {
             .iter()
             .map(Cell::symbol)
             .collect())
+    }
+
+    fn long_plan_snapshot() -> WorkspaceSnapshot {
+        let mut snapshot = snapshot();
+        snapshot.plan_approval = Some(PlanApprovalCard {
+            revision_id: "revision-with-a-long-identity-01".to_owned(),
+            proposal_hash: "a".repeat(64),
+            objective: "Review wrapped authoritative content".repeat(4),
+            in_scope: vec!["alpha, beta".to_owned(), "gamma".to_owned()],
+            out_of_scope: vec!["external telemetry".to_owned()],
+            acceptance_criteria: vec!["all visible rows reviewed".to_owned()],
+            verification_commands: vec!["cargo test -p orchestrator-tui".to_owned()],
+            requirement_revision_id: Some("requirement-01".to_owned()),
+            validation_hash: Some("b".repeat(64)),
+            git_root_redacted: Some("C:/redacted/repository/root".to_owned()),
+            base_commit: Some("c".repeat(40)),
+            validation_checks: vec!["check-one".to_owned(), "check-two".to_owned()],
+            required_approvals: vec!["exact plan approval".to_owned()],
+            nodes: (1..=8)
+                .map(|number| PlanNodeSummary {
+                    key: format!("node-{number}"),
+                    title: format!("Node {number}"),
+                    objective: "A long node objective that wraps in narrow terminals".repeat(2),
+                    dependencies: if number > 1 {
+                        vec![format!("node-{}", number - 1)]
+                    } else {
+                        Vec::new()
+                    },
+                    constraints: vec!["local only".to_owned(), format!("constraint,{number}")],
+                    acceptance_criteria: vec![format!("node {number} passes")],
+                    provider: "codex".to_owned(),
+                    profile: "standard".to_owned(),
+                    write_scopes: vec![format!("crates/scope-{number}")],
+                    repository_wide_write_scope: number % 2 == 0,
+                    risks: vec![format!("risk-{number}")],
+                    parallel_safety: "ordered".to_owned(),
+                })
+                .collect(),
+            proposed_parallelism: 3,
+            risks: vec!["top-level risk".to_owned()],
+        });
+        snapshot
+    }
+
+    fn open_approval(
+        state: &mut WorkspaceState,
+        snapshot: &WorkspaceSnapshot,
+        width: u16,
+        height: u16,
+    ) {
+        state.set_focus(FocusPane::Composer);
+        state.set_composer("/approve");
+        state.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            snapshot,
+            Rect::new(0, 0, width, height),
+        );
     }
 
     #[test]
@@ -902,6 +973,117 @@ mod tests {
     }
 
     #[test]
+    fn review_footer_tracks_scroll_and_readiness_at_supported_sizes() -> Result<(), io::Error> {
+        let snapshot = long_plan_snapshot();
+        for (width, height) in [(60, 20), (80, 24), (110, 30)] {
+            let mut state = WorkspaceState::default();
+            open_approval(&mut state, &snapshot, width, height);
+            let locked = rendered_text(width, height, &snapshot, &state)?;
+            assert!(locked.contains("[LOCKED] review to end before y"));
+            assert!(locked.contains("line 1-"));
+            assert!(locked.contains("Up/Down PageUp/PageDown Home/End"));
+
+            state.handle_key(
+                KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+                &snapshot,
+                Rect::new(0, 0, width, height),
+            );
+            let paged = rendered_text(width, height, &snapshot, &state)?;
+            assert_ne!(
+                paged, locked,
+                "PageDown must move the {width}x{height} body"
+            );
+
+            state.handle_key(
+                KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
+                &snapshot,
+                Rect::new(0, 0, width, height),
+            );
+            let ready = rendered_text(width, height, &snapshot, &state)?;
+            assert!(ready.contains("[READY] y approve exact plan"));
+            assert!(ready.contains(&"a".repeat(32)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn minimum_geometry_keeps_three_footer_rows_visible_and_locked() -> Result<(), io::Error> {
+        let snapshot = long_plan_snapshot();
+        let mut state = WorkspaceState::default();
+        open_approval(&mut state, &snapshot, 60, 8);
+        let text = rendered_text(60, 8, &snapshot, &state)?;
+        assert!(text.contains("[LOCKED] no visible review body"));
+        assert!(text.contains("line 0/"));
+        assert!(text.contains("Home/End"));
+        Ok(())
+    }
+
+    #[test]
+    fn blocked_integration_shows_sources_blockers_and_only_available_resolution()
+    -> Result<(), io::Error> {
+        let mut snapshot = snapshot();
+        snapshot.integration_approval = Some(IntegrationApprovalCard {
+            batch_id: "blocked-batch".to_owned(),
+            preview_hash: "c".repeat(64),
+            base_revision: "d".repeat(40),
+            destination: ".colay/integration/blocked-batch".to_owned(),
+            sources: vec![IntegrationSourceSummary {
+                task_id: "task-03".to_owned(),
+                checkpoint_id: "checkpoint-03".to_owned(),
+                verification_id: "verification-03".to_owned(),
+                diff_sha256: "e".repeat(64),
+                changed_files: vec!["src/auth,shared.rs".to_owned()],
+            }],
+            blockers: vec!["path overlap: src/auth,shared.rs".to_owned()],
+            approvable: false,
+            resolution_available: true,
+        });
+        let mut state = WorkspaceState::default();
+        open_approval(&mut state, &snapshot, 80, 24);
+        let text = rendered_text(80, 24, &snapshot, &state)?;
+        for expected in [
+            "blocked-batch",
+            "task-03",
+            "checkpoint-03",
+            "verification-03",
+            "src/auth,shared.rs",
+            "path overlap: src/auth,shared.rs",
+            "[BLOCKED] /resolve available",
+        ] {
+            assert!(text.contains(expected), "missing `{expected}`");
+        }
+        assert!(!text.contains("[READY]"));
+
+        if let Some(card) = snapshot.integration_approval.as_mut() {
+            card.resolution_available = false;
+        }
+        let mut no_resolution = WorkspaceState::default();
+        open_approval(&mut no_resolution, &snapshot, 80, 24);
+        let text = rendered_text(80, 24, &snapshot, &no_resolution)?;
+        assert!(!text.contains("/resolve"));
+        assert!(text.contains("[BLOCKED] source remediation required"));
+        Ok(())
+    }
+
+    #[test]
+    fn cancel_confirmation_renders_the_captured_task_identity() -> Result<(), io::Error> {
+        let snapshot = snapshot();
+        let mut state = WorkspaceState::default();
+        state.select_task(Some("task-03".to_owned()));
+        state.set_composer("/cancel");
+        state.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &snapshot,
+            Rect::new(0, 0, 80, 24),
+        );
+        let text = rendered_text(80, 24, &snapshot, &state)?;
+        assert!(text.contains("CANCEL EXACT TASK"));
+        assert!(text.contains("task-03"));
+        assert!(text.contains("y cancel exact task"));
+        Ok(())
+    }
+
+    #[test]
     fn approval_overlay_renders_all_authoritative_plan_fields() -> Result<(), io::Error> {
         let mut snapshot = snapshot();
         snapshot.plan_approval = Some(PlanApprovalCard {
@@ -949,20 +1131,50 @@ mod tests {
             "APPROVE EXACT TASK GRAPH",
             "revision-01",
             proposal_hash.as_str(),
+            "[LOCKED] review to end before y",
+        ] {
+            assert!(text.contains(expected), "missing rendered `{expected}`");
+        }
+        let Some(plan) = snapshot.plan_approval.as_ref() else {
+            return Err(io::Error::other("plan fixture missing"));
+        };
+        let document = plan_document(plan);
+        let exact_lines = document
+            .identity
+            .iter()
+            .chain(&document.body)
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        for expected in [
+            "revision-01",
+            proposal_hash.as_str(),
             "requirement-01",
             "git_ready",
-            "parallelism 2",
-            "ui — Chat UI",
-            "dependencies domain",
-            "provider     codex/standard",
+            "proposed_parallelism: 2",
+            "nodes[0].key [2]: ui",
+            "nodes[0].title [7]: Chat UI",
+            "nodes[0].objective",
+            "nodes[0].dependencies[0] [6]: domain",
+            "nodes[0].constraints[0] [10]: local only",
+            "nodes[0].acceptance_criteria[0] [10]: tests pass",
+            "nodes[0].provider [5]: codex",
+            "nodes[0].profile [8]: standard",
             "crates/orchestrator-tui",
-            "local only",
-            "tests pass",
-            "concurrency",
-            "after domain",
-            "y: approve exact revision",
+            "nodes[0].repository_wide_write_scope: false",
+            "nodes[0].risks[0] [11]: concurrency",
+            "nodes[0].parallel_safety [12]: after domain",
+            "in_scope.len: 1",
+            "out_of_scope.len: 1",
+            "acceptance_criteria.len: 1",
+            "verification_commands.len: 1",
+            "validation_checks.len: 1",
+            "required_approvals.len: 1",
+            "risks.len: 1",
         ] {
-            assert!(text.contains(expected), "missing `{expected}`");
+            assert!(
+                exact_lines.iter().any(|line| line.contains(expected)),
+                "missing exact document field `{expected}`"
+            );
         }
         Ok(())
     }
@@ -1004,6 +1216,8 @@ mod tests {
             "src/auth.rs",
             &"c".repeat(64),
             &"e".repeat(64),
+            "approvable: true",
+            "resolution_available: false",
         ] {
             assert!(text.contains(expected), "missing `{expected}`");
         }
