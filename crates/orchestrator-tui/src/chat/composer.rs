@@ -174,7 +174,11 @@ impl ComposerBuffer {
             return InsertOutcome::Truncated;
         }
         self.text.insert_str(self.cursor_byte, &inserted);
-        self.cursor_byte += inserted.len();
+        let inserted_end = self.cursor_byte + inserted.len();
+        self.cursor_byte = grapheme_boundaries(&self.text)
+            .into_iter()
+            .find(|&boundary| boundary >= inserted_end)
+            .unwrap_or(self.text.len());
         if truncated {
             InsertOutcome::Truncated
         } else {
@@ -247,6 +251,34 @@ mod tests {
         assert_eq!(buffer.insert_char('X'), InsertOutcome::Changed);
         assert_eq!(buffer.as_str(), "aXb");
         assert_eq!(buffer.cursor_byte(), 2);
+    }
+
+    #[test]
+    fn char_insertion_repositions_cursor_after_a_merged_grapheme() {
+        let mut buffer = ComposerBuffer::from("👩👩");
+        buffer.move_home();
+        buffer.move_right();
+
+        assert_eq!(buffer.insert_char('\u{200d}'), InsertOutcome::Changed);
+        assert_eq!(buffer.as_str(), "👩\u{200d}👩");
+        assert_eq!(buffer.cursor_byte(), buffer.as_str().len());
+
+        buffer.backspace();
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn paste_insertion_repositions_cursor_after_a_merged_grapheme() {
+        let mut buffer = ComposerBuffer::from("👩👩");
+        buffer.move_home();
+        buffer.move_right();
+
+        assert_eq!(buffer.insert_paste("\u{200d}"), InsertOutcome::Changed);
+        assert_eq!(buffer.as_str(), "👩\u{200d}👩");
+        assert_eq!(buffer.cursor_byte(), buffer.as_str().len());
+
+        buffer.backspace();
+        assert!(buffer.is_empty());
     }
 
     #[test]
