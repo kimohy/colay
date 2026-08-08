@@ -25,8 +25,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::chat::AdministrationIntent;
+use crate::terminal_text::{contains_unsafe_terminal_text, escape_terminal_text};
 
-/// Stable UI input model. It deliberately contains presentation-safe strings only.
+/// Stable UI input model whose action authorities are validated before a cloned
+/// presentation projection is escaped for terminal rendering.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 pub struct DashboardSnapshot {
     pub task: TaskPanel,
@@ -47,6 +49,64 @@ pub struct DashboardSnapshot {
     /// Effective provider/profile mappings with preset/customized classification.
     #[serde(default)]
     pub model_profiles: Vec<ModelProfileRow>,
+}
+
+impl DashboardSnapshot {
+    /// Escapes display-only values while leaving validated action authorities
+    /// byte-identical for any returned [`ControlAction`].
+    pub fn sanitize_terminal_text(&mut self) {
+        sanitize_dashboard_field(&mut self.task.objective);
+        sanitize_dashboard_field(&mut self.task.state);
+        sanitize_dashboard_field(&mut self.task.difficulty);
+        sanitize_dashboard_fields(&mut self.task.risks);
+        sanitize_dashboard_field(&mut self.task.phase);
+        for provider in &mut self.providers {
+            sanitize_dashboard_field(&mut provider.provider);
+            sanitize_dashboard_field(&mut provider.usage);
+            sanitize_dashboard_field(&mut provider.reset);
+            sanitize_dashboard_field(&mut provider.source);
+            sanitize_dashboard_field(&mut provider.confidence);
+            sanitize_dashboard_field(&mut provider.health);
+        }
+        sanitize_dashboard_field(&mut self.routing.selected);
+        sanitize_dashboard_field(&mut self.routing.profile);
+        sanitize_dashboard_field(&mut self.routing.effort);
+        sanitize_dashboard_fields(&mut self.routing.rationale);
+        sanitize_dashboard_fields(&mut self.routing.alternatives);
+        sanitize_dashboard_field(&mut self.handover.previous_provider);
+        sanitize_dashboard_field(&mut self.handover.next_provider);
+        sanitize_dashboard_field(&mut self.handover.reason);
+        sanitize_dashboard_field(&mut self.handover.checkpoint);
+        sanitize_dashboard_fields(&mut self.verification.tests);
+        sanitize_dashboard_fields(&mut self.verification.failures);
+        sanitize_dashboard_optional_field(&mut self.controls.manual_provider);
+        sanitize_dashboard_optional_field(&mut self.controls.handover_target);
+        if let Some(usage) = &mut self.controls.usage_override {
+            sanitize_dashboard_field(&mut usage.provider);
+            sanitize_dashboard_field(&mut usage.entered_by);
+        }
+        for profile in &mut self.model_profiles {
+            sanitize_dashboard_field(&mut profile.description);
+        }
+    }
+
+    fn validate_terminal_authorities(&self) -> Result<(), TuiError> {
+        validate_dashboard_authority(&self.task.id, "task id")?;
+        for provider in &self.provider_controls {
+            validate_dashboard_authority(&provider.provider, "provider control identity")?;
+        }
+        for usage in &self.usage_override_drafts {
+            validate_dashboard_authority(&usage.provider, "usage provider identity")?;
+            validate_dashboard_authority(&usage.entered_by, "usage audit identity")?;
+        }
+        for profile in &self.model_profiles {
+            validate_dashboard_authority(&profile.provider, "model profile provider")?;
+            validate_dashboard_authority(&profile.profile, "model profile name")?;
+            validate_dashboard_authority(&profile.model, "model profile model")?;
+            validate_dashboard_authority(&profile.effort, "model profile effort")?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -342,9 +402,19 @@ pub fn run_with_intent(
     snapshot: &DashboardSnapshot,
     intent: AdministrationIntent,
 ) -> Result<LegacyTuiExit, TuiError> {
+    let presentation = presentation_dashboard_snapshot(snapshot)?;
     let mut guard = TerminalGuard::enter(CrosstermTerminalControl)?;
-    let result = run_with_intent_terminal(snapshot, intent);
+    let result = run_with_intent_terminal(&presentation, intent);
     finish_with_terminal_restore(result, &mut guard)
+}
+
+fn presentation_dashboard_snapshot(
+    source: &DashboardSnapshot,
+) -> Result<DashboardSnapshot, TuiError> {
+    source.validate_terminal_authorities()?;
+    let mut presentation = source.clone();
+    presentation.sanitize_terminal_text();
+    Ok(presentation)
 }
 
 fn run_with_intent_terminal(
@@ -1221,6 +1291,32 @@ fn invalid_control(message: impl Into<String>) -> TuiError {
     TuiError::InvalidControlInput(message.into())
 }
 
+fn validate_dashboard_authority(value: &str, field: &'static str) -> Result<(), TuiError> {
+    if contains_unsafe_terminal_text(value) {
+        Err(invalid_control(format!(
+            "{field} contains unsafe terminal text"
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+fn sanitize_dashboard_field(value: &mut String) {
+    *value = escape_terminal_text(value);
+}
+
+fn sanitize_dashboard_optional_field(value: &mut Option<String>) {
+    if let Some(value) = value {
+        sanitize_dashboard_field(value);
+    }
+}
+
+fn sanitize_dashboard_fields(values: &mut [String]) {
+    for value in values {
+        sanitize_dashboard_field(value);
+    }
+}
+
 pub fn render(frame: &mut Frame<'_>, snapshot: &DashboardSnapshot) {
     let has_selected_task = !snapshot.task.id.trim().is_empty();
     let rows = Layout::default()
@@ -1425,6 +1521,7 @@ fn render_profile_editor(
     feedback: Option<&str>,
 ) {
     let area = centered_rect(frame.area().width.min(68), 9, frame.area());
+    let presented_model = escape_terminal_text(&editor.model);
     let lines = vec![
         Line::from(format!("{}.{}", editor.provider, editor.profile)),
         Line::from(format!(
@@ -1434,7 +1531,7 @@ fn render_profile_editor(
             } else {
                 " "
             },
-            editor.model,
+            presented_model,
         )),
         Line::from(format!(
             "{} Effort: {}",
@@ -1723,7 +1820,11 @@ pub fn draw_once<B: Backend>(
     terminal: &mut Terminal<B>,
     snapshot: &DashboardSnapshot,
 ) -> Result<(), io::Error> {
-    terminal.draw(|frame| render(frame, snapshot)).map(|_| ())
+    let presentation = presentation_dashboard_snapshot(snapshot)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    terminal
+        .draw(|frame| render(frame, &presentation))
+        .map(|_| ())
 }
 
 #[cfg(test)]
@@ -1735,7 +1836,8 @@ mod tests {
 
     use super::*;
     use ratatui::{
-        backend::{TestBackend, WindowSize},
+        TerminalOptions, Viewport,
+        backend::{CrosstermBackend, TestBackend, WindowSize},
         buffer::Cell,
         layout::{Position, Size},
     };
@@ -1746,6 +1848,85 @@ mod tests {
 
     const fn area(width: u16, height: u16) -> Rect {
         Rect::new(0, 0, width, height)
+    }
+
+    const HOSTILE_DISPLAY: &str = "\u{d55c}\u{ae00}\u{1f642}\u{1b}]52;c;secret\u{7}\u{9b}[31m\u{202e}\u{202d}\u{2066}\u{2067}\u{2068}\u{2069}\u{2028}\u{2029}\u{200b}\u{2060}\u{feff}\u{e0001}";
+    const ESCAPED_DISPLAY: &str = "\u{d55c}\u{ae00}\u{1f642}[U+001B]]52;c;secret[U+0007][U+009B][31m[U+202E][U+202D][U+2066][U+2067][U+2068][U+2069][U+2028][U+2029][U+200B][U+2060][U+FEFF][U+E0001]";
+
+    fn required<T>(value: Option<T>, field: &str) -> Result<T, io::Error> {
+        value.ok_or_else(|| io::Error::other(format!("test fixture is missing {field}")))
+    }
+
+    fn complete_dashboard(display: &str) -> DashboardSnapshot {
+        DashboardSnapshot {
+            task: TaskPanel {
+                id: "task-safe".to_owned(),
+                objective: display.to_owned(),
+                state: display.to_owned(),
+                difficulty: display.to_owned(),
+                risks: vec![display.to_owned()],
+                phase: display.to_owned(),
+            },
+            providers: vec![ProviderRow {
+                provider: display.to_owned(),
+                usage: display.to_owned(),
+                reset: display.to_owned(),
+                source: display.to_owned(),
+                confidence: display.to_owned(),
+                health: display.to_owned(),
+            }],
+            routing: RoutingPanel {
+                selected: display.to_owned(),
+                profile: display.to_owned(),
+                effort: display.to_owned(),
+                rationale: vec![display.to_owned()],
+                alternatives: vec![display.to_owned()],
+            },
+            handover: HandoverPanel {
+                previous_provider: display.to_owned(),
+                next_provider: display.to_owned(),
+                reason: display.to_owned(),
+                checkpoint: display.to_owned(),
+                count: 1,
+            },
+            verification: VerificationPanel {
+                changed_files: 1,
+                tests: vec![display.to_owned()],
+                failures: vec![display.to_owned()],
+                approval_required: true,
+            },
+            controls: ControlContext {
+                automatic_routing_enabled: false,
+                manual_provider: Some(display.to_owned()),
+                handover_target: Some(display.to_owned()),
+                usage_override: Some(UsageOverrideDraft {
+                    provider: display.to_owned(),
+                    used: Some(1.0),
+                    limit: Some(2.0),
+                    remaining: Some(1.0),
+                    entered_by: display.to_owned(),
+                }),
+            },
+            provider_controls: vec![ProviderControlOption {
+                provider: "provider-safe".to_owned(),
+                enabled: true,
+            }],
+            usage_override_drafts: vec![UsageOverrideDraft {
+                provider: "provider-safe".to_owned(),
+                used: Some(1.0),
+                limit: Some(2.0),
+                remaining: Some(1.0),
+                entered_by: "operator-safe".to_owned(),
+            }],
+            model_profiles: vec![ModelProfileRow {
+                provider: "provider-safe".to_owned(),
+                profile: "profile-safe".to_owned(),
+                model: "model-safe".to_owned(),
+                effort: "medium".to_owned(),
+                description: display.to_owned(),
+                customized: true,
+            }],
+        }
     }
 
     struct LegacyScriptedEvents {
@@ -3168,6 +3349,287 @@ mod tests {
             .collect::<String>();
         for title in ["Task", "Providers", "Routing", "Handover", "Verification"] {
             assert!(rendered.contains(title));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dashboard_sanitization_covers_display_fields_and_preserves_action_authorities()
+    -> Result<(), io::Error> {
+        let source = complete_dashboard(HOSTILE_DISPLAY);
+        let source_before = source.clone();
+        let mut presentation = source.clone();
+
+        presentation.sanitize_terminal_text();
+
+        assert_eq!(source, source_before);
+        let task = &presentation.task;
+        let provider = &presentation.providers[0];
+        let routing = &presentation.routing;
+        let handover = &presentation.handover;
+        let verification = &presentation.verification;
+        let controls_usage = required(
+            presentation.controls.usage_override.as_ref(),
+            "compatibility usage override",
+        )?;
+        for value in [
+            task.objective.as_str(),
+            task.state.as_str(),
+            task.difficulty.as_str(),
+            task.risks[0].as_str(),
+            task.phase.as_str(),
+            provider.provider.as_str(),
+            provider.usage.as_str(),
+            provider.reset.as_str(),
+            provider.source.as_str(),
+            provider.confidence.as_str(),
+            provider.health.as_str(),
+            routing.selected.as_str(),
+            routing.profile.as_str(),
+            routing.effort.as_str(),
+            routing.rationale[0].as_str(),
+            routing.alternatives[0].as_str(),
+            handover.previous_provider.as_str(),
+            handover.next_provider.as_str(),
+            handover.reason.as_str(),
+            handover.checkpoint.as_str(),
+            verification.tests[0].as_str(),
+            verification.failures[0].as_str(),
+            required(
+                presentation.controls.manual_provider.as_deref(),
+                "manual provider",
+            )?,
+            required(
+                presentation.controls.handover_target.as_deref(),
+                "handover target",
+            )?,
+            controls_usage.provider.as_str(),
+            controls_usage.entered_by.as_str(),
+            presentation.model_profiles[0].description.as_str(),
+        ] {
+            assert_eq!(value, ESCAPED_DISPLAY);
+        }
+        assert_eq!(task.id, "task-safe");
+        assert_eq!(presentation.provider_controls[0].provider, "provider-safe");
+        assert_eq!(
+            presentation.usage_override_drafts[0].provider,
+            "provider-safe"
+        );
+        assert_eq!(
+            presentation.usage_override_drafts[0].entered_by,
+            "operator-safe"
+        );
+        let profile = &presentation.model_profiles[0];
+        assert_eq!(profile.provider, "provider-safe");
+        assert_eq!(profile.profile, "profile-safe");
+        assert_eq!(profile.model, "model-safe");
+        assert_eq!(profile.effort, "medium");
+        Ok(())
+    }
+
+    #[test]
+    fn dashboard_entry_rejects_unsafe_action_authorities_before_cloning() -> Result<(), io::Error> {
+        fn assert_rejected(snapshot: &DashboardSnapshot, field: &str) -> Result<(), io::Error> {
+            let Err(error) = presentation_dashboard_snapshot(snapshot) else {
+                return Err(io::Error::other(format!("unsafe {field} was accepted")));
+            };
+            assert!(error.to_string().contains(field), "{error}");
+            Ok(())
+        }
+        let unsafe_value = "exact\u{202e}\u{1b}]52;c;secret";
+
+        let mut snapshot = complete_dashboard("safe");
+        snapshot.task.id = unsafe_value.to_owned();
+        assert_rejected(&snapshot, "task id")?;
+
+        let mut snapshot = complete_dashboard("safe");
+        snapshot.provider_controls[0].provider = unsafe_value.to_owned();
+        assert_rejected(&snapshot, "provider control identity")?;
+
+        let mut snapshot = complete_dashboard("safe");
+        snapshot.usage_override_drafts[0].provider = unsafe_value.to_owned();
+        assert_rejected(&snapshot, "usage provider identity")?;
+
+        let mut snapshot = complete_dashboard("safe");
+        snapshot.usage_override_drafts[0].entered_by = unsafe_value.to_owned();
+        assert_rejected(&snapshot, "usage audit identity")?;
+
+        for (field, mutate) in [
+            ("model profile provider", 0_u8),
+            ("model profile name", 1),
+            ("model profile model", 2),
+            ("model profile effort", 3),
+        ] {
+            let mut snapshot = complete_dashboard("safe");
+            match mutate {
+                0 => snapshot.model_profiles[0].provider = unsafe_value.to_owned(),
+                1 => snapshot.model_profiles[0].profile = unsafe_value.to_owned(),
+                2 => snapshot.model_profiles[0].model = unsafe_value.to_owned(),
+                _ => snapshot.model_profiles[0].effort = unsafe_value.to_owned(),
+            }
+            assert_rejected(&snapshot, field)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_profile_live_text_renders_escaped_but_action_keeps_raw_model()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let snapshot = complete_dashboard("safe");
+        let mut state = InteractionState {
+            profile_list: Some(ProfileListState { selected: Some(0) }),
+            ..InteractionState::default()
+        };
+        assert_eq!(
+            profile_list_action(KeyCode::Enter, &snapshot, &mut state)?,
+            None
+        );
+        assert_eq!(
+            profile_editor_action(KeyCode::Char('\u{202e}'), &mut state),
+            None
+        );
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 40))?;
+        terminal.draw(|frame| render_interactive(frame, &snapshot, &state))?;
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect::<String>();
+        assert!(rendered.contains("model-safe[U+202E]"), "{rendered}");
+        assert!(!rendered.contains('\u{202e}'));
+
+        assert_eq!(profile_editor_action(KeyCode::Down, &mut state), None);
+        assert_eq!(profile_editor_action(KeyCode::Down, &mut state), None);
+        assert_eq!(
+            profile_editor_action(KeyCode::Enter, &mut state),
+            Some(ControlAction::SetModelProfile {
+                provider: "provider-safe".to_owned(),
+                profile: "profile-safe".to_owned(),
+                model: "model-safe\u{202e}".to_owned(),
+                effort: "medium".to_owned(),
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn safe_unicode_usage_audit_identity_is_not_changed_before_action() -> Result<(), TuiError> {
+        let exact = "\u{c6b4}\u{c601}\u{c790}-\u{1f469}\u{200d}\u{1f4bb}";
+        let mut source = complete_dashboard("safe");
+        source.usage_override_drafts[0].entered_by = exact.to_owned();
+        let presentation = presentation_dashboard_snapshot(&source)?;
+        let mut state = InteractionState::default();
+        open_usage_editor(&presentation, &mut state, "provider-safe")?;
+        assert_eq!(usage_editor_action(KeyCode::Down, &mut state), None);
+        assert_eq!(usage_editor_action(KeyCode::Down, &mut state), None);
+        assert_eq!(usage_editor_action(KeyCode::Down, &mut state), None);
+
+        assert_eq!(
+            usage_editor_action(KeyCode::Enter, &mut state),
+            Some(ControlAction::UsageOverride {
+                provider: "provider-safe".to_owned(),
+                used: Some(1.0),
+                limit: Some(2.0),
+                remaining: Some(1.0),
+                entered_by: exact.to_owned(),
+            })
+        );
+        assert_eq!(source.usage_override_drafts[0].entered_by, exact);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_draw_boundary_sanitizes_test_and_crossterm_bytes_without_mutating_source()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let source = complete_dashboard(HOSTILE_DISPLAY);
+        let source_before = source.clone();
+        let mut terminal = Terminal::new(TestBackend::new(200, 50))?;
+
+        draw_once(&mut terminal, &source)?;
+
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect::<String>();
+        assert!(
+            rendered.contains("[U+001B]]52;c;secret[U+0007][U+009B]"),
+            "{rendered}"
+        );
+        for visible in [
+            "[U+202E]",
+            "[U+202D]",
+            "[U+2066]",
+            "[U+2067]",
+            "[U+2068]",
+            "[U+2069]",
+            "[U+2028]",
+            "[U+2029]",
+            "[U+200B]",
+            "[U+2060]",
+            "[U+FEFF]",
+            "[U+E0001]",
+        ] {
+            assert!(rendered.contains(visible), "missing {visible}: {rendered}");
+        }
+        assert!(rendered.contains('\u{d55c}'));
+        assert!(rendered.contains('\u{1f642}'));
+        assert!(!rendered.contains('\u{202e}'));
+        assert!(!rendered.contains('\u{7}'));
+        assert_eq!(source, source_before);
+
+        let mut backend_bytes = Vec::new();
+        {
+            let backend = CrosstermBackend::new(&mut backend_bytes);
+            let mut terminal = Terminal::with_options(
+                backend,
+                TerminalOptions {
+                    viewport: Viewport::Fixed(Rect::new(0, 0, 200, 50)),
+                },
+            )?;
+            draw_once(&mut terminal, &source)?;
+        }
+        let backend_text = String::from_utf8_lossy(&backend_bytes);
+        assert!(
+            backend_text.contains("[U+001B]]52;c;secret[U+0007][U+009B]"),
+            "{backend_text}"
+        );
+        for visible in [
+            "[U+202E]",
+            "[U+202D]",
+            "[U+2066]",
+            "[U+2067]",
+            "[U+2068]",
+            "[U+2069]",
+            "[U+2028]",
+            "[U+2029]",
+            "[U+200B]",
+            "[U+2060]",
+            "[U+FEFF]",
+            "[U+E0001]",
+        ] {
+            assert!(
+                backend_text.contains(visible),
+                "missing {visible}: {backend_text}"
+            );
+        }
+        assert!(!backend_bytes.windows(5).any(|window| window == b"\x1b]52;"));
+        assert!(!backend_bytes.contains(&b'\x07'));
+        for forbidden in [
+            '\u{9b}', '\u{202e}', '\u{202d}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        ] {
+            let mut encoded = [0; 4];
+            let bytes = forbidden.encode_utf8(&mut encoded).as_bytes();
+            assert!(
+                !backend_bytes
+                    .windows(bytes.len())
+                    .any(|window| window == bytes)
+            );
         }
         Ok(())
     }

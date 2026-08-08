@@ -3318,4 +3318,36 @@ mod tests {
 
         assert_eq!(state.composer_target(), &ComposerTarget::Orchestrator);
     }
+
+    #[test]
+    fn typed_and_pasted_controls_render_visibly_but_dispatch_the_exact_raw_draft() {
+        let snapshot = snapshot();
+        let mut state = WorkspaceState::default();
+        for character in "message \u{202e}\u{2066}".chars() {
+            assert_eq!(
+                state.handle_key(key(KeyCode::Char(character)), &snapshot, area(110, 30)),
+                UiEffect::Redraw
+            );
+        }
+        assert_eq!(
+            state.handle_paste("\u{1b}]52;c;secret\u{7}"),
+            UiEffect::Redraw
+        );
+        let raw = "message \u{202e}\u{2066}\u{1b}]52;c;secret\u{7}";
+
+        assert_eq!(state.composer(), raw);
+        let viewport = state.composer_viewport(110);
+        assert_eq!(
+            viewport.text,
+            "message [U+202E][U+2066][U+001B]]52;c;secret[U+0007]"
+        );
+        assert_eq!(
+            state.handle_key(key(KeyCode::Enter), &snapshot, area(110, 30)),
+            expected_dispatch(WorkspaceAction::SubmitMessage {
+                target: ComposerTarget::Orchestrator,
+                content: raw.to_owned(),
+            })
+        );
+        assert_eq!(state.composer(), raw);
+    }
 }

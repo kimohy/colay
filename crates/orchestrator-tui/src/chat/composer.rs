@@ -1,7 +1,7 @@
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::terminal_text::normalize_paste;
+use crate::terminal_text::{escape_terminal_text, normalize_paste};
 
 pub const MAX_COMPOSER_BYTES: usize = 4_096;
 
@@ -124,6 +124,10 @@ impl ComposerBuffer {
 
         let available_columns = usize::from(width - 1);
         let boundaries = grapheme_boundaries(&self.text);
+        let presented = boundaries
+            .windows(2)
+            .map(|boundary| escape_terminal_text(&self.text[boundary[0]..boundary[1]]))
+            .collect::<Vec<_>>();
         let cursor_index = boundaries
             .iter()
             .position(|&boundary| boundary == self.cursor_byte)
@@ -133,10 +137,7 @@ impl ComposerBuffer {
         let mut used_columns: usize = 0;
 
         while start_index > 0 {
-            let candidate_start = boundaries[start_index - 1];
-            let candidate_end = boundaries[start_index];
-            let candidate_width =
-                UnicodeWidthStr::width(&self.text[candidate_start..candidate_end]);
+            let candidate_width = UnicodeWidthStr::width(presented[start_index - 1].as_str());
             if used_columns.saturating_add(candidate_width) > available_columns {
                 break;
             }
@@ -146,10 +147,7 @@ impl ComposerBuffer {
 
         let cursor_column = used_columns;
         while end_index + 1 < boundaries.len() {
-            let candidate_start = boundaries[end_index];
-            let candidate_end = boundaries[end_index + 1];
-            let candidate_width =
-                UnicodeWidthStr::width(&self.text[candidate_start..candidate_end]);
+            let candidate_width = UnicodeWidthStr::width(presented[end_index].as_str());
             if used_columns.saturating_add(candidate_width) > available_columns {
                 break;
             }
@@ -158,7 +156,7 @@ impl ComposerBuffer {
         }
 
         ComposerViewport {
-            text: self.text[boundaries[start_index]..boundaries[end_index]].to_owned(),
+            text: presented[start_index..end_index].concat(),
             cursor_column: u16::try_from(cursor_column).unwrap_or(width - 1),
         }
     }
@@ -298,5 +296,18 @@ mod tests {
         let viewport = buffer.display_window(2);
 
         assert!(viewport.cursor_column < 2);
+    }
+
+    #[test]
+    fn presentation_window_escapes_controls_without_changing_raw_text_or_cursor() {
+        let raw = "A\u{202e}\u{1b}]52;c;secret\u{7}B";
+        let buffer = ComposerBuffer::from(raw);
+
+        let viewport = buffer.display_window(80);
+
+        assert_eq!(buffer.as_str(), raw);
+        assert_eq!(buffer.cursor_byte(), raw.len());
+        assert_eq!(viewport.text, "A[U+202E][U+001B]]52;c;secret[U+0007]B");
+        assert_eq!(viewport.cursor_column, 38);
     }
 }

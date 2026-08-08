@@ -15,17 +15,14 @@ pub(crate) fn normalize_paste(value: &str) -> String {
     normalized
 }
 
-#[allow(dead_code)] // Render integration follows in a later interaction-safety slice.
 pub(crate) fn escape_terminal_text(value: &str) -> String {
     escape_terminal_text_impl(value, false)
 }
 
-#[allow(dead_code)] // Render integration follows in a later interaction-safety slice.
 pub(crate) fn escape_terminal_text_preserving_newlines(value: &str) -> String {
     escape_terminal_text_impl(value, true)
 }
 
-#[allow(dead_code)] // Called by the render-only escaping entry points above.
 fn escape_terminal_text_impl(value: &str, preserve_newlines: bool) -> String {
     value
         .chars()
@@ -42,7 +39,10 @@ fn escape_terminal_text_impl(value: &str, preserve_newlines: bool) -> String {
         .collect()
 }
 
-#[allow(dead_code)] // Called by the render-only escaping entry points above.
+pub(crate) fn contains_unsafe_terminal_text(value: &str) -> bool {
+    value.chars().any(requires_visible_escape)
+}
+
 const fn requires_visible_escape(character: char) -> bool {
     matches!(
         character,
@@ -50,10 +50,16 @@ const fn requires_visible_escape(character: char) -> bool {
             | '\u{007f}'
             | '\u{0080}'..='\u{009f}'
             | '\u{061c}'
+            | '\u{200b}'
             | '\u{200e}'
             | '\u{200f}'
             | '\u{202a}'..='\u{202e}'
+            | '\u{2028}'
+            | '\u{2029}'
             | '\u{2066}'..='\u{2069}'
+            | '\u{2060}'
+            | '\u{feff}'
+            | '\u{e0000}'..='\u{e007f}'
     )
 }
 
@@ -86,6 +92,27 @@ mod tests {
         assert_eq!(
             escape_terminal_text_preserving_newlines("a\n\t"),
             "a\n[U+0009]"
+        );
+    }
+
+    #[test]
+    fn escapes_invisible_separators_joiners_bom_and_tags_but_preserves_emoji_zwj() {
+        assert_eq!(
+            escape_terminal_text(
+                "safe\u{1f469}\u{200d}\u{1f4bb}\u{2028}\u{2029}\u{200b}\u{2060}\u{feff}\u{e0001}"
+            ),
+            "safe\u{1f469}\u{200d}\u{1f4bb}[U+2028][U+2029][U+200B][U+2060][U+FEFF][U+E0001]"
+        );
+    }
+
+    #[test]
+    fn visible_escape_tokens_are_stable_when_presented_again() {
+        let visible = "literal [U+001B] and [U+202E]";
+
+        assert_eq!(escape_terminal_text(visible), visible);
+        assert_eq!(
+            escape_terminal_text(&escape_terminal_text("\u{1b}\u{202e}")),
+            "[U+001B][U+202E]"
         );
     }
 }

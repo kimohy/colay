@@ -6,7 +6,8 @@ use thiserror::Error;
 
 use crate::chat::{
     ActionFeedback, AdministrationIntent, DispatchOutcome, PreparedAction, UiEffect,
-    WorkspaceAction, WorkspaceCursor, WorkspaceSnapshot, WorkspaceState, render_workspace,
+    WorkspaceAction, WorkspaceCursor, WorkspaceModelError, WorkspaceSnapshot, WorkspaceState,
+    render_workspace,
 };
 use crate::{CrosstermTerminalControl, TerminalGuard, TuiError, finish_with_terminal_restore};
 
@@ -136,11 +137,10 @@ where
     B: Backend,
     E: EventSource,
 {
-    let mut snapshot = driver
+    let source_snapshot = driver
         .refresh(&WorkspaceCursor::default())
         .map_err(|error| TuiError::Driver(error.to_string()))?;
-    snapshot
-        .validate()
+    let mut snapshot = presentation_workspace_snapshot(&source_snapshot)
         .map_err(|error| TuiError::InvalidControlInput(error.to_string()))?;
     state.reconcile_snapshot(&snapshot);
     let mut last_refresh = Instant::now();
@@ -300,8 +300,8 @@ fn refresh_snapshot<D: WorkspaceDriver>(
     let result = driver.refresh(&snapshot.cursor);
     *last_refresh = Instant::now();
     match result {
-        Ok(candidate) => match candidate.validate() {
-            Ok(()) => {
+        Ok(candidate) => match presentation_workspace_snapshot(&candidate) {
+            Ok(candidate) => {
                 let previous_snapshot = snapshot.clone();
                 let previous_state = state.clone();
                 *snapshot = candidate;
@@ -329,6 +329,15 @@ fn refresh_snapshot<D: WorkspaceDriver>(
             &error.to_string(),
         ),
     }
+}
+
+fn presentation_workspace_snapshot(
+    source: &WorkspaceSnapshot,
+) -> Result<WorkspaceSnapshot, WorkspaceModelError> {
+    source.validate()?;
+    let mut presentation = source.clone();
+    presentation.sanitize_terminal_text();
+    Ok(presentation)
 }
 
 #[derive(Clone)]
@@ -442,7 +451,7 @@ mod tests {
     use crate::chat::{
         ActionFeedback, AdministrationIntent, ComposerTarget, DaemonConnectivity, DispatchOutcome,
         FocusPane, PlanApprovalCard, PlanNodeSummary, TaskPrimaryControl, TaskSummary,
-        WorkspaceAction, WorkspaceCursor, WorkspaceSnapshot, WorkspaceState,
+        TimelineEntry, WorkspaceAction, WorkspaceCursor, WorkspaceSnapshot, WorkspaceState,
     };
 
     struct FakeDriver {
@@ -662,6 +671,25 @@ mod tests {
         }
     }
 
+    fn hostile_display_snapshot() -> WorkspaceSnapshot {
+        let hostile = "\u{d55c}\u{ae00}\u{1f642}\u{1b}]52;c;secret\u{7}\u{9b}[31m\u{202e}\u{202d}\u{2066}\u{2067}\u{2068}\u{2069}";
+        WorkspaceSnapshot {
+            repository: hostile.to_owned(),
+            session_title: hostile.to_owned(),
+            messages: vec![TimelineEntry {
+                ordinal: 1,
+                message_id: "message-safe".to_owned(),
+                role: hostile.to_owned(),
+                kind: hostile.to_owned(),
+                state: hostile.to_owned(),
+                content: hostile.to_owned(),
+                created_at: hostile.to_owned(),
+                ..TimelineEntry::default()
+            }],
+            ..valid_snapshot()
+        }
+    }
+
     fn key(code: KeyCode, modifiers: KeyModifiers) -> Event {
         Event::Key(KeyEvent::new(code, modifiers))
     }
@@ -850,6 +878,164 @@ mod tests {
             WorkspaceExit::Quit
         );
         assert!(driver.refreshes >= 2);
+        Ok(())
+    }
+
+    #[test]
+    fn initial_snapshot_is_validated_then_sanitized_without_mutating_driver_source()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let source = hostile_display_snapshot();
+        let source_before = source.clone();
+        let mut driver = FakeDriver {
+            snapshot: source,
+            refreshes: 0,
+            actions: Vec::new(),
+            fail_dispatch: false,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(200, 50))?;
+        let mut events = ScriptedEvents {
+            events: [key(KeyCode::Char('c'), KeyModifiers::CONTROL)]
+                .into_iter()
+                .collect(),
+            initial_delay: None,
+        };
+
+        assert_eq!(
+            run_loop(&mut driver, &mut terminal, &mut events)?,
+            WorkspaceExit::Quit
+        );
+        let output = rendered(&terminal);
+        assert!(
+            output.contains("[U+001B]]52;c;secret[U+0007][U+009B]"),
+            "{output}"
+        );
+        assert!(!output.contains('\u{202e}'));
+        assert!(!output.contains('\u{7}'));
+        assert_eq!(driver.snapshot, source_before);
+        Ok(())
+    }
+
+    #[test]
+    fn refreshed_snapshot_is_sanitized_before_storage_and_render()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let initial = valid_snapshot();
+        let candidate = hostile_display_snapshot();
+        let candidate_before = candidate.clone();
+        let mut driver = QueuedDriver::new(initial.clone());
+        driver.refreshes = [Ok(initial), Ok(candidate.clone())].into_iter().collect();
+        let mut terminal = Terminal::new(TestBackend::new(200, 50))?;
+        let mut events = ScheduledEvents::new([
+            (
+                Duration::from_millis(205),
+                key(KeyCode::Tab, KeyModifiers::NONE),
+            ),
+            (
+                Duration::ZERO,
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            ),
+        ]);
+
+        assert_eq!(
+            run_loop(&mut driver, &mut terminal, &mut events)?,
+            WorkspaceExit::Quit
+        );
+        let output = rendered(&terminal);
+        assert!(output.contains("[U+001B]]52;c;secret[U+0007]"), "{output}");
+        assert!(!output.contains('\u{202e}'));
+        assert_eq!(candidate, candidate_before);
+        Ok(())
+    }
+
+    #[test]
+    fn unsafe_authority_candidate_fails_validation_and_degrades_before_render()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let initial = valid_snapshot();
+        let mut invalid = snapshot_with_two_tasks();
+        invalid.tasks[0].task_id = "task\u{1b}]52;c;secret".to_owned();
+        let mut driver = QueuedDriver::new(initial.clone());
+        driver.refreshes = [Ok(initial), Ok(invalid)].into_iter().collect();
+        let mut terminal = Terminal::new(TestBackend::new(160, 40))?;
+        let mut events = ScheduledEvents::new([
+            (
+                Duration::from_millis(205),
+                key(KeyCode::Tab, KeyModifiers::NONE),
+            ),
+            (
+                Duration::ZERO,
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            ),
+        ]);
+
+        assert_eq!(
+            run_loop(&mut driver, &mut terminal, &mut events)?,
+            WorkspaceExit::Quit
+        );
+        let output = rendered(&terminal);
+        assert!(output.contains("READ ONLY"), "{output}");
+        assert!(output.contains("task ID contains unsafe"), "{output}");
+        assert!(!output.contains("\u{1b}]52;"));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_initial_authority_is_rejected_before_the_first_frame() -> Result<(), io::Error> {
+        let mut invalid = snapshot_with_two_tasks();
+        invalid.tasks[0].task_id = "task\u{202e}".to_owned();
+        let mut driver = FakeDriver {
+            snapshot: invalid,
+            refreshes: 0,
+            actions: Vec::new(),
+            fail_dispatch: false,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScriptedEvents {
+            events: VecDeque::new(),
+            initial_delay: None,
+        };
+
+        let Err(error) = run_loop(&mut driver, &mut terminal, &mut events) else {
+            return Err(io::Error::other("invalid identity was accepted"));
+        };
+
+        assert!(error.to_string().contains("unsafe terminal text"));
+        assert!(!rendered(&terminal).contains('\u{202e}'));
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_degradation_reason_escapes_driver_control_text()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let initial = valid_snapshot();
+        let mut driver = QueuedDriver::new(initial.clone());
+        driver.refreshes = [
+            Ok(initial),
+            Err(DriverError::new("lost \u{1b}]52;c;secret\u{7}\u{202e}")),
+        ]
+        .into_iter()
+        .collect();
+        let mut terminal = Terminal::new(TestBackend::new(200, 50))?;
+        let mut events = ScheduledEvents::new([
+            (
+                Duration::from_millis(205),
+                key(KeyCode::Tab, KeyModifiers::NONE),
+            ),
+            (
+                Duration::ZERO,
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            ),
+        ]);
+
+        assert_eq!(
+            run_loop(&mut driver, &mut terminal, &mut events)?,
+            WorkspaceExit::Quit
+        );
+        let output = rendered(&terminal);
+        assert!(
+            output.contains("[U+001B]]52;c;secret[U+0007][U+202E]"),
+            "{output}"
+        );
+        assert!(!output.contains("\u{1b}]52;"));
+        assert!(!output.contains('\u{7}'));
         Ok(())
     }
 

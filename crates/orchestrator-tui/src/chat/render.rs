@@ -995,8 +995,8 @@ mod tests {
 
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::{
-        Terminal,
-        backend::TestBackend,
+        Terminal, TerminalOptions, Viewport,
+        backend::{CrosstermBackend, TestBackend},
         buffer::Cell,
         layout::{Position, Rect},
         text::Line,
@@ -2677,6 +2677,79 @@ mod tests {
             "resolution_available: false",
         ] {
             assert!(text.contains(expected), "missing `{expected}`");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn composer_test_backend_shows_visible_tokens_without_changing_the_raw_draft()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let snapshot = snapshot();
+        let raw = "\u{d55c}\u{ae00}\u{1f642}\u{202e}\u{2066}\u{1b}]52;c;secret\u{7}";
+        let mut state = WorkspaceState::default();
+        state.set_composer(raw);
+
+        let text = rendered_text(160, 50, &snapshot, &state)?;
+
+        assert!(
+            text.contains("[U+202E][U+2066][U+001B]]52;c;secret[U+0007]"),
+            "{text}"
+        );
+        assert!(text.contains('\u{d55c}'));
+        assert!(text.contains('\u{1f642}'));
+        assert!(!text.contains('\u{202e}'));
+        assert!(!text.contains('\u{2066}'));
+        assert!(!text.contains('\u{7}'));
+        assert_eq!(state.composer(), raw);
+        Ok(())
+    }
+
+    #[test]
+    fn sanitized_workspace_reaches_test_and_crossterm_backends_without_attacker_bytes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let hostile = "\u{d55c}\u{ae00}\u{1f642}\u{1b}]52;c;secret\u{7}\u{9b}[31m\u{202e}\u{202d}\u{2066}\u{2067}\u{2068}\u{2069}";
+        let visible = "[U+001B]]52;c;secret[U+0007][U+009B][31m[U+202E][U+202D][U+2066][U+2067][U+2068][U+2069]";
+        let mut snapshot = snapshot();
+        snapshot.messages[0].content = hostile.to_owned();
+        snapshot.sanitize_terminal_text();
+        let mut state = WorkspaceState::default();
+        state.set_focus(FocusPane::Conversation);
+
+        let rendered = rendered_text(200, 50, &snapshot, &state)?;
+        assert!(rendered.contains(visible), "{rendered}");
+        assert!(rendered.contains('\u{d55c}'));
+        assert!(rendered.contains('\u{1f642}'));
+        for character in [
+            '\u{7}', '\u{9b}', '\u{202e}', '\u{202d}', '\u{2066}', '\u{2069}',
+        ] {
+            assert!(!rendered.contains(character));
+        }
+
+        let mut backend_bytes = Vec::new();
+        {
+            let backend = CrosstermBackend::new(&mut backend_bytes);
+            let mut terminal = Terminal::with_options(
+                backend,
+                TerminalOptions {
+                    viewport: Viewport::Fixed(Rect::new(0, 0, 200, 50)),
+                },
+            )?;
+            terminal.draw(|frame| render_workspace(frame, &snapshot, &state))?;
+        }
+        let backend_text = String::from_utf8_lossy(&backend_bytes);
+        assert!(backend_text.contains(visible), "{backend_text}");
+        assert!(!backend_bytes.windows(5).any(|window| window == b"\x1b]52;"));
+        assert!(!backend_bytes.contains(&b'\x07'));
+        for forbidden in [
+            '\u{9b}', '\u{202e}', '\u{202d}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        ] {
+            let mut encoded = [0; 4];
+            let bytes = forbidden.encode_utf8(&mut encoded).as_bytes();
+            assert!(
+                !backend_bytes
+                    .windows(bytes.len())
+                    .any(|window| window == bytes)
+            );
         }
         Ok(())
     }
