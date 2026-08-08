@@ -40,7 +40,9 @@ pub trait WorkspaceDriver {
     ///
     /// # Errors
     ///
-    /// Returns [`DriverError`] when the action cannot be durably accepted.
+    /// Returns [`DriverError`] when transport, storage, or other infrastructure prevents the
+    /// dispatch attempt from completing. Validation, policy, unavailable, and no-op outcomes are
+    /// returned as [`DispatchOutcome::Rejected`].
     fn dispatch(&mut self, action: WorkspaceAction) -> Result<DispatchOutcome, DriverError>;
 
     /// Persists navigation state without changing the composer target.

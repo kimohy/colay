@@ -17,9 +17,9 @@ use orchestrator_domain::{
 use orchestrator_process::{RedactionConfig, Redactor};
 use orchestrator_state::{
     ControlAction as StateControlAction, DaemonStatus, Database, GlobalStatePaths,
-    IntegrationBatchStatus, RootConfig, StateEnvironment, StoredIntegrationBatch,
-    WorkspaceAttentionKind, WorkspaceDatabase, WorkspaceId, WorkspaceProjection,
-    WorkspaceReadRequest,
+    IntegrationBatchStatus, RootConfig, StateEnvironment, StoredGraphRevision,
+    StoredIntegrationBatch, WorkspaceAttentionKind, WorkspaceDatabase, WorkspaceId,
+    WorkspaceProjection, WorkspaceReadRequest,
 };
 use orchestrator_tui::chat::{
     ActionFeedback, AttentionItem, AttentionSeverity, ComposerTarget, DaemonConnectivity,
@@ -386,18 +386,15 @@ impl SqliteWorkspaceDriver {
                 "workspace.graph.revision",
                 json!({"revision_id": revision_id}),
             )?;
-            serde_json::from_value(data["revision"].clone()).map_err(driver_error)?
+            graph_revision_from_ipc_data(&data)?
         } else {
-            let revision = self
-                .workspace()?
+            self.workspace()?
                 .load_graph_revision(revision_id)
-                .map_err(driver_error)?;
-            let Some(revision) = revision else {
-                return Ok(DispatchOutcome::Rejected(ActionFeedback::warning(
-                    "graph revision no longer exists",
-                )));
-            };
-            revision
+                .map_err(driver_error)?
+        };
+        let revision = match graph_revision_or_rejected(revision) {
+            Ok(revision) => revision,
+            Err(outcome) => return Ok(outcome),
         };
         if revision.proposal_hash.as_deref() != Some(proposal_hash) {
             return Ok(DispatchOutcome::Rejected(ActionFeedback::warning(
@@ -1226,6 +1223,21 @@ fn driver_error(error: impl std::fmt::Display) -> DriverError {
     DriverError::new(error.to_string())
 }
 
+fn graph_revision_from_ipc_data(data: &Value) -> Result<Option<StoredGraphRevision>, DriverError> {
+    let revision = data
+        .get("revision")
+        .ok_or_else(|| DriverError::new("daemon graph revision response omitted `revision`"))?;
+    serde_json::from_value::<Option<StoredGraphRevision>>(revision.clone()).map_err(driver_error)
+}
+
+fn graph_revision_or_rejected(
+    revision: Option<StoredGraphRevision>,
+) -> Result<StoredGraphRevision, DispatchOutcome> {
+    revision.ok_or_else(|| {
+        DispatchOutcome::Rejected(ActionFeedback::warning("graph revision no longer exists"))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -1253,11 +1265,14 @@ mod tests {
         NewGraphAttempt, StoredIntegrationBatch, WorkspaceDatabase, WorkspaceReadRequest,
     };
     use orchestrator_tui::chat::{
-        ComposerTarget, DaemonConnectivity, DispatchOutcome, TaskControlIntent, WorkspaceAction,
-        WorkspaceCursor, WorkspaceDriver,
+        ActionFeedback, ComposerTarget, DaemonConnectivity, DispatchOutcome, TaskControlIntent,
+        WorkspaceAction, WorkspaceCursor, WorkspaceDriver,
     };
 
-    use super::{SqliteWorkspaceDriver, integration_to_card};
+    use super::{
+        SqliteWorkspaceDriver, graph_revision_from_ipc_data, graph_revision_or_rejected,
+        integration_to_card,
+    };
 
     fn test_with_database<T>(
         database: &Database,
@@ -1451,6 +1466,18 @@ mod tests {
             })?,
             DispatchOutcome::Rejected(_)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn ipc_null_graph_revision_is_rejected() -> anyhow::Result<()> {
+        let data = serde_json::json!({"revision": null});
+        assert_eq!(
+            graph_revision_or_rejected(graph_revision_from_ipc_data(&data)?),
+            Err(DispatchOutcome::Rejected(ActionFeedback::warning(
+                "graph revision no longer exists"
+            )))
+        );
         Ok(())
     }
 

@@ -1,4 +1,4 @@
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::Rect;
 
 use super::input::{PaletteCommand, parse_palette_command, parse_submission};
@@ -203,6 +203,9 @@ impl WorkspaceState {
             && !key.modifiers.contains(KeyModifiers::ALT)
             && matches!(key.code, KeyCode::Char('c' | 'C'));
         if is_ctrl_c {
+            if key.kind != KeyEventKind::Press {
+                return UiEffect::None;
+            }
             if self.composer.is_empty() || self.quit_armed {
                 return dispatch(WorkspaceAction::Quit, false);
             }
@@ -682,7 +685,7 @@ const fn next_focus(focus: FocusPane, forward: bool) -> FocusPane {
 
 #[cfg(test)]
 mod tests {
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
     use ratatui::layout::Rect;
 
     use super::{FocusPane, Overlay, UiEffect, WorkspaceState};
@@ -806,6 +809,37 @@ mod tests {
         assert_eq!(state.composer(), "keep me");
         assert_eq!(
             state.handle_key(ctrl_c, &snapshot, area(110, 30)),
+            expected_dispatch(WorkspaceAction::Quit)
+        );
+    }
+
+    #[test]
+    fn ctrl_c_repeat_does_not_confirm_quit() {
+        let mut state = WorkspaceState::default();
+        let snapshot = snapshot();
+        state.set_composer("keep me");
+        let ctrl_c_press = KeyEvent::new_with_kind(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Press,
+        );
+        let ctrl_c_repeat = KeyEvent::new_with_kind(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Repeat,
+        );
+
+        assert!(matches!(
+            state.handle_key(ctrl_c_press, &snapshot, area(110, 30)),
+            UiEffect::Feedback(_)
+        ));
+        assert_eq!(
+            state.handle_key(ctrl_c_repeat, &snapshot, area(110, 30)),
+            UiEffect::None
+        );
+        assert_eq!(state.composer(), "keep me");
+        assert_eq!(
+            state.handle_key(ctrl_c_press, &snapshot, area(110, 30)),
             expected_dispatch(WorkspaceAction::Quit)
         );
     }
