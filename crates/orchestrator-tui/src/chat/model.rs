@@ -331,6 +331,13 @@ pub enum TaskControlIntent {
     Provider,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdministrationIntent {
+    Dashboard,
+    Handover,
+    Provider,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkspaceAction {
     SubmitMessage {
@@ -358,7 +365,10 @@ pub enum WorkspaceAction {
     CreateResolutionTask {
         batch_id: String,
     },
-    OpenAdministration,
+    OpenAdministration {
+        task_id: Option<String>,
+        intent: AdministrationIntent,
+    },
     Quit,
 }
 

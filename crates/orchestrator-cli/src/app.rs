@@ -5819,19 +5819,47 @@ async fn tui(
     loop {
         match orchestrator_tui::chat::run_workspace_session(&mut driver, &mut workspace_state)? {
             orchestrator_tui::chat::WorkspaceExit::Quit => return Ok(()),
-            orchestrator_tui::chat::WorkspaceExit::Administration => {
-                Box::pin(legacy_tui(
+            orchestrator_tui::chat::WorkspaceExit::Administration { task_id, intent } => {
+                let exit = Box::pin(legacy_tui(
                     repository,
                     cli_config,
                     environment.clone(),
                     runtime,
-                    selector,
+                    task_id.as_deref(),
+                    intent,
                     json_output,
                 ))
                 .await?;
+                match exit {
+                    orchestrator_tui::LegacyTuiExit::ExitClient => return Ok(()),
+                    orchestrator_tui::LegacyTuiExit::Action(_)
+                    | orchestrator_tui::LegacyTuiExit::ReturnToWorkspace => {}
+                }
             }
         }
     }
+}
+
+fn legacy_dashboard_request(selected_task_id: Option<&str>, defaults: &[UsageSnapshot]) -> Value {
+    json!({"task_id": selected_task_id, "defaults": defaults})
+}
+
+fn select_legacy_task<'a>(
+    tasks: &'a [StoredTask],
+    selected_task_id: Option<&str>,
+) -> Option<&'a StoredTask> {
+    selected_task_id.and_then(|selected| {
+        tasks
+            .iter()
+            .find(|task| task.task_id.to_string() == selected)
+    })
+}
+
+fn task_scoped_dashboard_value<'a>(
+    task: Option<&StoredTask>,
+    value: &'a Value,
+) -> Option<&'a Value> {
+    task.map(|_| value)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -5840,9 +5868,10 @@ async fn legacy_tui(
     cli_config: Option<&Path>,
     environment: ConfigEnvironment,
     runtime: &ConfigRuntime,
-    selector: &TaskSelector,
+    selected_task_id: Option<&str>,
+    intent: orchestrator_tui::chat::AdministrationIntent,
     json_output: bool,
-) -> Result<()> {
+) -> Result<orchestrator_tui::LegacyTuiExit> {
     let config = runtime.effective.config();
     if !config.features.orchestrator_tui {
         bail!("orchestrator TUI is disabled by configuration");
@@ -5852,25 +5881,35 @@ async fn legacy_tui(
     let dashboard = client
         .request(
             "workspace.dashboard",
-            json!({"task_id": selector.task_id.as_deref(), "defaults": defaults}),
+            legacy_dashboard_request(selected_task_id, &defaults),
         )
         .await?
         .outcome["data"]
         .clone();
     let tasks = serde_json::from_value::<Vec<StoredTask>>(dashboard["tasks"].clone())?;
-    let task = tasks.first();
+    let task = select_legacy_task(&tasks, selected_task_id);
     let usage = serde_json::from_value::<Vec<UsageSnapshot>>(dashboard["usage"].clone())?;
     let task_envelope = task
         .map(|stored| serde_json::from_value::<TaskEnvelope>(stored.envelope.clone()))
         .transpose()?;
-    let latest_routing =
-        serde_json::from_value::<Option<RoutingAuditRecord>>(dashboard["routing"].clone())?;
-    let latest_handover =
-        serde_json::from_value::<Option<StoredHandover>>(dashboard["handover"].clone())?;
-    let handover_count = serde_json::from_value::<u32>(dashboard["handover_count"].clone())?;
-    let latest_verification = serde_json::from_value::<
-        Option<orchestrator_domain::VerificationResult>,
-    >(dashboard["verification"].clone())?;
+    let latest_routing = task_scoped_dashboard_value(task, &dashboard["routing"])
+        .map(|value| serde_json::from_value::<Option<RoutingAuditRecord>>(value.clone()))
+        .transpose()?
+        .flatten();
+    let latest_handover = task_scoped_dashboard_value(task, &dashboard["handover"])
+        .map(|value| serde_json::from_value::<Option<StoredHandover>>(value.clone()))
+        .transpose()?
+        .flatten();
+    let handover_count = task_scoped_dashboard_value(task, &dashboard["handover_count"])
+        .map(|value| serde_json::from_value::<u32>(value.clone()))
+        .transpose()?
+        .unwrap_or_default();
+    let latest_verification = task_scoped_dashboard_value(task, &dashboard["verification"])
+        .map(|value| {
+            serde_json::from_value::<Option<orchestrator_domain::VerificationResult>>(value.clone())
+        })
+        .transpose()?
+        .flatten();
     let provider_health =
         serde_json::from_value::<Vec<ProviderHealth>>(dashboard["provider_health"].clone())?;
     let entered_by = std::env::var("USERNAME")
@@ -6003,7 +6042,12 @@ async fn legacy_tui(
             })
             .collect(),
     };
-    let action = orchestrator_tui::run(&snapshot)?;
+    let action = match orchestrator_tui::run_with_intent(&snapshot, intent)? {
+        orchestrator_tui::LegacyTuiExit::Action(action) => action,
+        exit @ (orchestrator_tui::LegacyTuiExit::ReturnToWorkspace
+        | orchestrator_tui::LegacyTuiExit::ExitClient) => return Ok(exit),
+    };
+    let completed_action = action.clone();
     match action {
         orchestrator_tui::ControlAction::SetAutomaticRouting { enabled } => {
             let mut document = load_edit_document(&runtime.explicit_edit_path)?;
@@ -6136,7 +6180,8 @@ async fn legacy_tui(
             .await
         }
         orchestrator_tui::ControlAction::Quit => Ok(()),
-    }
+    }?;
+    Ok(orchestrator_tui::LegacyTuiExit::Action(completed_action))
 }
 
 fn parse_provider_id(value: &str) -> Result<ProviderId> {
@@ -7456,6 +7501,7 @@ mod tests {
         cell::RefCell,
         fs, future,
         path::{Path, PathBuf},
+        str::FromStr as _,
         sync::Arc,
         time::Duration,
     };
@@ -7474,8 +7520,8 @@ mod tests {
     };
     use orchestrator_state::{
         ConfigEnvironment, DaemonStatus, Database, DatabaseHealth, GlobalStatePaths, NewTaskRecord,
-        RootConfig, WorkspaceDatabase, WorkspaceId, WorkspaceKind, WorkspaceRegistration,
-        WorkspaceStatus,
+        RootConfig, StoredTask, WorkspaceDatabase, WorkspaceId, WorkspaceKind,
+        WorkspaceRegistration, WorkspaceStatus,
     };
     use rusqlite::params;
     use toml_edit::DocumentMut;
@@ -7484,12 +7530,63 @@ mod tests {
         CheckStatus, LegacyImportProjection, ReviewOutcome, RollbackManifestStep, StatePaths,
         acceptance_evidence, acquire_maintenance_with_legacy_inspection, acquire_task_coordinator,
         acquire_worker_lease, append_live_doctor_checks, audit_worker_event,
-        block_for_unconfirmed_termination, initialize, live_legacy_import_check,
-        load_config_runtime, mixed_git_checkout_warning, next_run_command_poll_interval,
-        provider_adapter, provider_command_spec, reset_model_profile, rollback_resolution_context,
-        run_with_coordinator_renewal, run_worker, set_model_profile, set_provider_enabled,
+        block_for_unconfirmed_termination, initialize, legacy_dashboard_request,
+        live_legacy_import_check, load_config_runtime, mixed_git_checkout_warning,
+        next_run_command_poll_interval, provider_adapter, provider_command_spec,
+        reset_model_profile, rollback_resolution_context, run_with_coordinator_renewal, run_worker,
+        select_legacy_task, set_model_profile, set_provider_enabled, task_scoped_dashboard_value,
         trusted_rollback_steps, worker_started_payload,
     };
+
+    #[test]
+    fn legacy_dashboard_request_uses_chat_selection_instead_of_original_selector() {
+        let original_selector = "00000000-0000-0000-0000-00000000000a";
+        let selected_task = "00000000-0000-0000-0000-00000000000b";
+        let request = legacy_dashboard_request(Some(selected_task), &[]);
+        assert_eq!(request["task_id"], selected_task);
+        assert_ne!(request["task_id"], original_selector);
+    }
+
+    #[test]
+    fn legacy_task_selection_is_exact_and_never_falls_back_to_the_first_task()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = Utc::now();
+        let task_a = TaskId::from_str("00000000-0000-0000-0000-00000000000a")?;
+        let task_b = TaskId::from_str("00000000-0000-0000-0000-00000000000b")?;
+        let stored = |task_id| StoredTask {
+            task_id,
+            schema_version: SchemaVersion::v1().to_string(),
+            revision: 1,
+            state: TaskState::Running,
+            resume_state: None,
+            paused: false,
+            objective: "test".to_owned(),
+            original_request_redacted: "test".to_owned(),
+            envelope: serde_json::json!({}),
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+        };
+        let tasks = vec![stored(task_a), stored(task_b)];
+        assert_eq!(
+            select_legacy_task(&tasks, Some(&task_b.to_string())).map(|task| task.task_id),
+            Some(task_b)
+        );
+        assert!(select_legacy_task(&tasks, None).is_none());
+        assert!(select_legacy_task(&tasks, Some("00000000-0000-0000-0000-00000000000c")).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn no_legacy_task_selection_hides_every_task_scoped_dashboard_value() {
+        let marker = serde_json::json!({"secret_task_marker": true});
+        for field in ["routing", "handover", "verification"] {
+            assert!(
+                task_scoped_dashboard_value(None, &marker).is_none(),
+                "no selection exposed task-scoped {field} data"
+            );
+        }
+    }
 
     #[test]
     fn streamed_and_unknown_provider_payloads_are_not_persisted_in_audit_events() -> Result<()> {

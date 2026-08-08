@@ -672,7 +672,7 @@ impl WorkspaceDriver for SqliteWorkspaceDriver {
             WorkspaceAction::CreateResolutionTask { batch_id } => {
                 self.create_resolution_task(&batch_id)
             }
-            WorkspaceAction::OpenAdministration => Ok(DispatchOutcome::Rejected(
+            WorkspaceAction::OpenAdministration { .. } => Ok(DispatchOutcome::Rejected(
                 ActionFeedback::info("administration is handled by the local TUI runtime"),
             )),
             WorkspaceAction::Quit => Ok(DispatchOutcome::Rejected(ActionFeedback::info(

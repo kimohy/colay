@@ -5,8 +5,8 @@ use ratatui::{Terminal, backend::Backend, backend::CrosstermBackend, layout::Rec
 use thiserror::Error;
 
 use crate::chat::{
-    ActionFeedback, DispatchOutcome, PreparedAction, UiEffect, WorkspaceAction, WorkspaceCursor,
-    WorkspaceSnapshot, WorkspaceState, render_workspace,
+    ActionFeedback, AdministrationIntent, DispatchOutcome, PreparedAction, UiEffect,
+    WorkspaceAction, WorkspaceCursor, WorkspaceSnapshot, WorkspaceState, render_workspace,
 };
 use crate::{CrosstermTerminalControl, TerminalGuard, TuiError};
 
@@ -55,10 +55,13 @@ pub trait WorkspaceDriver {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkspaceExit {
     Quit,
-    Administration,
+    Administration {
+        task_id: Option<String>,
+        intent: AdministrationIntent,
+    },
 }
 
 trait EventSource {
@@ -180,10 +183,13 @@ where
                 ..
             }) => return Ok(WorkspaceExit::Quit),
             UiEffect::Dispatch(PreparedAction {
-                action: WorkspaceAction::OpenAdministration,
-                ..
+                action: WorkspaceAction::OpenAdministration { task_id, intent },
+                clear_composer_on_success,
             }) => {
-                return Ok(WorkspaceExit::Administration);
+                if clear_composer_on_success {
+                    state.clear_composer();
+                }
+                return Ok(WorkspaceExit::Administration { task_id, intent });
             }
             UiEffect::Dispatch(prepared) => match driver.dispatch(prepared.action) {
                 Ok(DispatchOutcome::Accepted(feedback)) => {
@@ -223,8 +229,8 @@ mod tests {
         DriverError, EventSource, WorkspaceDriver, WorkspaceExit, run_loop, run_loop_with_state,
     };
     use crate::chat::{
-        ActionFeedback, ComposerTarget, DaemonConnectivity, DispatchOutcome, WorkspaceAction,
-        WorkspaceCursor, WorkspaceSnapshot, WorkspaceState,
+        ActionFeedback, AdministrationIntent, ComposerTarget, DaemonConnectivity, DispatchOutcome,
+        TaskSummary, WorkspaceAction, WorkspaceCursor, WorkspaceSnapshot, WorkspaceState,
     };
 
     struct FakeDriver {
@@ -313,6 +319,24 @@ mod tests {
             .iter()
             .map(Cell::symbol)
             .collect()
+    }
+
+    fn snapshot_with_two_tasks() -> WorkspaceSnapshot {
+        WorkspaceSnapshot {
+            tasks: ["task-a", "task-b"]
+                .into_iter()
+                .map(|task_id| TaskSummary {
+                    task_id: task_id.to_owned(),
+                    title: task_id.to_owned(),
+                    state: "running".to_owned(),
+                    state_symbol: "*".to_owned(),
+                    dependency_status: "ready".to_owned(),
+                    needs_attention: false,
+                    primary_control: None,
+                })
+                .collect(),
+            ..valid_snapshot()
+        }
     }
 
     fn submit_then_quit_events() -> ScriptedEvents {
@@ -528,8 +552,12 @@ mod tests {
         };
         assert_eq!(
             run_loop_with_state(&mut driver, &mut terminal, &mut administration, &mut state)?,
-            WorkspaceExit::Administration
+            WorkspaceExit::Administration {
+                task_id: None,
+                intent: AdministrationIntent::Dashboard,
+            }
         );
+        assert_eq!(state.composer(), "");
         assert_eq!(state.composer_target(), &ComposerTarget::AllRunning);
         assert!(driver.actions.is_empty());
 
@@ -547,6 +575,44 @@ mod tests {
             WorkspaceExit::Quit
         );
         assert_eq!(state.composer_target(), &ComposerTarget::AllRunning);
+        Ok(())
+    }
+
+    #[test]
+    fn administration_exit_preserves_exact_selected_task_and_intent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (command, intent) in [
+            ("/admin", AdministrationIntent::Dashboard),
+            ("/handover", AdministrationIntent::Handover),
+            ("/provider", AdministrationIntent::Provider),
+        ] {
+            let mut driver = FakeDriver {
+                snapshot: snapshot_with_two_tasks(),
+                refreshes: 0,
+                actions: Vec::new(),
+                fail_dispatch: false,
+            };
+            let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+            let mut state = WorkspaceState::default();
+            state.select_task(Some("task-b".to_owned()));
+            state.set_composer(command);
+            let mut events = ScriptedEvents {
+                events: [key(KeyCode::Enter, KeyModifiers::NONE)]
+                    .into_iter()
+                    .collect(),
+                initial_delay: None,
+            };
+
+            assert_eq!(
+                run_loop_with_state(&mut driver, &mut terminal, &mut events, &mut state)?,
+                WorkspaceExit::Administration {
+                    task_id: Some("task-b".to_owned()),
+                    intent,
+                }
+            );
+            assert_eq!(state.composer(), "");
+            assert!(driver.actions.is_empty());
+        }
         Ok(())
     }
 }

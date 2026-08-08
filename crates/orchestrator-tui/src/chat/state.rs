@@ -3,11 +3,11 @@ use ratatui::layout::Rect;
 
 use super::input::{PaletteCommand, parse_palette_command, parse_submission};
 use crate::chat::{
-    ActionFeedback, ComposerBuffer, ComposerTarget, InsertOutcome, LayoutMode, MAX_COMPOSER_BYTES,
-    OverlayDocument, PrimaryView, ReviewLayoutKey, ReviewMetrics, TaskControlIntent,
-    WorkspaceAction, WorkspaceSnapshot, cancel_document, cancel_metrics, compute_layout,
-    integration_authority, integration_document, layout_key, modal_geometry, plan_authority,
-    plan_document, review_metrics,
+    ActionFeedback, AdministrationIntent, ComposerBuffer, ComposerTarget, InsertOutcome,
+    LayoutMode, MAX_COMPOSER_BYTES, OverlayDocument, PrimaryView, ReviewLayoutKey, ReviewMetrics,
+    TaskControlIntent, WorkspaceAction, WorkspaceSnapshot, cancel_document, cancel_metrics,
+    compute_layout, integration_authority, integration_document, layout_key, modal_geometry,
+    plan_authority, plan_document, review_metrics,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -410,7 +410,7 @@ impl WorkspaceState {
         }
 
         if self.focus == FocusPane::Composer {
-            return self.handle_composer_key(key.code, snapshot, area);
+            return self.handle_composer_key(key, snapshot, area);
         }
 
         match key.code {
@@ -489,11 +489,16 @@ impl WorkspaceState {
 
     fn handle_composer_key(
         &mut self,
-        code: KeyCode,
+        key: KeyEvent,
         snapshot: &WorkspaceSnapshot,
         area: Rect,
     ) -> UiEffect {
-        match code {
+        if key.code == KeyCode::Enter
+            && (key.kind != KeyEventKind::Press || key.modifiers != KeyModifiers::NONE)
+        {
+            return UiEffect::None;
+        }
+        match key.code {
             KeyCode::Enter => self.submit_composer(snapshot, area),
             KeyCode::Backspace => {
                 self.composer.backspace();
@@ -667,11 +672,14 @@ impl WorkspaceState {
                 _ => UiEffect::None,
             },
             Some(Overlay::CommandPalette) => match key.code {
-                KeyCode::Enter => {
+                KeyCode::Enter
+                    if key.kind == KeyEventKind::Press && key.modifiers == KeyModifiers::NONE =>
+                {
                     self.overlay = None;
                     self.submit_composer(snapshot, area)
                 }
-                code => self.handle_composer_key(code, snapshot, area),
+                KeyCode::Enter => UiEffect::None,
+                _ => self.handle_composer_key(key, snapshot, area),
             },
             Some(
                 Overlay::ApprovalConfirmation { .. }
@@ -878,14 +886,24 @@ impl WorkspaceState {
             PaletteCommand::Pause => self.task_control(snapshot, TaskControlIntent::Pause),
             PaletteCommand::Resume => self.task_control(snapshot, TaskControlIntent::Resume),
             PaletteCommand::Cancel => self.request_cancel(snapshot),
-            PaletteCommand::Handover | PaletteCommand::Provider | PaletteCommand::Admin => {
-                dispatch(WorkspaceAction::OpenAdministration, false)
-            }
+            PaletteCommand::Handover => self.open_administration(AdministrationIntent::Handover),
+            PaletteCommand::Provider => self.open_administration(AdministrationIntent::Provider),
+            PaletteCommand::Admin => self.open_administration(AdministrationIntent::Dashboard),
             PaletteCommand::Retry => self.task_control(snapshot, TaskControlIntent::Retry),
             PaletteCommand::Checkpoint => {
                 self.task_control(snapshot, TaskControlIntent::Checkpoint)
             }
         }
+    }
+
+    fn open_administration(&self, intent: AdministrationIntent) -> UiEffect {
+        dispatch(
+            WorkspaceAction::OpenAdministration {
+                task_id: self.selected_task.clone(),
+                intent,
+            },
+            false,
+        )
     }
 
     fn request_plan(snapshot: &WorkspaceSnapshot) -> UiEffect {
@@ -1294,10 +1312,10 @@ mod tests {
 
     use super::{FocusPane, Overlay, UiEffect, WorkspaceState};
     use crate::chat::{
-        ComposerTarget, DaemonConnectivity, IntegrationApprovalCard, IntegrationSourceSummary,
-        MAX_COMPOSER_BYTES, OverlayDocument, PlanApprovalCard, PlanNodeSummary, TaskControlIntent,
-        TaskPrimaryControl, TaskSummary, TimelineEntry, WorkspaceAction, WorkspaceSnapshot,
-        modal_geometry, review_metrics,
+        AdministrationIntent, ComposerTarget, DaemonConnectivity, IntegrationApprovalCard,
+        IntegrationSourceSummary, MAX_COMPOSER_BYTES, OverlayDocument, PlanApprovalCard,
+        PlanNodeSummary, TaskControlIntent, TaskPrimaryControl, TaskSummary, TimelineEntry,
+        WorkspaceAction, WorkspaceSnapshot, modal_geometry, review_metrics,
     };
 
     fn snapshot() -> WorkspaceSnapshot {
@@ -2322,8 +2340,65 @@ mod tests {
         assert_eq!(state.composer(), "/admin");
         assert_eq!(
             state.handle_key(key(KeyCode::Enter), &snapshot, area(110, 30)),
-            expected_dispatch(WorkspaceAction::OpenAdministration)
+            expected_dispatch(WorkspaceAction::OpenAdministration {
+                task_id: None,
+                intent: AdministrationIntent::Dashboard,
+            })
         );
+    }
+
+    #[test]
+    fn administration_commands_capture_the_selected_task_and_distinct_intent() {
+        let snapshot = snapshot();
+        for (command, intent) in [
+            ("/admin", AdministrationIntent::Dashboard),
+            ("/handover", AdministrationIntent::Handover),
+            ("/provider", AdministrationIntent::Provider),
+        ] {
+            let mut state = WorkspaceState::default();
+            state.select_task(Some("task-02".to_owned()));
+            state.set_composer(command);
+            assert_eq!(
+                state.handle_key(key(KeyCode::Enter), &snapshot, area(80, 24)),
+                expected_dispatch(WorkspaceAction::OpenAdministration {
+                    task_id: Some("task-02".to_owned()),
+                    intent,
+                }),
+                "command {command} did not preserve its exact target and intent"
+            );
+        }
+    }
+
+    #[test]
+    fn administration_without_a_selection_keeps_the_target_empty() {
+        let mut state = WorkspaceState::default();
+        state.set_composer("/admin");
+        assert_eq!(
+            state.handle_key(key(KeyCode::Enter), &snapshot(), area(80, 24)),
+            expected_dispatch(WorkspaceAction::OpenAdministration {
+                task_id: None,
+                intent: AdministrationIntent::Dashboard,
+            })
+        );
+    }
+
+    #[test]
+    fn administration_submission_requires_an_unmodified_enter_press() {
+        let snapshot = snapshot();
+        for ignored in [
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+            KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat),
+            KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Release),
+        ] {
+            let mut state = WorkspaceState::default();
+            state.select_task(Some("task-02".to_owned()));
+            state.set_composer("/admin");
+            assert_eq!(
+                state.handle_key(ignored, &snapshot, area(80, 24)),
+                UiEffect::None
+            );
+            assert_eq!(state.composer(), "/admin");
+        }
     }
 
     #[test]

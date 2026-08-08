@@ -6,7 +6,7 @@ pub(crate) mod terminal_text;
 use std::io;
 use std::time::Duration;
 
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -20,6 +20,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use unicode_width::UnicodeWidthStr as _;
+
+use crate::chat::AdministrationIntent;
 
 /// Stable UI input model. It deliberately contains presentation-safe strings only.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
@@ -175,6 +178,13 @@ pub enum ControlAction {
     Quit,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum LegacyTuiExit {
+    Action(ControlAction),
+    ReturnToWorkspace,
+    ExitClient,
+}
+
 #[derive(Debug, Error)]
 pub enum TuiError {
     #[error("terminal I/O failed: {0}")]
@@ -251,21 +261,108 @@ impl<C: TerminalControl> Drop for TerminalGuard<C> {
 /// Returns [`TuiError::Io`] when terminal setup, drawing, or event input fails, and
 /// [`TuiError::InvalidControlInput`] when a requested action has no complete payload.
 pub fn run(snapshot: &DashboardSnapshot) -> Result<ControlAction, TuiError> {
+    run_with_intent(snapshot, AdministrationIntent::Dashboard).map(compatibility_action)
+}
+
+fn compatibility_action(exit: LegacyTuiExit) -> ControlAction {
+    match exit {
+        LegacyTuiExit::Action(action) => action,
+        LegacyTuiExit::ReturnToWorkspace | LegacyTuiExit::ExitClient => ControlAction::Quit,
+    }
+}
+
+/// Runs the legacy administration dashboard for an explicit chat intent.
+///
+/// # Errors
+///
+/// Returns [`TuiError::Io`] when terminal setup, drawing, or event input fails, and
+/// [`TuiError::InvalidControlInput`] when a requested action has no complete payload.
+pub fn run_with_intent(
+    snapshot: &DashboardSnapshot,
+    intent: AdministrationIntent,
+) -> Result<LegacyTuiExit, TuiError> {
     let _guard = TerminalGuard::enter(CrosstermTerminalControl)?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
 
-    let mut state = InteractionState::default();
+    let mut state = InteractionState::for_intent(intent, snapshot);
     loop {
         terminal.draw(|frame| render_interactive(frame, snapshot, &state))?;
         if event::poll(Duration::from_millis(250))?
             && let Event::Key(key) = event::read()?
-            && key.kind == KeyEventKind::Press
-            && let Some(action) = action_for_key(key.code, snapshot, &mut state)?
+            && let Some(exit) =
+                legacy_action_for_key(key, snapshot, &mut state, terminal_area(&terminal)?)?
         {
-            return Ok(action);
+            return Ok(exit);
         }
+    }
+}
+
+fn terminal_area<B: Backend>(terminal: &Terminal<B>) -> Result<Rect, io::Error> {
+    let size = terminal.size()?;
+    Ok(Rect::new(0, 0, size.width, size.height))
+}
+
+fn legacy_action_for_key(
+    key: KeyEvent,
+    snapshot: &DashboardSnapshot,
+    state: &mut InteractionState,
+    area: Rect,
+) -> Result<Option<LegacyTuiExit>, TuiError> {
+    let is_ctrl_c = key.kind == KeyEventKind::Press
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+        && !key.modifiers.contains(KeyModifiers::ALT)
+        && matches!(key.code, KeyCode::Char('c' | 'C'));
+    if is_ctrl_c {
+        return Ok(Some(LegacyTuiExit::ExitClient));
+    }
+    if key.kind != KeyEventKind::Press {
+        return Ok(None);
+    }
+    if state.cancel_confirmation.is_some() {
+        return Ok(cancel_confirmation_action(key, state, area).map(LegacyTuiExit::Action));
+    }
+    if !key.modifiers.is_empty() {
+        return Ok(None);
+    }
+    if state.is_base() && matches!(key.code, KeyCode::Char('q') | KeyCode::Esc) {
+        return Ok(Some(LegacyTuiExit::ReturnToWorkspace));
+    }
+    if state.is_base() && key.code == KeyCode::Char('c') {
+        match required_task_id(snapshot) {
+            Ok(task_id) => state.cancel_confirmation = Some(task_id),
+            Err(_) => state.feedback = Some("select an exact task before cancelling".to_owned()),
+        }
+        return Ok(None);
+    }
+    action_for_key(key.code, snapshot, state).map(|action| action.map(LegacyTuiExit::Action))
+}
+
+fn cancel_confirmation_action(
+    key: KeyEvent,
+    state: &mut InteractionState,
+    area: Rect,
+) -> Option<ControlAction> {
+    match key.code {
+        KeyCode::Char('y')
+            if key.modifiers.is_empty()
+                && state
+                    .cancel_confirmation
+                    .as_deref()
+                    .is_some_and(|task_id| legacy_cancel_confirmation_ready(task_id, area)) =>
+        {
+            state
+                .cancel_confirmation
+                .take()
+                .map(|task_id| ControlAction::Cancel { task_id })
+        }
+        KeyCode::Char('n') | KeyCode::Esc if key.modifiers.is_empty() => {
+            state.cancel_confirmation = None;
+            state.feedback = Some("task cancellation closed without requesting it".to_owned());
+            None
+        }
+        _ => None,
     }
 }
 
@@ -433,7 +530,33 @@ struct InteractionState {
     profile_list: Option<ProfileListState>,
     profile_editor: Option<ProfileEditorState>,
     profile_reset_confirmation: Option<ProfileResetConfirmation>,
+    cancel_confirmation: Option<String>,
     feedback: Option<String>,
+}
+
+impl InteractionState {
+    fn for_intent(intent: AdministrationIntent, snapshot: &DashboardSnapshot) -> Self {
+        let mut state = Self::default();
+        match intent {
+            AdministrationIntent::Dashboard => {}
+            AdministrationIntent::Handover => {
+                open_picker(&mut state, PickerPurpose::Handover, snapshot);
+            }
+            AdministrationIntent::Provider => {
+                open_picker(&mut state, PickerPurpose::ManualProvider, snapshot);
+            }
+        }
+        state
+    }
+
+    fn is_base(&self) -> bool {
+        self.picker.is_none()
+            && self.usage_editor.is_none()
+            && self.profile_list.is_none()
+            && self.profile_editor.is_none()
+            && self.profile_reset_confirmation.is_none()
+            && self.cancel_confirmation.is_none()
+    }
 }
 
 fn profile_list_action(
@@ -911,6 +1034,7 @@ fn invalid_control(message: impl Into<String>) -> TuiError {
 }
 
 pub fn render(frame: &mut Frame<'_>, snapshot: &DashboardSnapshot) {
+    let has_selected_task = !snapshot.task.id.trim().is_empty();
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -932,9 +1056,15 @@ pub fn render(frame: &mut Frame<'_>, snapshot: &DashboardSnapshot) {
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
         .split(rows[1]);
-    render_routing(frame, middle[0], &snapshot.routing);
-    render_handover(frame, middle[1], &snapshot.handover);
-    render_verification(frame, rows[2], &snapshot.verification);
+    if has_selected_task {
+        render_routing(frame, middle[0], &snapshot.routing);
+        render_handover(frame, middle[1], &snapshot.handover);
+        render_verification(frame, rows[2], &snapshot.verification);
+    } else {
+        render_unselected_task_scope(frame, middle[0], " Routing ");
+        render_unselected_task_scope(frame, middle[1], " Handover ");
+        render_unselected_task_scope(frame, rows[2], " Verification ");
+    }
 
     let help = Line::from(vec![
         Span::styled(
@@ -968,7 +1098,9 @@ fn render_interactive(
     state: &InteractionState,
 ) {
     render(frame, snapshot);
-    if let Some(confirmation) = &state.profile_reset_confirmation {
+    if let Some(task_id) = &state.cancel_confirmation {
+        render_cancel_confirmation(frame, task_id);
+    } else if let Some(confirmation) = &state.profile_reset_confirmation {
         render_profile_reset_confirmation(frame, confirmation, state.feedback.as_deref());
     } else if let Some(editor) = &state.profile_editor {
         render_profile_editor(frame, editor, state.feedback.as_deref());
@@ -987,6 +1119,38 @@ fn render_interactive(
             area,
         );
     }
+}
+
+fn legacy_cancel_confirmation_ready(task_id: &str, area: Rect) -> bool {
+    let modal = centered_rect(area.width.min(72), 7, area);
+    let identity = format!("Task ID: {task_id}");
+    modal.height >= 7
+        && modal.width >= 4
+        && identity.as_str().width() <= usize::from(modal.width.saturating_sub(2))
+}
+
+fn render_cancel_confirmation(frame: &mut Frame<'_>, task_id: &str) {
+    let area = centered_rect(frame.area().width.min(72), 7, frame.area());
+    let lines = if legacy_cancel_confirmation_ready(task_id, frame.area()) {
+        vec![
+            Line::from(format!("Task ID: {task_id}")),
+            Line::from("Request cancellation at the next safe checkpoint?"),
+            Line::from("[READY] y: cancel exact task  n/Esc: close"),
+        ]
+    } else {
+        vec![
+            Line::from("[LOCKED]"),
+            Line::from("resize to review exact task ID"),
+            Line::from("n/Esc: close without cancelling"),
+        ]
+    };
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(panel(" Confirm task cancellation "))
+            .wrap(Wrap { trim: true }),
+        area,
+    );
 }
 
 fn render_profile_list(
@@ -1212,6 +1376,15 @@ fn panel(title: &'static str) -> Block<'static> {
 }
 
 fn render_task(frame: &mut Frame<'_>, area: Rect, task: &TaskPanel) {
+    if task.id.trim().is_empty() {
+        frame.render_widget(
+            Paragraph::new("No task selected; task-scoped controls are unavailable")
+                .block(panel(" Task "))
+                .wrap(Wrap { trim: true }),
+            area,
+        );
+        return;
+    }
     let text = vec![
         Line::from(format!("ID: {}", task.id)),
         Line::from(format!("State: {} / {}", task.state, task.phase)),
@@ -1222,6 +1395,15 @@ fn render_task(frame: &mut Frame<'_>, area: Rect, task: &TaskPanel) {
     frame.render_widget(
         Paragraph::new(text)
             .block(panel(" Task "))
+            .wrap(Wrap { trim: true }),
+        area,
+    );
+}
+
+fn render_unselected_task_scope(frame: &mut Frame<'_>, area: Rect, title: &'static str) {
+    frame.render_widget(
+        Paragraph::new("No task selected; task-scoped data is hidden")
+            .block(panel(title))
             .wrap(Wrap { trim: true }),
         area,
     );
@@ -1334,6 +1516,14 @@ mod tests {
 
     use super::*;
     use ratatui::backend::TestBackend;
+
+    fn key(code: KeyCode) -> crossterm::event::KeyEvent {
+        crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
+    }
+
+    const fn area(width: u16, height: u16) -> Rect {
+        Rect::new(0, 0, width, height)
+    }
 
     #[derive(Clone)]
     struct FakeTerminalControl {
@@ -1727,6 +1917,308 @@ mod tests {
             })
         );
         Ok(())
+    }
+
+    #[test]
+    fn legacy_cancel_requires_bare_c_then_unmodified_press_y_for_the_displayed_task()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crossterm::event::{KeyEvent, KeyEventKind, KeyModifiers};
+
+        let snapshot = DashboardSnapshot {
+            task: TaskPanel {
+                id: "task-b-exact".to_owned(),
+                ..TaskPanel::default()
+            },
+            ..DashboardSnapshot::default()
+        };
+        for ignored in [
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::SHIFT),
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT),
+            KeyEvent::new_with_kind(KeyCode::Char('c'), KeyModifiers::NONE, KeyEventKind::Repeat),
+            KeyEvent::new_with_kind(
+                KeyCode::Char('c'),
+                KeyModifiers::NONE,
+                KeyEventKind::Release,
+            ),
+        ] {
+            let mut state = InteractionState::default();
+            assert_eq!(
+                legacy_action_for_key(ignored, &snapshot, &mut state, area(80, 24))?,
+                None
+            );
+            assert!(state.cancel_confirmation.is_none());
+        }
+
+        let mut state = InteractionState::default();
+        assert_eq!(
+            legacy_action_for_key(key(KeyCode::Char('c')), &snapshot, &mut state, area(80, 24),)?,
+            None
+        );
+        assert_eq!(state.cancel_confirmation.as_deref(), Some("task-b-exact"));
+        for ignored in [
+            KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT),
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+            KeyEvent::new_with_kind(KeyCode::Char('y'), KeyModifiers::NONE, KeyEventKind::Repeat),
+            KeyEvent::new_with_kind(
+                KeyCode::Char('y'),
+                KeyModifiers::NONE,
+                KeyEventKind::Release,
+            ),
+        ] {
+            assert_eq!(
+                legacy_action_for_key(ignored, &snapshot, &mut state, area(80, 24))?,
+                None
+            );
+            assert_eq!(state.cancel_confirmation.as_deref(), Some("task-b-exact"));
+        }
+        assert_eq!(
+            legacy_action_for_key(key(KeyCode::Char('y')), &snapshot, &mut state, area(80, 24),)?,
+            Some(LegacyTuiExit::Action(ControlAction::Cancel {
+                task_id: "task-b-exact".to_owned(),
+            }))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_base_exit_keys_distinguish_workspace_return_and_client_exit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crossterm::event::{KeyEvent, KeyModifiers};
+
+        let snapshot = DashboardSnapshot::default();
+        for code in [KeyCode::Char('q'), KeyCode::Esc] {
+            assert_eq!(
+                legacy_action_for_key(
+                    key(code),
+                    &snapshot,
+                    &mut InteractionState::default(),
+                    area(80, 24),
+                )?,
+                Some(LegacyTuiExit::ReturnToWorkspace)
+            );
+        }
+        assert_eq!(
+            legacy_action_for_key(
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &snapshot,
+                &mut InteractionState::default(),
+                area(80, 24),
+            )?,
+            Some(LegacyTuiExit::ExitClient)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_picker_escape_closes_the_picker_before_base_escape_returns()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let snapshot = DashboardSnapshot {
+            provider_controls: vec![ProviderControlOption {
+                provider: "codex".to_owned(),
+                enabled: true,
+            }],
+            ..DashboardSnapshot::default()
+        };
+        let mut state = InteractionState::for_intent(AdministrationIntent::Provider, &snapshot);
+        assert!(state.picker.is_some());
+        assert_eq!(
+            legacy_action_for_key(key(KeyCode::Esc), &snapshot, &mut state, area(80, 24))?,
+            None
+        );
+        assert!(state.picker.is_none());
+        assert_eq!(
+            legacy_action_for_key(key(KeyCode::Esc), &snapshot, &mut state, area(80, 24))?,
+            Some(LegacyTuiExit::ReturnToWorkspace)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_cancel_stays_locked_until_the_exact_identity_is_visible_and_can_be_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let snapshot = DashboardSnapshot {
+            task: TaskPanel {
+                id: "task-b-identity-that-does-not-fit-a-compact-terminal".to_owned(),
+                ..TaskPanel::default()
+            },
+            ..DashboardSnapshot::default()
+        };
+        let mut state = InteractionState::default();
+        legacy_action_for_key(key(KeyCode::Char('c')), &snapshot, &mut state, area(80, 24))?;
+        assert_eq!(
+            legacy_action_for_key(key(KeyCode::Char('y')), &snapshot, &mut state, area(30, 6),)?,
+            None
+        );
+        assert!(state.cancel_confirmation.is_some());
+        assert_eq!(
+            legacy_action_for_key(key(KeyCode::Char('n')), &snapshot, &mut state, area(30, 6),)?,
+            None
+        );
+        assert!(state.cancel_confirmation.is_none());
+
+        legacy_action_for_key(key(KeyCode::Char('c')), &snapshot, &mut state, area(80, 24))?;
+        assert_eq!(
+            legacy_action_for_key(key(KeyCode::Esc), &snapshot, &mut state, area(30, 6))?,
+            None
+        );
+        assert!(state.cancel_confirmation.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_cancel_with_an_empty_task_id_is_nonfatal() -> Result<(), Box<dyn std::error::Error>> {
+        let mut state = InteractionState::default();
+        assert_eq!(
+            legacy_action_for_key(
+                key(KeyCode::Char('c')),
+                &DashboardSnapshot::default(),
+                &mut state,
+                area(80, 24),
+            )?,
+            None
+        );
+        assert!(state.cancel_confirmation.is_none());
+        assert!(
+            state
+                .feedback
+                .as_deref()
+                .is_some_and(|message| message.contains("select"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn administration_intent_preopens_only_its_explicit_picker() {
+        let snapshot = DashboardSnapshot {
+            provider_controls: vec![ProviderControlOption {
+                provider: "codex".to_owned(),
+                enabled: true,
+            }],
+            ..DashboardSnapshot::default()
+        };
+        assert!(
+            InteractionState::for_intent(AdministrationIntent::Dashboard, &snapshot)
+                .picker
+                .is_none()
+        );
+        assert_eq!(
+            InteractionState::for_intent(AdministrationIntent::Handover, &snapshot)
+                .picker
+                .as_ref()
+                .map(|picker| picker.purpose),
+            Some(PickerPurpose::Handover)
+        );
+        assert_eq!(
+            InteractionState::for_intent(AdministrationIntent::Provider, &snapshot)
+                .picker
+                .as_ref()
+                .map(|picker| picker.purpose),
+            Some(PickerPurpose::ManualProvider)
+        );
+    }
+
+    #[test]
+    fn legacy_cancel_confirmation_renders_the_exact_task_identity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let snapshot = DashboardSnapshot::default();
+        let state = InteractionState {
+            cancel_confirmation: Some("task-b-visible-exact".to_owned()),
+            ..InteractionState::default()
+        };
+        let mut terminal = Terminal::new(TestBackend::new(120, 40))?;
+        terminal.draw(|frame| render_interactive(frame, &snapshot, &state))?;
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect::<String>();
+        assert!(rendered.contains("task-b-visible-exact"));
+        Ok(())
+    }
+
+    #[test]
+    fn clipped_legacy_cancel_renders_locked_resize_guidance()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let snapshot = DashboardSnapshot::default();
+        let state = InteractionState {
+            cancel_confirmation: Some(
+                "task-b-identity-that-does-not-fit-a-compact-terminal".to_owned(),
+            ),
+            ..InteractionState::default()
+        };
+        let mut terminal = Terminal::new(TestBackend::new(30, 6))?;
+        terminal.draw(|frame| render_interactive(frame, &snapshot, &state))?;
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect::<String>();
+        assert!(rendered.contains("LOCKED"));
+        assert!(rendered.contains("resize"));
+        assert!(!rendered.contains("y: cancel"));
+        Ok(())
+    }
+
+    #[test]
+    fn no_task_selection_hides_all_task_scoped_panel_content()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let snapshot = DashboardSnapshot {
+            routing: RoutingPanel {
+                selected: "hidden-routing-marker".to_owned(),
+                ..RoutingPanel::default()
+            },
+            handover: HandoverPanel {
+                reason: "hidden-handover-marker".to_owned(),
+                ..HandoverPanel::default()
+            },
+            verification: VerificationPanel {
+                tests: vec!["hidden-verification-marker".to_owned()],
+                ..VerificationPanel::default()
+            },
+            ..DashboardSnapshot::default()
+        };
+        let mut terminal = Terminal::new(TestBackend::new(120, 40))?;
+        draw_once(&mut terminal, &snapshot)?;
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect::<String>();
+        assert!(rendered.contains("No task selected"));
+        for hidden in [
+            "hidden-routing-marker",
+            "hidden-handover-marker",
+            "hidden-verification-marker",
+        ] {
+            assert!(!rendered.contains(hidden));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compatibility_wrapper_maps_navigation_exits_to_quit() {
+        assert_eq!(
+            compatibility_action(LegacyTuiExit::ReturnToWorkspace),
+            ControlAction::Quit
+        );
+        assert_eq!(
+            compatibility_action(LegacyTuiExit::ExitClient),
+            ControlAction::Quit
+        );
+        assert_eq!(
+            compatibility_action(LegacyTuiExit::Action(ControlAction::Pause {
+                task_id: "task-b".to_owned(),
+            })),
+            ControlAction::Pause {
+                task_id: "task-b".to_owned(),
+            }
+        );
     }
 
     #[test]
