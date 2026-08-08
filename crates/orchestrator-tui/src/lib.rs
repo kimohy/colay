@@ -6,7 +6,10 @@ pub(crate) mod terminal_text;
 use std::io;
 use std::time::Duration;
 
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -199,6 +202,8 @@ trait TerminalControl {
     fn disable_raw_mode(&mut self) -> Result<(), io::Error>;
     fn enter_alternate_screen(&mut self) -> Result<(), io::Error>;
     fn leave_alternate_screen(&mut self) -> Result<(), io::Error>;
+    fn enable_bracketed_paste(&mut self) -> Result<(), io::Error>;
+    fn disable_bracketed_paste(&mut self) -> Result<(), io::Error>;
 }
 
 struct CrosstermTerminalControl;
@@ -219,12 +224,21 @@ impl TerminalControl for CrosstermTerminalControl {
     fn leave_alternate_screen(&mut self) -> Result<(), io::Error> {
         execute!(io::stdout(), LeaveAlternateScreen)
     }
+
+    fn enable_bracketed_paste(&mut self) -> Result<(), io::Error> {
+        execute!(io::stdout(), EnableBracketedPaste)
+    }
+
+    fn disable_bracketed_paste(&mut self) -> Result<(), io::Error> {
+        execute!(io::stdout(), DisableBracketedPaste)
+    }
 }
 
 struct TerminalGuard<C: TerminalControl> {
     control: C,
     raw_mode_enabled: bool,
     alternate_screen_entered: bool,
+    bracketed_paste_enabled: bool,
 }
 
 impl<C: TerminalControl> TerminalGuard<C> {
@@ -233,22 +247,61 @@ impl<C: TerminalControl> TerminalGuard<C> {
             control,
             raw_mode_enabled: false,
             alternate_screen_entered: false,
+            bracketed_paste_enabled: false,
         };
         guard.control.enable_raw_mode()?;
         guard.raw_mode_enabled = true;
         guard.control.enter_alternate_screen()?;
         guard.alternate_screen_entered = true;
+        guard.control.enable_bracketed_paste()?;
+        guard.bracketed_paste_enabled = true;
         Ok(guard)
+    }
+
+    fn restore(&mut self) -> Result<(), io::Error> {
+        let mut first_error = None;
+        if self.bracketed_paste_enabled {
+            match self.control.disable_bracketed_paste() {
+                Ok(()) => self.bracketed_paste_enabled = false,
+                Err(error) => first_error = Some(error),
+            }
+        }
+        if self.alternate_screen_entered {
+            match self.control.leave_alternate_screen() {
+                Ok(()) => self.alternate_screen_entered = false,
+                Err(error) if first_error.is_none() => first_error = Some(error),
+                Err(_) => {}
+            }
+        }
+        if self.raw_mode_enabled {
+            match self.control.disable_raw_mode() {
+                Ok(()) => self.raw_mode_enabled = false,
+                Err(error) if first_error.is_none() => first_error = Some(error),
+                Err(_) => {}
+            }
+        }
+        first_error.map_or(Ok(()), Err)
     }
 }
 
 impl<C: TerminalControl> Drop for TerminalGuard<C> {
     fn drop(&mut self) {
-        if self.alternate_screen_entered {
-            let _ = self.control.leave_alternate_screen();
+        let _ = self.restore();
+    }
+}
+
+fn finish_with_terminal_restore<T, C: TerminalControl>(
+    result: Result<T, TuiError>,
+    guard: &mut TerminalGuard<C>,
+) -> Result<T, TuiError> {
+    match result {
+        Ok(value) => {
+            guard.restore()?;
+            Ok(value)
         }
-        if self.raw_mode_enabled {
-            let _ = self.control.disable_raw_mode();
+        Err(error) => {
+            let _ = guard.restore();
+            Err(error)
         }
     }
 }
@@ -280,7 +333,15 @@ pub fn run_with_intent(
     snapshot: &DashboardSnapshot,
     intent: AdministrationIntent,
 ) -> Result<LegacyTuiExit, TuiError> {
-    let _guard = TerminalGuard::enter(CrosstermTerminalControl)?;
+    let mut guard = TerminalGuard::enter(CrosstermTerminalControl)?;
+    let result = run_with_intent_terminal(snapshot, intent);
+    finish_with_terminal_restore(result, &mut guard)
+}
+
+fn run_with_intent_terminal(
+    snapshot: &DashboardSnapshot,
+    intent: AdministrationIntent,
+) -> Result<LegacyTuiExit, TuiError> {
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
@@ -1627,7 +1688,7 @@ mod tests {
     #[derive(Clone)]
     struct FakeTerminalControl {
         calls: Arc<Mutex<Vec<&'static str>>>,
-        fail_alternate_screen: bool,
+        fail_operations: Vec<&'static str>,
     }
 
     impl FakeTerminalControl {
@@ -1636,50 +1697,188 @@ mod tests {
                 calls.push(operation);
             }
         }
-    }
 
-    impl TerminalControl for FakeTerminalControl {
-        fn enable_raw_mode(&mut self) -> Result<(), io::Error> {
-            self.record("enable_raw");
-            Ok(())
-        }
-
-        fn disable_raw_mode(&mut self) -> Result<(), io::Error> {
-            self.record("disable_raw");
-            Ok(())
-        }
-
-        fn enter_alternate_screen(&mut self) -> Result<(), io::Error> {
-            self.record("enter_alternate");
-            if self.fail_alternate_screen {
-                Err(io::Error::other("injected alternate-screen failure"))
+        fn operation(&self, operation: &'static str) -> Result<(), io::Error> {
+            self.record(operation);
+            if self.fail_operations.contains(&operation) {
+                Err(io::Error::other(format!("injected {operation} failure")))
             } else {
                 Ok(())
             }
         }
+    }
+
+    impl TerminalControl for FakeTerminalControl {
+        fn enable_raw_mode(&mut self) -> Result<(), io::Error> {
+            self.operation("enable_raw")
+        }
+
+        fn disable_raw_mode(&mut self) -> Result<(), io::Error> {
+            self.operation("disable_raw")
+        }
+
+        fn enter_alternate_screen(&mut self) -> Result<(), io::Error> {
+            self.operation("enter_alternate")
+        }
 
         fn leave_alternate_screen(&mut self) -> Result<(), io::Error> {
-            self.record("leave_alternate");
-            Ok(())
+            self.operation("leave_alternate")
+        }
+
+        fn enable_bracketed_paste(&mut self) -> Result<(), io::Error> {
+            self.operation("enable_bracketed_paste")
+        }
+
+        fn disable_bracketed_paste(&mut self) -> Result<(), io::Error> {
+            self.operation("disable_bracketed_paste")
         }
     }
 
     #[test]
-    fn restores_raw_mode_when_alternate_screen_setup_fails()
+    fn every_terminal_setup_failure_unwinds_only_completed_stages_in_reverse_order()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (failure, expected) in [
+            ("enable_raw", vec!["enable_raw"]),
+            (
+                "enter_alternate",
+                vec!["enable_raw", "enter_alternate", "disable_raw"],
+            ),
+            (
+                "enable_bracketed_paste",
+                vec![
+                    "enable_raw",
+                    "enter_alternate",
+                    "enable_bracketed_paste",
+                    "leave_alternate",
+                    "disable_raw",
+                ],
+            ),
+        ] {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let result = TerminalGuard::enter(FakeTerminalControl {
+                calls: Arc::clone(&calls),
+                fail_operations: vec![failure],
+            });
+            assert!(result.is_err());
+            let recorded = calls
+                .lock()
+                .map_err(|_| io::Error::other("fake terminal call log was poisoned"))?
+                .clone();
+            assert_eq!(recorded, expected, "setup failure at {failure}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_terminal_restore_is_reverse_ordered_and_idempotent()
     -> Result<(), Box<dyn std::error::Error>> {
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let result = TerminalGuard::enter(FakeTerminalControl {
+        let mut guard = TerminalGuard::enter(FakeTerminalControl {
             calls: Arc::clone(&calls),
-            fail_alternate_screen: true,
-        });
-        assert!(result.is_err());
+            fail_operations: Vec::new(),
+        })?;
+
+        guard.restore()?;
+        guard.restore()?;
+        drop(guard);
+
         let recorded = calls
             .lock()
             .map_err(|_| io::Error::other("fake terminal call log was poisoned"))?
             .clone();
         assert_eq!(
             recorded,
-            vec!["enable_raw", "enter_alternate", "disable_raw"]
+            vec![
+                "enable_raw",
+                "enter_alternate",
+                "enable_bracketed_paste",
+                "disable_bracketed_paste",
+                "leave_alternate",
+                "disable_raw",
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn restore_continues_after_errors_and_drop_retries_only_failed_stages()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut guard = TerminalGuard::enter(FakeTerminalControl {
+            calls: Arc::clone(&calls),
+            fail_operations: vec!["disable_bracketed_paste", "leave_alternate"],
+        })?;
+
+        let Err(error) = guard.restore() else {
+            return Err(io::Error::other("cleanup unexpectedly succeeded").into());
+        };
+        assert!(error.to_string().contains("disable_bracketed_paste"));
+        assert_eq!(
+            calls
+                .lock()
+                .map_err(|_| io::Error::other("fake terminal call log was poisoned"))?
+                .as_slice(),
+            [
+                "enable_raw",
+                "enter_alternate",
+                "enable_bracketed_paste",
+                "disable_bracketed_paste",
+                "leave_alternate",
+                "disable_raw",
+            ]
+        );
+
+        drop(guard);
+        assert_eq!(
+            calls
+                .lock()
+                .map_err(|_| io::Error::other("fake terminal call log was poisoned"))?
+                .as_slice(),
+            [
+                "enable_raw",
+                "enter_alternate",
+                "enable_bracketed_paste",
+                "disable_bracketed_paste",
+                "leave_alternate",
+                "disable_raw",
+                "disable_bracketed_paste",
+                "leave_alternate",
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn body_errors_win_while_normal_return_surfaces_restore_errors()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut guard = TerminalGuard::enter(FakeTerminalControl {
+            calls,
+            fail_operations: vec!["disable_bracketed_paste"],
+        })?;
+        let Err(body_error) = finish_with_terminal_restore::<(), _>(
+            Err(TuiError::Driver("body failed".to_owned())),
+            &mut guard,
+        ) else {
+            return Err(io::Error::other("body error was lost").into());
+        };
+        assert_eq!(
+            body_error.to_string(),
+            "workspace driver failed: body failed"
+        );
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut guard = TerminalGuard::enter(FakeTerminalControl {
+            calls,
+            fail_operations: vec!["disable_bracketed_paste"],
+        })?;
+        let Err(restore_error) = finish_with_terminal_restore(Ok(()), &mut guard) else {
+            return Err(io::Error::other("restore error was not surfaced").into());
+        };
+        assert!(
+            restore_error
+                .to_string()
+                .contains("disable_bracketed_paste")
         );
         Ok(())
     }

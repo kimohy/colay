@@ -8,7 +8,7 @@ use crate::chat::{
     ActionFeedback, AdministrationIntent, DispatchOutcome, PreparedAction, UiEffect,
     WorkspaceAction, WorkspaceCursor, WorkspaceSnapshot, WorkspaceState, render_workspace,
 };
-use crate::{CrosstermTerminalControl, TerminalGuard, TuiError};
+use crate::{CrosstermTerminalControl, TerminalGuard, TuiError, finish_with_terminal_restore};
 
 const INPUT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const SNAPSHOT_REFRESH_INTERVAL: Duration = Duration::from_millis(200);
@@ -101,11 +101,14 @@ pub fn run_workspace_session<D: WorkspaceDriver>(
     driver: &mut D,
     state: &mut WorkspaceState,
 ) -> Result<WorkspaceExit, TuiError> {
-    let _guard = TerminalGuard::enter(CrosstermTerminalControl)?;
-    let backend = CrosstermBackend::new(io::stdout());
-    let mut terminal = Terminal::new(backend)?;
-    terminal.clear()?;
-    run_loop_with_state(driver, &mut terminal, &mut CrosstermEvents, state)
+    let mut guard = TerminalGuard::enter(CrosstermTerminalControl)?;
+    let result = (|| {
+        let backend = CrosstermBackend::new(io::stdout());
+        let mut terminal = Terminal::new(backend)?;
+        terminal.clear()?;
+        run_loop_with_state(driver, &mut terminal, &mut CrosstermEvents, state)
+    })();
+    finish_with_terminal_restore(result, &mut guard)
 }
 
 #[cfg(test)]
@@ -141,96 +144,246 @@ where
         .map_err(|error| TuiError::InvalidControlInput(error.to_string()))?;
     state.reconcile_snapshot(&snapshot);
     let mut last_refresh = Instant::now();
+    let terminal_size = terminal.size()?;
+    let mut area = Rect::new(0, 0, terminal_size.width, terminal_size.height);
+    state.reconcile_layout(area);
+    let mut dirty = true;
+    let mut degradation_feedback = None;
 
     loop {
-        terminal.draw(|frame| render_workspace(frame, &snapshot, state))?;
         if last_refresh.elapsed() >= SNAPSHOT_REFRESH_INTERVAL {
-            match driver.refresh(&snapshot.cursor) {
-                Ok(refreshed) => match refreshed.validate() {
-                    Ok(()) => {
-                        snapshot = refreshed;
-                        state.reconcile_snapshot(&snapshot);
-                    }
-                    Err(error) => state.set_feedback(ActionFeedback::error(error.to_string())),
-                },
-                Err(error) => state.set_feedback(ActionFeedback::error(error.to_string())),
+            dirty |= refresh_snapshot(
+                driver,
+                &mut snapshot,
+                state,
+                &mut last_refresh,
+                &mut degradation_feedback,
+            );
+        }
+        if dirty {
+            terminal.draw(|frame| render_workspace(frame, &snapshot, state))?;
+            dirty = false;
+        }
+        let remaining_refresh = SNAPSHOT_REFRESH_INTERVAL.saturating_sub(last_refresh.elapsed());
+        let event_ready = events.poll(INPUT_POLL_INTERVAL.min(remaining_refresh))?;
+        if last_refresh.elapsed() >= SNAPSHOT_REFRESH_INTERVAL {
+            dirty |= refresh_snapshot(
+                driver,
+                &mut snapshot,
+                state,
+                &mut last_refresh,
+                &mut degradation_feedback,
+            );
+        }
+        if !event_ready {
+            continue;
+        }
+        match events.read()? {
+            Event::Resize(width, height) => {
+                area = Rect::new(0, 0, width, height);
+                terminal.resize(area)?;
+                state.reconcile_layout(area);
+                dirty = true;
             }
-            last_refresh = Instant::now();
-        }
-        if !events.poll(INPUT_POLL_INTERVAL)? {
-            continue;
-        }
-        let terminal_size = terminal.size()?;
-        let area = Rect::new(0, 0, terminal_size.width, terminal_size.height);
-        let Event::Key(key) = events.read()? else {
-            continue;
-        };
-        if key.kind != KeyEventKind::Press && key.kind != KeyEventKind::Repeat {
-            continue;
-        }
-        let previous_selection = state.selected_task().map(str::to_owned);
-        let effect = state.handle_key(key, &snapshot, area);
-        if previous_selection.as_deref() != state.selected_task()
-            && let Err(error) = driver.selection_changed(state.selected_task())
-        {
-            state.set_feedback(ActionFeedback::error(error.to_string()));
-        }
-        match effect {
-            UiEffect::None | UiEffect::Redraw => {}
-            UiEffect::Feedback(feedback) => state.set_feedback(feedback),
-            UiEffect::Dispatch(PreparedAction {
-                action: WorkspaceAction::Quit,
-                ..
-            }) => return Ok(WorkspaceExit::Quit),
-            UiEffect::Dispatch(PreparedAction {
-                action: WorkspaceAction::OpenAdministration { task_id, intent },
-                clear_composer_on_success,
-            }) => {
-                if clear_composer_on_success {
-                    state.clear_composer();
-                }
-                return Ok(WorkspaceExit::Administration { task_id, intent });
+            Event::Paste(value) => {
+                dirty |= apply_local_effect(state.handle_paste(&value), state);
             }
-            UiEffect::Dispatch(prepared) => match driver.dispatch(prepared.action) {
-                Ok(DispatchOutcome::Accepted(feedback)) => {
-                    if prepared.clear_composer_on_success {
-                        state.clear_composer();
-                    }
-                    state.set_feedback(feedback);
-                    match driver.refresh(&snapshot.cursor) {
-                        Ok(refreshed) => {
-                            refreshed.validate().map_err(|error| {
-                                TuiError::InvalidControlInput(error.to_string())
-                            })?;
-                            snapshot = refreshed;
-                            state.reconcile_snapshot(&snapshot);
-                            last_refresh = Instant::now();
-                        }
-                        Err(error) => {
-                            state.set_feedback(ActionFeedback::error(error.to_string()));
-                        }
+            Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
+                let previous_selection = state.selected_task().map(str::to_owned);
+                let selection_checkpoint = state.selection_checkpoint();
+                let composer_target = state.composer_target().clone();
+                let effect = state.handle_key(key, &snapshot, area);
+                if previous_selection.as_deref() != state.selected_task() {
+                    debug_assert_eq!(state.composer_target(), &composer_target);
+                    if snapshot.read_only_reason.is_none()
+                        && let Err(error) = driver.selection_changed(state.selected_task())
+                    {
+                        state.restore_selection(selection_checkpoint);
+                        dirty |= degrade_snapshot(
+                            &mut snapshot,
+                            state,
+                            &mut degradation_feedback,
+                            "selection persistence is uncertain",
+                            &error.to_string(),
+                        );
                     }
                 }
-                Ok(DispatchOutcome::Rejected(feedback)) => state.set_feedback(feedback),
-                Err(error) => state.set_feedback(ActionFeedback::error(error.to_string())),
-            },
+                match apply_runtime_effect(
+                    effect,
+                    driver,
+                    &mut snapshot,
+                    state,
+                    &mut last_refresh,
+                    &mut degradation_feedback,
+                ) {
+                    RuntimeEffect::Continue(effect_dirty) => dirty |= effect_dirty,
+                    RuntimeEffect::Exit(exit) => return Ok(exit),
+                }
+            }
+            Event::FocusGained | Event::FocusLost | Event::Mouse(_) | Event::Key(_) => {}
         }
     }
 }
 
+enum RuntimeEffect {
+    Continue(bool),
+    Exit(WorkspaceExit),
+}
+
+fn apply_local_effect(effect: UiEffect, state: &mut WorkspaceState) -> bool {
+    match effect {
+        UiEffect::None => false,
+        UiEffect::Redraw => true,
+        UiEffect::Feedback(feedback) => {
+            let changed = state.feedback() != Some(&feedback);
+            state.set_feedback(feedback);
+            changed
+        }
+        UiEffect::Dispatch(_) => {
+            debug_assert!(false, "paste handling must never dispatch");
+            false
+        }
+    }
+}
+
+fn apply_runtime_effect<D: WorkspaceDriver>(
+    effect: UiEffect,
+    driver: &mut D,
+    snapshot: &mut WorkspaceSnapshot,
+    state: &mut WorkspaceState,
+    last_refresh: &mut Instant,
+    degradation_feedback: &mut Option<ActionFeedback>,
+) -> RuntimeEffect {
+    match effect {
+        UiEffect::None => RuntimeEffect::Continue(false),
+        UiEffect::Redraw => RuntimeEffect::Continue(true),
+        UiEffect::Feedback(feedback) => {
+            let changed = state.feedback() != Some(&feedback);
+            state.set_feedback(feedback);
+            RuntimeEffect::Continue(changed)
+        }
+        UiEffect::Dispatch(PreparedAction {
+            action: WorkspaceAction::Quit,
+            ..
+        }) => RuntimeEffect::Exit(WorkspaceExit::Quit),
+        UiEffect::Dispatch(PreparedAction {
+            action: WorkspaceAction::OpenAdministration { task_id, intent },
+            clear_composer_on_success,
+        }) => {
+            if clear_composer_on_success {
+                state.clear_composer();
+            }
+            RuntimeEffect::Exit(WorkspaceExit::Administration { task_id, intent })
+        }
+        UiEffect::Dispatch(prepared) => match driver.dispatch(prepared.action) {
+            Ok(DispatchOutcome::Accepted(feedback)) => {
+                if prepared.clear_composer_on_success {
+                    state.clear_composer();
+                }
+                state.set_feedback(feedback);
+                let _ =
+                    refresh_snapshot(driver, snapshot, state, last_refresh, degradation_feedback);
+                RuntimeEffect::Continue(true)
+            }
+            Ok(DispatchOutcome::Rejected(feedback)) => {
+                let changed = state.feedback() != Some(&feedback);
+                state.set_feedback(feedback);
+                RuntimeEffect::Continue(changed)
+            }
+            Err(error) => RuntimeEffect::Continue(degrade_snapshot(
+                snapshot,
+                state,
+                degradation_feedback,
+                "dispatch acceptance is uncertain",
+                &error.to_string(),
+            )),
+        },
+    }
+}
+
+fn refresh_snapshot<D: WorkspaceDriver>(
+    driver: &mut D,
+    snapshot: &mut WorkspaceSnapshot,
+    state: &mut WorkspaceState,
+    last_refresh: &mut Instant,
+    degradation_feedback: &mut Option<ActionFeedback>,
+) -> bool {
+    let result = driver.refresh(&snapshot.cursor);
+    *last_refresh = Instant::now();
+    match result {
+        Ok(candidate) => match candidate.validate() {
+            Ok(()) => {
+                let previous_snapshot = snapshot.clone();
+                let previous_state = state.clone();
+                *snapshot = candidate;
+                state.reconcile_snapshot(snapshot);
+                if let Some(feedback) = degradation_feedback.take() {
+                    let _ = state.clear_feedback_if(&feedback);
+                }
+                *snapshot != previous_snapshot || *state != previous_state
+            }
+            Err(error) => degrade_snapshot(
+                snapshot,
+                state,
+                degradation_feedback,
+                "refreshed workspace validation failed",
+                &error.to_string(),
+            ),
+        },
+        Err(error) => degrade_snapshot(
+            snapshot,
+            state,
+            degradation_feedback,
+            "workspace refresh failed",
+            &error.to_string(),
+        ),
+    }
+}
+
+fn degrade_snapshot(
+    snapshot: &mut WorkspaceSnapshot,
+    state: &mut WorkspaceState,
+    degradation_feedback: &mut Option<ActionFeedback>,
+    context: &str,
+    detail: &str,
+) -> bool {
+    let previous_snapshot = snapshot.clone();
+    let previous_state = state.clone();
+    let feedback = ActionFeedback::error(format!("{context}: {detail}"));
+    snapshot.degrade_local(format!(
+        "{context}: {detail}; controls are disabled until a valid refresh succeeds"
+    ));
+    state.reconcile_snapshot(snapshot);
+    state.set_feedback(feedback.clone());
+    *degradation_feedback = Some(feedback);
+    *snapshot != previous_snapshot || *state != previous_state
+}
+
 #[cfg(test)]
 mod tests {
-    use std::{collections::VecDeque, io, time::Duration};
+    use std::{
+        collections::VecDeque,
+        io,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
 
-    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-    use ratatui::{Terminal, backend::TestBackend, buffer::Cell};
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+    use ratatui::{
+        Terminal,
+        backend::{Backend, TestBackend, WindowSize},
+        buffer::Cell,
+        layout::{Position, Rect, Size},
+    };
 
     use super::{
-        DriverError, EventSource, WorkspaceDriver, WorkspaceExit, run_loop, run_loop_with_state,
+        DriverError, EventSource, INPUT_POLL_INTERVAL, WorkspaceDriver, WorkspaceExit, run_loop,
+        run_loop_with_state,
     };
     use crate::chat::{
         ActionFeedback, AdministrationIntent, ComposerTarget, DaemonConnectivity, DispatchOutcome,
-        TaskSummary, WorkspaceAction, WorkspaceCursor, WorkspaceSnapshot, WorkspaceState,
+        FocusPane, PlanApprovalCard, PlanNodeSummary, TaskSummary, WorkspaceAction,
+        WorkspaceCursor, WorkspaceSnapshot, WorkspaceState,
     };
 
     struct FakeDriver {
@@ -265,6 +418,149 @@ mod tests {
         snapshot: WorkspaceSnapshot,
         outcomes: VecDeque<Result<DispatchOutcome, DriverError>>,
         actions: Vec<WorkspaceAction>,
+    }
+
+    struct QueuedDriver {
+        fallback_snapshot: WorkspaceSnapshot,
+        refreshes: VecDeque<Result<WorkspaceSnapshot, DriverError>>,
+        refresh_count: usize,
+        dispatches: VecDeque<Result<DispatchOutcome, DriverError>>,
+        actions: Vec<WorkspaceAction>,
+        selection_results: VecDeque<Result<(), DriverError>>,
+        selection_calls: Vec<Option<String>>,
+    }
+
+    impl QueuedDriver {
+        fn new(snapshot: WorkspaceSnapshot) -> Self {
+            Self {
+                fallback_snapshot: snapshot.clone(),
+                refreshes: [Ok(snapshot)].into_iter().collect(),
+                refresh_count: 0,
+                dispatches: VecDeque::new(),
+                actions: Vec::new(),
+                selection_results: VecDeque::new(),
+                selection_calls: Vec::new(),
+            }
+        }
+    }
+
+    impl WorkspaceDriver for QueuedDriver {
+        fn refresh(&mut self, _cursor: &WorkspaceCursor) -> Result<WorkspaceSnapshot, DriverError> {
+            self.refresh_count += 1;
+            self.refreshes
+                .pop_front()
+                .unwrap_or_else(|| Ok(self.fallback_snapshot.clone()))
+        }
+
+        fn dispatch(&mut self, action: WorkspaceAction) -> Result<DispatchOutcome, DriverError> {
+            self.actions.push(action);
+            self.dispatches
+                .pop_front()
+                .unwrap_or_else(|| Ok(DispatchOutcome::Accepted(ActionFeedback::info("accepted"))))
+        }
+
+        fn selection_changed(&mut self, task_id: Option<&str>) -> Result<(), DriverError> {
+            self.selection_calls.push(task_id.map(str::to_owned));
+            self.selection_results.pop_front().unwrap_or(Ok(()))
+        }
+    }
+
+    struct ScheduledEvents {
+        events: VecDeque<(Duration, Event)>,
+        timeouts: Arc<Mutex<Vec<Duration>>>,
+    }
+
+    impl ScheduledEvents {
+        fn new(events: impl IntoIterator<Item = (Duration, Event)>) -> Self {
+            Self {
+                events: events.into_iter().collect(),
+                timeouts: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    impl EventSource for ScheduledEvents {
+        fn poll(&mut self, timeout: Duration) -> io::Result<bool> {
+            self.timeouts
+                .lock()
+                .map_err(|_| io::Error::other("scheduled timeout log was poisoned"))?
+                .push(timeout);
+            let Some((remaining, _)) = self.events.front_mut() else {
+                return Ok(false);
+            };
+            let elapsed = timeout.min(*remaining);
+            if !elapsed.is_zero() {
+                std::thread::sleep(elapsed);
+                *remaining = remaining.saturating_sub(elapsed);
+            }
+            Ok(remaining.is_zero())
+        }
+
+        fn read(&mut self) -> io::Result<Event> {
+            self.events
+                .pop_front()
+                .map(|(_, event)| event)
+                .ok_or_else(|| io::Error::other("scheduled events exhausted"))
+        }
+    }
+
+    struct CountingBackend {
+        inner: TestBackend,
+        frames: Arc<Mutex<usize>>,
+    }
+
+    impl CountingBackend {
+        fn new(width: u16, height: u16, frames: Arc<Mutex<usize>>) -> Self {
+            Self {
+                inner: TestBackend::new(width, height),
+                frames,
+            }
+        }
+    }
+
+    impl Backend for CountingBackend {
+        fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
+        where
+            I: Iterator<Item = (u16, u16, &'a Cell)>,
+        {
+            self.inner.draw(content)
+        }
+
+        fn hide_cursor(&mut self) -> io::Result<()> {
+            self.inner.hide_cursor()
+        }
+
+        fn show_cursor(&mut self) -> io::Result<()> {
+            self.inner.show_cursor()
+        }
+
+        fn get_cursor_position(&mut self) -> io::Result<Position> {
+            self.inner.get_cursor_position()
+        }
+
+        fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> io::Result<()> {
+            self.inner.set_cursor_position(position)
+        }
+
+        fn clear(&mut self) -> io::Result<()> {
+            self.inner.clear()
+        }
+
+        fn size(&self) -> io::Result<Size> {
+            self.inner.size()
+        }
+
+        fn window_size(&mut self) -> io::Result<WindowSize> {
+            self.inner.window_size()
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            *self
+                .frames
+                .lock()
+                .map_err(|_| io::Error::other("frame counter was poisoned"))? += 1;
+            self.inner.flush()
+        }
     }
 
     impl WorkspaceDriver for ScriptedDispatchDriver {
@@ -311,6 +607,10 @@ mod tests {
         Event::Key(KeyEvent::new(code, modifiers))
     }
 
+    fn key_with_kind(code: KeyCode, modifiers: KeyModifiers, kind: KeyEventKind) -> Event {
+        Event::Key(KeyEvent::new_with_kind(code, modifiers, kind))
+    }
+
     fn rendered(terminal: &Terminal<TestBackend>) -> String {
         terminal
             .backend()
@@ -337,6 +637,27 @@ mod tests {
                 .collect(),
             ..valid_snapshot()
         }
+    }
+
+    fn approval_snapshot() -> WorkspaceSnapshot {
+        let mut snapshot = snapshot_with_two_tasks();
+        snapshot.plan_approval = Some(PlanApprovalCard {
+            revision_id: "revision-01".to_owned(),
+            proposal_hash: "a".repeat(64),
+            objective: "review exact plan authority ".repeat(30),
+            nodes: vec![PlanNodeSummary {
+                key: "node-01".to_owned(),
+                title: "Runtime safety".to_owned(),
+                objective: "Fail closed before input".to_owned(),
+                provider: "fake".to_owned(),
+                profile: "test".to_owned(),
+                parallel_safety: "isolated".to_owned(),
+                ..PlanNodeSummary::default()
+            }],
+            proposed_parallelism: 1,
+            ..PlanApprovalCard::default()
+        });
+        snapshot
     }
 
     fn submit_then_quit_events() -> ScriptedEvents {
@@ -463,6 +784,205 @@ mod tests {
     }
 
     #[test]
+    fn refresh_transport_or_validation_uncertainty_blocks_a_queued_submit_then_recovers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let invalid = {
+            let mut snapshot = valid_snapshot();
+            snapshot.repository.clear();
+            snapshot
+        };
+        for failed_refresh in [
+            Err(DriverError::new("refresh transport unavailable")),
+            Ok(invalid),
+        ] {
+            let online = valid_snapshot();
+            let mut driver = QueuedDriver::new(online.clone());
+            driver.refreshes = [
+                Ok(online.clone()),
+                failed_refresh,
+                Ok(online.clone()),
+                Ok(online.clone()),
+            ]
+            .into_iter()
+            .collect();
+            driver
+                .dispatches
+                .push_back(Ok(DispatchOutcome::Accepted(ActionFeedback::info(
+                    "accepted after recovery",
+                ))));
+            let mut state = WorkspaceState::default();
+            state.set_composer("must not submit from stale online state");
+            let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+            let mut events = ScheduledEvents::new([
+                (
+                    Duration::from_millis(205),
+                    key(KeyCode::Enter, KeyModifiers::NONE),
+                ),
+                (
+                    Duration::from_millis(205),
+                    key(KeyCode::Enter, KeyModifiers::NONE),
+                ),
+                (Duration::ZERO, key(KeyCode::Tab, KeyModifiers::NONE)),
+                (Duration::ZERO, key(KeyCode::Char('q'), KeyModifiers::NONE)),
+            ]);
+
+            assert_eq!(
+                run_loop_with_state(&mut driver, &mut terminal, &mut events, &mut state)?,
+                WorkspaceExit::Quit
+            );
+            assert_eq!(driver.actions.len(), 1);
+            assert_eq!(state.composer(), "");
+            assert!(!rendered(&terminal).contains("READ ONLY"));
+            assert!(rendered(&terminal).contains("accepted after recovery"));
+            let timeouts = events
+                .timeouts
+                .lock()
+                .map_err(|_| io::Error::other("scheduled timeout log was poisoned"))?;
+            assert!(
+                timeouts
+                    .iter()
+                    .all(|timeout| *timeout <= INPUT_POLL_INTERVAL)
+            );
+            assert!(
+                timeouts
+                    .iter()
+                    .any(|timeout| *timeout < INPUT_POLL_INTERVAL)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn degradation_reconciliation_closes_plan_and_cancel_authority()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for command in ["/approve", "/cancel"] {
+            let online = approval_snapshot();
+            let mut driver = QueuedDriver::new(online.clone());
+            driver.refreshes = [
+                Ok(online),
+                Err(DriverError::new(
+                    "refresh failed while confirmation was open",
+                )),
+            ]
+            .into_iter()
+            .collect();
+            let mut state = WorkspaceState::default();
+            state.select_task(Some("task-a".to_owned()));
+            state.set_composer(command);
+            let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+            let mut events = ScheduledEvents::new([
+                (Duration::ZERO, key(KeyCode::Enter, KeyModifiers::NONE)),
+                (
+                    Duration::from_millis(205),
+                    key(KeyCode::Char('y'), KeyModifiers::NONE),
+                ),
+                (
+                    Duration::ZERO,
+                    key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                ),
+                (
+                    Duration::ZERO,
+                    key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                ),
+            ]);
+
+            assert_eq!(
+                run_loop_with_state(&mut driver, &mut terminal, &mut events, &mut state)?,
+                WorkspaceExit::Quit
+            );
+            assert!(driver.actions.is_empty());
+            assert_eq!(state.overlay(), None);
+            assert!(rendered(&terminal).contains("READ ONLY"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_dispatch_stays_online_and_can_be_retried_immediately()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let online = valid_snapshot();
+        let mut driver = QueuedDriver::new(online.clone());
+        driver.refreshes = [Ok(online.clone()), Ok(online)].into_iter().collect();
+        driver.dispatches = [
+            Ok(DispatchOutcome::Rejected(ActionFeedback::warning(
+                "policy rejected",
+            ))),
+            Ok(DispatchOutcome::Accepted(ActionFeedback::info(
+                "accepted on retry",
+            ))),
+        ]
+        .into_iter()
+        .collect();
+        let mut state = WorkspaceState::default();
+        state.set_composer("retry this exact draft");
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScriptedEvents {
+            events: [
+                key(KeyCode::Enter, KeyModifiers::NONE),
+                key(KeyCode::Enter, KeyModifiers::NONE),
+                key(KeyCode::Tab, KeyModifiers::NONE),
+                key(KeyCode::Char('q'), KeyModifiers::NONE),
+            ]
+            .into_iter()
+            .collect(),
+            initial_delay: None,
+        };
+
+        run_loop_with_state(&mut driver, &mut terminal, &mut events, &mut state)?;
+        assert_eq!(driver.actions.len(), 2);
+        assert_eq!(state.composer(), "");
+        assert!(!rendered(&terminal).contains("READ ONLY"));
+        Ok(())
+    }
+
+    #[test]
+    fn post_accept_refresh_transport_or_validation_failure_degrades_before_another_submit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let invalid = {
+            let mut snapshot = valid_snapshot();
+            snapshot.session_id.clear();
+            snapshot
+        };
+        for failed_refresh in [
+            Err(DriverError::new("post-accept refresh transport failed")),
+            Ok(invalid),
+        ] {
+            let online = valid_snapshot();
+            let mut driver = QueuedDriver::new(online.clone());
+            driver.refreshes = [Ok(online), failed_refresh].into_iter().collect();
+            driver
+                .dispatches
+                .push_back(Ok(DispatchOutcome::Accepted(ActionFeedback::info(
+                    "durably accepted",
+                ))));
+            let mut state = WorkspaceState::default();
+            state.set_composer("first");
+            let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+            let mut events = ScriptedEvents {
+                events: [
+                    key(KeyCode::Enter, KeyModifiers::NONE),
+                    key(KeyCode::Char('n'), KeyModifiers::NONE),
+                    key(KeyCode::Char('e'), KeyModifiers::NONE),
+                    key(KeyCode::Char('x'), KeyModifiers::NONE),
+                    key(KeyCode::Char('t'), KeyModifiers::NONE),
+                    key(KeyCode::Enter, KeyModifiers::NONE),
+                    key(KeyCode::Tab, KeyModifiers::NONE),
+                    key(KeyCode::Char('q'), KeyModifiers::NONE),
+                ]
+                .into_iter()
+                .collect(),
+                initial_delay: None,
+            };
+
+            run_loop_with_state(&mut driver, &mut terminal, &mut events, &mut state)?;
+            assert_eq!(driver.actions.len(), 1);
+            assert_eq!(state.composer(), "next");
+            assert!(rendered(&terminal).contains("READ ONLY"));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn read_only_snapshot_suppresses_message_dispatch() -> Result<(), Box<dyn std::error::Error>> {
         let mut snapshot = valid_snapshot();
         snapshot.read_only_reason = Some("daemon offline".to_owned());
@@ -519,7 +1039,254 @@ mod tests {
         run_loop_with_state(&mut driver, &mut terminal, &mut events, &mut state)?;
         assert!(driver.actions.is_empty());
         assert_eq!(state.composer(), "draft survives");
-        assert!(rendered(&terminal).contains("scripted dispatch failure"));
+        let output = rendered(&terminal);
+        assert!(output.contains("[ERROR]"), "{output}");
+        assert!(rendered(&terminal).contains("READ ONLY"));
+        Ok(())
+    }
+
+    #[test]
+    fn dispatch_error_blocks_a_second_queued_submit() -> Result<(), Box<dyn std::error::Error>> {
+        let mut driver = FakeDriver {
+            snapshot: valid_snapshot(),
+            refreshes: 0,
+            actions: Vec::new(),
+            fail_dispatch: true,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut state = WorkspaceState::default();
+        state.set_composer("draft survives");
+        let mut events = ScriptedEvents {
+            events: [
+                key(KeyCode::Enter, KeyModifiers::NONE),
+                key(KeyCode::Enter, KeyModifiers::NONE),
+                key(KeyCode::Tab, KeyModifiers::NONE),
+                key(KeyCode::Char('q'), KeyModifiers::NONE),
+            ]
+            .into_iter()
+            .collect(),
+            initial_delay: None,
+        };
+
+        run_loop_with_state(&mut driver, &mut terminal, &mut events, &mut state)?;
+        assert!(driver.actions.is_empty());
+        assert_eq!(state.composer(), "draft survives");
+        assert!(rendered(&terminal).contains("READ ONLY"));
+        Ok(())
+    }
+
+    #[test]
+    fn selection_persistence_error_restores_exact_selection_and_target_then_degrades()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let snapshot = snapshot_with_two_tasks();
+        let mut driver = QueuedDriver::new(snapshot.clone());
+        driver
+            .selection_results
+            .push_back(Err(DriverError::new("selection persistence failed")));
+        let mut state = WorkspaceState::default();
+        state.handle_key(
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+            &snapshot,
+            Rect::new(0, 0, 110, 30),
+        );
+        state.handle_key(
+            KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
+            &snapshot,
+            Rect::new(0, 0, 110, 30),
+        );
+        state.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &snapshot,
+            Rect::new(0, 0, 110, 30),
+        );
+        assert_eq!(
+            state.composer_target(),
+            &ComposerTarget::Task("task-b".to_owned())
+        );
+        state.select_task(Some("task-a".to_owned()));
+        state.reconcile_snapshot(&snapshot);
+        state.set_focus(FocusPane::Tasks);
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScriptedEvents {
+            events: [
+                key(KeyCode::Down, KeyModifiers::NONE),
+                key(KeyCode::Char('q'), KeyModifiers::NONE),
+            ]
+            .into_iter()
+            .collect(),
+            initial_delay: None,
+        };
+
+        run_loop_with_state(&mut driver, &mut terminal, &mut events, &mut state)?;
+        assert_eq!(driver.selection_calls, vec![Some("task-b".to_owned())]);
+        assert_eq!(state.selected_task(), Some("task-a"));
+        assert_eq!(
+            state.composer_target(),
+            &ComposerTarget::Task("task-b".to_owned())
+        );
+        assert!(rendered(&terminal).contains("[ERROR]"));
+        assert!(rendered(&terminal).contains("READ ONLY"));
+        Ok(())
+    }
+
+    #[test]
+    fn locally_read_only_navigation_never_persists_selection()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut snapshot = snapshot_with_two_tasks();
+        snapshot.daemon = DaemonConnectivity::Offline;
+        snapshot.read_only_reason = Some("local projection is read-only".to_owned());
+        let mut driver = QueuedDriver::new(snapshot.clone());
+        let mut state = WorkspaceState::default();
+        state.select_task(Some("task-a".to_owned()));
+        state.reconcile_snapshot(&snapshot);
+        state.set_focus(FocusPane::Tasks);
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScriptedEvents {
+            events: [
+                key(KeyCode::Down, KeyModifiers::NONE),
+                key(KeyCode::Char('q'), KeyModifiers::NONE),
+            ]
+            .into_iter()
+            .collect(),
+            initial_delay: None,
+        };
+
+        run_loop_with_state(&mut driver, &mut terminal, &mut events, &mut state)?;
+        assert_eq!(state.selected_task(), Some("task-b"));
+        assert!(driver.selection_calls.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn paste_event_uses_the_editor_path_and_never_submits() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut driver = QueuedDriver::new(valid_snapshot());
+        let mut state = WorkspaceState::default();
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScriptedEvents {
+            events: [
+                Event::Paste("hello\nworld".to_owned()),
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            ]
+            .into_iter()
+            .collect(),
+            initial_delay: None,
+        };
+
+        run_loop_with_state(&mut driver, &mut terminal, &mut events, &mut state)?;
+        assert_eq!(state.composer(), "hello world");
+        assert!(driver.actions.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn resize_events_reconcile_the_review_latch_across_a_b_a()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let snapshot = approval_snapshot();
+        let mut driver = QueuedDriver::new(snapshot.clone());
+        let mut state = WorkspaceState::default();
+        state.set_composer("/approve");
+        state.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &snapshot,
+            Rect::new(0, 0, 110, 30),
+        );
+        state.handle_key(
+            KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
+            &snapshot,
+            Rect::new(0, 0, 110, 30),
+        );
+        assert!(state.confirmation_ready(&snapshot, Rect::new(0, 0, 110, 30)));
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScriptedEvents {
+            events: [
+                Event::Resize(60, 20),
+                Event::Resize(110, 30),
+                key(KeyCode::Char('y'), KeyModifiers::NONE),
+                key(KeyCode::Esc, KeyModifiers::NONE),
+                key(KeyCode::Tab, KeyModifiers::NONE),
+                key(KeyCode::Char('q'), KeyModifiers::NONE),
+            ]
+            .into_iter()
+            .collect(),
+            initial_delay: None,
+        };
+
+        run_loop_with_state(&mut driver, &mut terminal, &mut events, &mut state)?;
+        assert!(driver.actions.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn identical_refreshes_do_not_draw_but_a_changed_snapshot_draws_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let initial = valid_snapshot();
+        let mut changed = initial.clone();
+        changed.session_title = "changed title".to_owned();
+        let mut driver = QueuedDriver::new(initial.clone());
+        driver.fallback_snapshot = changed.clone();
+        driver.refreshes = [
+            Ok(initial.clone()),
+            Ok(initial.clone()),
+            Ok(initial),
+            Ok(changed.clone()),
+            Ok(changed),
+        ]
+        .into_iter()
+        .collect();
+        let frames = Arc::new(Mutex::new(0));
+        let mut terminal = Terminal::new(CountingBackend::new(110, 30, Arc::clone(&frames)))?;
+        let mut events = ScheduledEvents::new([
+            (Duration::from_millis(810), Event::FocusGained),
+            (
+                Duration::ZERO,
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            ),
+        ]);
+
+        assert_eq!(
+            run_loop(&mut driver, &mut terminal, &mut events)?,
+            WorkspaceExit::Quit
+        );
+        assert!(driver.refresh_count >= 5);
+        assert_eq!(
+            *frames
+                .lock()
+                .map_err(|_| io::Error::other("frame counter was poisoned"))?,
+            2
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ignored_events_do_not_schedule_draws() -> Result<(), Box<dyn std::error::Error>> {
+        let mut driver = QueuedDriver::new(valid_snapshot());
+        let frames = Arc::new(Mutex::new(0));
+        let mut terminal = Terminal::new(CountingBackend::new(110, 30, Arc::clone(&frames)))?;
+        let mut state = WorkspaceState::default();
+        state.set_focus(FocusPane::Tasks);
+        let mut events = ScriptedEvents {
+            events: [
+                key_with_kind(KeyCode::F(1), KeyModifiers::NONE, KeyEventKind::Release),
+                key_with_kind(KeyCode::Tab, KeyModifiers::NONE, KeyEventKind::Repeat),
+                Event::Paste("ignored outside editor".to_owned()),
+                Event::FocusGained,
+                key(KeyCode::Char('q'), KeyModifiers::NONE),
+            ]
+            .into_iter()
+            .collect(),
+            initial_delay: None,
+        };
+
+        run_loop_with_state(&mut driver, &mut terminal, &mut events, &mut state)?;
+        assert_eq!(
+            *frames
+                .lock()
+                .map_err(|_| io::Error::other("frame counter was poisoned"))?,
+            1
+        );
+        assert_eq!(state.focus(), FocusPane::Tasks);
         Ok(())
     }
 

@@ -251,6 +251,15 @@ pub struct WorkspaceSnapshot {
 }
 
 impl WorkspaceSnapshot {
+    /// Conservatively disables local mutation authority while keeping the last
+    /// valid projection readable until a later authoritative refresh succeeds.
+    pub fn degrade_local(&mut self, reason: impl Into<String>) {
+        self.daemon = DaemonConnectivity::Offline;
+        self.read_only_reason = Some(reason.into());
+        self.plan_approval = None;
+        self.integration_approval = None;
+    }
+
     /// Validates presentation identity and cross-row references.
     ///
     /// # Errors
@@ -578,6 +587,33 @@ mod tests {
         snapshot = sample_snapshot();
         snapshot.messages[0].content.clear();
         assert!(snapshot.validate().is_err());
+    }
+
+    #[test]
+    fn local_degradation_keeps_readable_state_but_removes_mutation_authority() {
+        let mut snapshot = sample_snapshot();
+        snapshot.plan_approval = Some(super::PlanApprovalCard::default());
+        snapshot.integration_approval = Some(IntegrationApprovalCard::default());
+        snapshot.cursor = super::WorkspaceCursor {
+            message_ordinal: 42,
+            event_sequence: 17,
+        };
+        let inspector = snapshot.inspector.clone();
+        let cursor = snapshot.cursor.clone();
+
+        snapshot.degrade_local("refresh failed; controls are disabled until recovery");
+
+        assert_eq!(snapshot.daemon, DaemonConnectivity::Offline);
+        assert_eq!(
+            snapshot.read_only_reason.as_deref(),
+            Some("refresh failed; controls are disabled until recovery")
+        );
+        assert!(snapshot.plan_approval.is_none());
+        assert!(snapshot.integration_approval.is_none());
+        assert_eq!(snapshot.tasks.len(), 1);
+        assert_eq!(snapshot.messages.len(), 1);
+        assert_eq!(snapshot.inspector, inspector);
+        assert_eq!(snapshot.cursor, cursor);
     }
 
     #[test]

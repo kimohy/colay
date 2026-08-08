@@ -82,7 +82,7 @@ pub struct PreparedAction {
     pub clear_composer_on_success: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkspaceState {
     focus: FocusPane,
     primary_view: PrimaryView,
@@ -94,6 +94,13 @@ pub struct WorkspaceState {
     conversation_scroll: usize,
     feedback: Option<ActionFeedback>,
     quit_armed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SelectionCheckpoint {
+    task_id: Option<String>,
+    task_index: Option<usize>,
+    composer_target: ComposerTarget,
 }
 
 impl Default for WorkspaceState {
@@ -143,6 +150,21 @@ impl WorkspaceState {
     }
 
     #[must_use]
+    pub(crate) fn selection_checkpoint(&self) -> SelectionCheckpoint {
+        SelectionCheckpoint {
+            task_id: self.selected_task.clone(),
+            task_index: self.selected_task_index,
+            composer_target: self.composer_target.clone(),
+        }
+    }
+
+    pub(crate) fn restore_selection(&mut self, checkpoint: SelectionCheckpoint) {
+        self.selected_task = checkpoint.task_id;
+        self.selected_task_index = checkpoint.task_index;
+        self.composer_target = checkpoint.composer_target;
+    }
+
+    #[must_use]
     pub const fn composer_target(&self) -> &ComposerTarget {
         &self.composer_target
     }
@@ -183,6 +205,15 @@ impl WorkspaceState {
 
     pub fn set_feedback(&mut self, feedback: ActionFeedback) {
         self.feedback = Some(feedback);
+    }
+
+    pub(crate) fn clear_feedback_if(&mut self, feedback: &ActionFeedback) -> bool {
+        if self.feedback.as_ref() == Some(feedback) {
+            self.feedback = None;
+            true
+        } else {
+            false
+        }
     }
 
     #[must_use]
@@ -248,6 +279,7 @@ impl WorkspaceState {
     }
 
     pub fn reconcile_snapshot(&mut self, snapshot: &WorkspaceSnapshot) {
+        self.close_confirmation_for_read_only(snapshot);
         if let Some(Overlay::ApprovalConfirmation {
             revision_id,
             proposal_hash,
@@ -366,6 +398,9 @@ impl WorkspaceState {
         snapshot: &WorkspaceSnapshot,
         area: Rect,
     ) -> UiEffect {
+        if !self.accepts_key_event(key) {
+            return UiEffect::None;
+        }
         let is_ctrl_c = key.modifiers.contains(KeyModifiers::CONTROL)
             && !key.modifiers.contains(KeyModifiers::ALT)
             && matches!(key.code, KeyCode::Char('c' | 'C'));
@@ -467,6 +502,29 @@ impl WorkspaceState {
         }
     }
 
+    fn close_confirmation_for_read_only(&mut self, snapshot: &WorkspaceSnapshot) {
+        if snapshot.read_only_reason.is_some()
+            && matches!(
+                self.overlay.as_ref(),
+                Some(
+                    Overlay::ApprovalConfirmation { .. }
+                        | Overlay::IntegrationApprovalConfirmation { .. }
+                        | Overlay::CancelConfirmation { .. }
+                )
+            )
+        {
+            self.overlay = None;
+        }
+    }
+
+    fn accepts_key_event(&self, key: KeyEvent) -> bool {
+        match key.kind {
+            KeyEventKind::Press => true,
+            KeyEventKind::Repeat => self.repeat_allowed(key),
+            KeyEventKind::Release => false,
+        }
+    }
+
     fn handle_too_small_cancel_close(
         &mut self,
         key: KeyEvent,
@@ -486,7 +544,6 @@ impl WorkspaceState {
     }
 
     pub fn handle_paste(&mut self, value: &str) -> UiEffect {
-        self.quit_armed = false;
         if self.focus != FocusPane::Composer
             || self
                 .overlay
@@ -495,6 +552,7 @@ impl WorkspaceState {
         {
             return UiEffect::None;
         }
+        self.quit_armed = false;
         match self.composer.insert_paste(value) {
             InsertOutcome::Changed => UiEffect::Redraw,
             InsertOutcome::Unchanged => UiEffect::None,
@@ -502,6 +560,54 @@ impl WorkspaceState {
                 "composer input was truncated at the {MAX_COMPOSER_BYTES}-byte limit"
             ))),
         }
+    }
+
+    fn repeat_allowed(&self, key: KeyEvent) -> bool {
+        let editor_is_active = self.focus == FocusPane::Composer
+            && self
+                .overlay
+                .as_ref()
+                .is_none_or(|overlay| *overlay == Overlay::CommandPalette);
+        if editor_is_active
+            && matches!(
+                key.code,
+                KeyCode::Backspace
+                    | KeyCode::Delete
+                    | KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Home
+                    | KeyCode::End
+                    | KeyCode::Char(_)
+            )
+        {
+            return true;
+        }
+        if !key.modifiers.is_empty() {
+            return false;
+        }
+        let list_or_scroll_navigation = matches!(
+            key.code,
+            KeyCode::Down
+                | KeyCode::Up
+                | KeyCode::PageDown
+                | KeyCode::PageUp
+                | KeyCode::Home
+                | KeyCode::End
+                | KeyCode::Char('j' | 'k')
+        );
+        if !list_or_scroll_navigation {
+            return false;
+        }
+        matches!(
+            self.overlay.as_ref(),
+            Some(
+                Overlay::TaskSwitcher { .. }
+                    | Overlay::TargetPicker { .. }
+                    | Overlay::ApprovalConfirmation { .. }
+                    | Overlay::IntegrationApprovalConfirmation { .. }
+            )
+        ) || (self.overlay.is_none()
+            && matches!(self.focus, FocusPane::Tasks | FocusPane::Conversation))
     }
 
     fn handle_composer_key(
@@ -1400,6 +1506,147 @@ mod tests {
         }
         assert_eq!(state.composer(), "/tmp/a?b q");
         assert_eq!(state.overlay(), None);
+    }
+
+    #[test]
+    fn repeat_is_limited_to_composer_editing_and_list_or_scroll_navigation() {
+        let snapshot = snapshot();
+        let repeat =
+            |code, modifiers| KeyEvent::new_with_kind(code, modifiers, KeyEventKind::Repeat);
+        let mut state = WorkspaceState::default();
+
+        assert_eq!(
+            state.handle_key(
+                repeat(KeyCode::Char('x'), KeyModifiers::NONE),
+                &snapshot,
+                area(110, 30),
+            ),
+            UiEffect::Redraw
+        );
+        assert_eq!(state.composer(), "x");
+        assert_eq!(
+            state.handle_key(
+                repeat(KeyCode::Backspace, KeyModifiers::NONE),
+                &snapshot,
+                area(110, 30),
+            ),
+            UiEffect::Redraw
+        );
+        assert_eq!(state.composer(), "");
+
+        state.set_focus(FocusPane::Tasks);
+        state.select_task(Some("task-01".to_owned()));
+        state.reconcile_snapshot(&snapshot);
+        for event in [
+            repeat(KeyCode::F(1), KeyModifiers::NONE),
+            repeat(KeyCode::Tab, KeyModifiers::NONE),
+            repeat(KeyCode::Esc, KeyModifiers::NONE),
+            repeat(KeyCode::Char('q'), KeyModifiers::NONE),
+            repeat(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            repeat(KeyCode::Char('p'), KeyModifiers::CONTROL),
+        ] {
+            assert_eq!(
+                state.handle_key(event, &snapshot, area(110, 30)),
+                UiEffect::None
+            );
+        }
+        assert_eq!(state.focus(), FocusPane::Tasks);
+        assert_eq!(state.overlay(), None);
+
+        assert_eq!(
+            state.handle_key(
+                repeat(KeyCode::Down, KeyModifiers::NONE),
+                &snapshot,
+                area(110, 30),
+            ),
+            UiEffect::Redraw
+        );
+        assert_eq!(state.selected_task(), Some("task-02"));
+
+        state.set_composer("/admin");
+        state.set_focus(FocusPane::Composer);
+        assert_eq!(
+            state.handle_key(
+                repeat(KeyCode::Enter, KeyModifiers::NONE),
+                &snapshot,
+                area(110, 30),
+            ),
+            UiEffect::None
+        );
+        assert_eq!(state.composer(), "/admin");
+    }
+
+    #[test]
+    fn repeat_cannot_commit_or_close_picker_and_cancel_overlays() {
+        let snapshot = snapshot();
+        let repeat = |code| KeyEvent::new_with_kind(code, KeyModifiers::NONE, KeyEventKind::Repeat);
+        let mut state = WorkspaceState::default();
+
+        assert_eq!(
+            state.handle_key(
+                KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+                &snapshot,
+                area(110, 30),
+            ),
+            UiEffect::Redraw
+        );
+        let target_before = state.composer_target().clone();
+        for code in [
+            KeyCode::Char('a'),
+            KeyCode::Char('1'),
+            KeyCode::Enter,
+            KeyCode::Esc,
+        ] {
+            assert_eq!(
+                state.handle_key(repeat(code), &snapshot, area(110, 30)),
+                UiEffect::None
+            );
+        }
+        assert!(matches!(
+            state.overlay(),
+            Some(Overlay::TargetPicker { .. })
+        ));
+        assert_eq!(state.composer_target(), &target_before);
+
+        state.handle_key(key(KeyCode::Esc), &snapshot, area(110, 30));
+        state.select_task(Some("task-02".to_owned()));
+        state.set_composer("/cancel");
+        state.handle_key(key(KeyCode::Enter), &snapshot, area(110, 30));
+        assert_eq!(
+            state.handle_key(repeat(KeyCode::Char('n')), &snapshot, area(110, 30)),
+            UiEffect::None
+        );
+        assert!(matches!(
+            state.overlay(),
+            Some(Overlay::CancelConfirmation { .. })
+        ));
+    }
+
+    #[test]
+    fn non_editor_paste_is_a_true_no_op_and_keeps_quit_confirmation_armed() {
+        let snapshot = snapshot();
+        let mut state = WorkspaceState::default();
+        state.set_composer("unsent draft");
+        assert!(matches!(
+            state.handle_key(
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &snapshot,
+                area(110, 30),
+            ),
+            UiEffect::Feedback(_)
+        ));
+        state.set_focus(FocusPane::Tasks);
+
+        assert_eq!(state.handle_paste("must not edit"), UiEffect::None);
+        assert_eq!(state.composer(), "unsent draft");
+        assert_eq!(
+            state.handle_key(
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &snapshot,
+                area(110, 30),
+            ),
+            expected_dispatch(WorkspaceAction::Quit)
+        );
     }
 
     #[test]
