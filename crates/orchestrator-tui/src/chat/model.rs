@@ -608,8 +608,8 @@ mod tests {
         WorkspaceSnapshot,
     };
 
-    const HOSTILE_DISPLAY: &str = "\u{d55c}\u{ae00}\u{1f642}\u{1b}]52;c;secret\u{7}\u{9b}[31m\u{202e}\u{202d}\u{2066}\u{2067}\u{2068}\u{2069}\u{2028}\u{2029}\u{200b}\u{2060}\u{feff}\u{e0001}";
-    const ESCAPED_DISPLAY: &str = "\u{d55c}\u{ae00}\u{1f642}[U+001B]]52;c;secret[U+0007][U+009B][31m[U+202E][U+202D][U+2066][U+2067][U+2068][U+2069][U+2028][U+2029][U+200B][U+2060][U+FEFF][U+E0001]";
+    const HOSTILE_DISPLAY: &str = "\u{d55c}\u{ae00}\u{1f642}\u{1b}]52;c;secret\u{7}\u{9b}[31m\u{202e}\u{202d}\u{2066}\u{2067}\u{2068}\u{2069}\u{206a}\u{206b}\u{206c}\u{206d}\u{206e}\u{206f}\u{2028}\u{2029}\u{200b}\u{2060}\u{feff}\u{e0001}";
+    const ESCAPED_DISPLAY: &str = "\u{d55c}\u{ae00}\u{1f642}[U+001B]]52;c;secret[U+0007][U+009B][31m[U+202E][U+202D][U+2066][U+2067][U+2068][U+2069][U+206A][U+206B][U+206C][U+206D][U+206E][U+206F][U+2028][U+2029][U+200B][U+2060][U+FEFF][U+E0001]";
 
     fn task(task_id: &str) -> TaskSummary {
         TaskSummary {
@@ -1066,6 +1066,14 @@ mod tests {
         let mut snapshot = complete_snapshot("safe");
         required(snapshot.inspector.as_mut(), "inspector")?.task_id = unsafe_value.to_owned();
         assert_unsafe_identity(&snapshot, "inspector task ID");
+
+        for character in [
+            '\u{206a}', '\u{206b}', '\u{206c}', '\u{206d}', '\u{206e}', '\u{206f}',
+        ] {
+            let mut snapshot = complete_snapshot("safe");
+            snapshot.session_id = format!("session-{character}");
+            assert_unsafe_identity(&snapshot, "session ID");
+        }
         Ok(())
     }
 

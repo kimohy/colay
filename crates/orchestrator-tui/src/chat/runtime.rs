@@ -4,11 +4,12 @@ use crossterm::event::{self, Event, KeyEventKind};
 use ratatui::{Terminal, backend::Backend, backend::CrosstermBackend, layout::Rect};
 use thiserror::Error;
 
+use super::render::render_workspace;
 use crate::chat::{
     ActionFeedback, AdministrationIntent, DispatchOutcome, PreparedAction, UiEffect,
     WorkspaceAction, WorkspaceCursor, WorkspaceModelError, WorkspaceSnapshot, WorkspaceState,
-    render_workspace,
 };
+use crate::terminal_text::escape_terminal_text;
 use crate::{CrosstermTerminalControl, TerminalGuard, TuiError, finish_with_terminal_restore};
 
 const INPUT_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -139,7 +140,7 @@ where
 {
     let source_snapshot = driver
         .refresh(&WorkspaceCursor::default())
-        .map_err(|error| TuiError::Driver(error.to_string()))?;
+        .map_err(|error| TuiError::Driver(escape_terminal_text(&error.to_string())))?;
     let mut snapshot = presentation_workspace_snapshot(&source_snapshot)
         .map_err(|error| TuiError::InvalidControlInput(error.to_string()))?;
     state.reconcile_snapshot(&snapshot);
@@ -224,11 +225,7 @@ fn apply_local_effect(effect: UiEffect, state: &mut WorkspaceState) -> bool {
     match effect {
         UiEffect::None => false,
         UiEffect::Redraw => true,
-        UiEffect::Feedback(feedback) => {
-            let changed = state.feedback() != Some(&feedback);
-            state.set_feedback(feedback);
-            changed
-        }
+        UiEffect::Feedback(feedback) => state.set_feedback(feedback),
         UiEffect::Dispatch(_) => {
             debug_assert!(false, "paste handling must never dispatch");
             false
@@ -247,11 +244,7 @@ fn apply_runtime_effect<D: WorkspaceDriver>(
     match effect {
         UiEffect::None => RuntimeEffect::Continue(false),
         UiEffect::Redraw => RuntimeEffect::Continue(true),
-        UiEffect::Feedback(feedback) => {
-            let changed = state.feedback() != Some(&feedback);
-            state.set_feedback(feedback);
-            RuntimeEffect::Continue(changed)
-        }
+        UiEffect::Feedback(feedback) => RuntimeEffect::Continue(state.set_feedback(feedback)),
         UiEffect::Dispatch(PreparedAction {
             action: WorkspaceAction::Quit,
             ..
@@ -275,9 +268,7 @@ fn apply_runtime_effect<D: WorkspaceDriver>(
                 RuntimeEffect::Continue(true)
             }
             Ok(DispatchOutcome::Rejected(feedback)) => {
-                let changed = state.feedback() != Some(&feedback);
-                state.set_feedback(feedback);
-                RuntimeEffect::Continue(changed)
+                RuntimeEffect::Continue(state.set_feedback(feedback))
             }
             Err(error) => RuntimeEffect::Continue(latch_mutation_uncertainty(
                 snapshot,
@@ -438,21 +429,25 @@ mod tests {
 
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
     use ratatui::{
-        Terminal,
-        backend::{Backend, TestBackend, WindowSize},
+        Terminal, TerminalOptions, Viewport,
+        backend::{Backend, CrosstermBackend, TestBackend, WindowSize},
         buffer::Cell,
         layout::{Position, Rect, Size},
     };
 
     use super::{
         DriverError, EventSource, INPUT_POLL_INTERVAL, LocalDegradation, WorkspaceDriver,
-        WorkspaceExit, run_loop, run_loop_with_state,
+        WorkspaceExit, apply_local_effect, run_loop, run_loop_with_state,
     };
     use crate::chat::{
         ActionFeedback, AdministrationIntent, ComposerTarget, DaemonConnectivity, DispatchOutcome,
-        FocusPane, PlanApprovalCard, PlanNodeSummary, TaskPrimaryControl, TaskSummary,
-        TimelineEntry, WorkspaceAction, WorkspaceCursor, WorkspaceSnapshot, WorkspaceState,
+        FeedbackLevel, FocusPane, PlanApprovalCard, PlanNodeSummary, TaskPrimaryControl,
+        TaskSummary, TimelineEntry, UiEffect, WorkspaceAction, WorkspaceCursor, WorkspaceSnapshot,
+        WorkspaceState,
     };
+
+    const HOSTILE_DRIVER_TEXT: &str = "driver \u{1b}]52;c;secret\u{7}\u{9b}\u{202e}\u{2066}\u{206a}\u{206b}\u{206c}\u{206d}\u{206e}\u{206f}";
+    const ESCAPED_DRIVER_TEXT: &str = "driver [U+001B]]52;c;secret[U+0007][U+009B][U+202E][U+2066][U+206A][U+206B][U+206C][U+206D][U+206E][U+206F]";
 
     struct FakeDriver {
         snapshot: WorkspaceSnapshot,
@@ -672,7 +667,7 @@ mod tests {
     }
 
     fn hostile_display_snapshot() -> WorkspaceSnapshot {
-        let hostile = "\u{d55c}\u{ae00}\u{1f642}\u{1b}]52;c;secret\u{7}\u{9b}[31m\u{202e}\u{202d}\u{2066}\u{2067}\u{2068}\u{2069}";
+        let hostile = "\u{d55c}\u{ae00}\u{1f642}\u{1b}]52;c;secret\u{7}\u{9b}[31m\u{202e}\u{202d}\u{2066}\u{2067}\u{2068}\u{2069}\u{206a}\u{206b}\u{206c}\u{206d}\u{206e}\u{206f}";
         WorkspaceSnapshot {
             repository: hostile.to_owned(),
             session_title: hostile.to_owned(),
@@ -758,6 +753,115 @@ mod tests {
             .collect(),
             initial_delay: None,
         }
+    }
+
+    fn run_raw_feedback_dispatch<B: Backend>(
+        terminal: &mut Terminal<B>,
+        outcome: DispatchOutcome,
+    ) -> Result<WorkspaceState, Box<dyn std::error::Error>> {
+        let mut driver = ScriptedDispatchDriver {
+            snapshot: valid_snapshot(),
+            outcomes: [Ok(outcome)].into_iter().collect(),
+            actions: Vec::new(),
+        };
+        let mut state = WorkspaceState::default();
+        state.set_composer("submit raw feedback");
+
+        assert_eq!(
+            run_loop_with_state(
+                &mut driver,
+                terminal,
+                &mut submit_then_quit_events(),
+                &mut state,
+            )?,
+            WorkspaceExit::Quit
+        );
+        assert_eq!(driver.actions.len(), 1);
+        Ok(state)
+    }
+
+    #[test]
+    fn feedback_dirty_comparison_uses_the_sanitized_representation() {
+        let mut state = WorkspaceState::default();
+        state.set_feedback(ActionFeedback::error(HOSTILE_DRIVER_TEXT));
+
+        assert!(!apply_local_effect(
+            UiEffect::Feedback(ActionFeedback {
+                level: FeedbackLevel::Error,
+                message: HOSTILE_DRIVER_TEXT.to_owned(),
+            }),
+            &mut state,
+        ));
+        assert_eq!(
+            state.feedback().map(|feedback| feedback.message.as_str()),
+            Some(ESCAPED_DRIVER_TEXT)
+        );
+    }
+
+    #[test]
+    fn raw_accepted_and_rejected_feedback_never_reaches_test_or_crossterm_backends()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for outcome in [
+            DispatchOutcome::Accepted(ActionFeedback {
+                level: FeedbackLevel::Info,
+                message: HOSTILE_DRIVER_TEXT.to_owned(),
+            }),
+            DispatchOutcome::Rejected(ActionFeedback {
+                level: FeedbackLevel::Error,
+                message: HOSTILE_DRIVER_TEXT.to_owned(),
+            }),
+        ] {
+            let mut terminal = Terminal::new(TestBackend::new(240, 50))?;
+            let state = run_raw_feedback_dispatch(&mut terminal, outcome.clone())?;
+            let output = rendered(&terminal);
+            assert!(output.contains(ESCAPED_DRIVER_TEXT), "{output}");
+            assert_eq!(
+                state.feedback().map(|feedback| feedback.message.as_str()),
+                Some(ESCAPED_DRIVER_TEXT)
+            );
+            assert!(!output.contains('\u{7}'));
+            assert!(!output.contains('\u{202e}'));
+
+            let mut backend_bytes = Vec::new();
+            {
+                let backend = CrosstermBackend::new(&mut backend_bytes);
+                let mut terminal = Terminal::with_options(
+                    backend,
+                    TerminalOptions {
+                        viewport: Viewport::Fixed(Rect::new(0, 0, 240, 50)),
+                    },
+                )?;
+                let state = run_raw_feedback_dispatch(&mut terminal, outcome)?;
+                assert_eq!(
+                    state.feedback().map(|feedback| feedback.message.as_str()),
+                    Some(ESCAPED_DRIVER_TEXT)
+                );
+            }
+            let backend_text = String::from_utf8_lossy(&backend_bytes);
+            assert!(
+                backend_text.contains("[U+0007][U+009B][U+202E][U+2066]"),
+                "{backend_text}"
+            );
+            assert!(
+                backend_text.contains("[U+206A][U+206B][U+206C][U+206D][U+206E][U+206F]"),
+                "{backend_text}"
+            );
+            assert!(!backend_bytes.windows(5).any(|window| window == b"\x1b]52;"));
+            assert!(!backend_bytes.contains(&b'\x07'));
+            for forbidden in [
+                '\u{9b}', '\u{202e}', '\u{2066}', '\u{206a}', '\u{206b}', '\u{206c}', '\u{206d}',
+                '\u{206e}', '\u{206f}',
+            ] {
+                let mut encoded = [0; 4];
+                let bytes = forbidden.encode_utf8(&mut encoded).as_bytes();
+                assert!(
+                    !backend_bytes
+                        .windows(bytes.len())
+                        .any(|window| window == bytes)
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -999,6 +1103,34 @@ mod tests {
 
         assert!(error.to_string().contains("unsafe terminal text"));
         assert!(!rendered(&terminal).contains('\u{202e}'));
+        Ok(())
+    }
+
+    #[test]
+    fn initial_refresh_error_is_escaped_before_tui_error_display() -> Result<(), io::Error> {
+        let mut driver = QueuedDriver::new(valid_snapshot());
+        driver.refreshes = [Err(DriverError::new(HOSTILE_DRIVER_TEXT))]
+            .into_iter()
+            .collect();
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScriptedEvents {
+            events: VecDeque::new(),
+            initial_delay: None,
+        };
+
+        let Err(error) = run_loop(&mut driver, &mut terminal, &mut events) else {
+            return Err(io::Error::other("initial refresh error was accepted"));
+        };
+        let displayed = error.to_string();
+        assert!(displayed.contains(ESCAPED_DRIVER_TEXT), "{displayed}");
+        assert!(!displayed.contains("\u{1b}]52;"));
+        assert!(!displayed.contains('\u{7}'));
+        for forbidden in [
+            '\u{9b}', '\u{202e}', '\u{2066}', '\u{206a}', '\u{206b}', '\u{206c}', '\u{206d}',
+            '\u{206e}', '\u{206f}',
+        ] {
+            assert!(!displayed.contains(forbidden));
+        }
         Ok(())
     }
 

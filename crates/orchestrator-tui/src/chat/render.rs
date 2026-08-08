@@ -23,7 +23,7 @@ const CONVERSATION_CAP_NOTICE: &str =
 const VISUAL_TAIL_NOTICE: &str = "earlier rendered rows are outside this visible tail";
 const DURABLE_HISTORY_NOTICE: &str = "older durable messages are outside this loaded window";
 
-pub fn render_workspace(
+pub(super) fn render_workspace(
     frame: &mut Frame<'_>,
     snapshot: &WorkspaceSnapshot,
     state: &WorkspaceState,
@@ -2707,20 +2707,28 @@ mod tests {
     #[test]
     fn sanitized_workspace_reaches_test_and_crossterm_backends_without_attacker_bytes()
     -> Result<(), Box<dyn std::error::Error>> {
-        let hostile = "\u{d55c}\u{ae00}\u{1f642}\u{1b}]52;c;secret\u{7}\u{9b}[31m\u{202e}\u{202d}\u{2066}\u{2067}\u{2068}\u{2069}";
-        let visible = "[U+001B]]52;c;secret[U+0007][U+009B][31m[U+202E][U+202D][U+2066][U+2067][U+2068][U+2069]";
+        let hostile = "\u{d55c}\u{ae00}\u{1f642}\u{1b}]52;c;secret\u{7}\u{9b}[31m\u{202e}\u{202d}\u{2066}\u{2067}\u{2068}\u{2069}\u{206a}\u{206b}\u{206c}\u{206d}\u{206e}\u{206f}";
+        let visible_prefix = "[U+001B]]52;c;secret[U+0007][U+009B][31m[U+202E][U+202D]";
+        let directional_tokens = [
+            "[U+2066]", "[U+2067]", "[U+2068]", "[U+2069]", "[U+206A]", "[U+206B]", "[U+206C]",
+            "[U+206D]", "[U+206E]", "[U+206F]",
+        ];
         let mut snapshot = snapshot();
         snapshot.messages[0].content = hostile.to_owned();
         snapshot.sanitize_terminal_text();
         let mut state = WorkspaceState::default();
         state.set_focus(FocusPane::Conversation);
 
-        let rendered = rendered_text(200, 50, &snapshot, &state)?;
-        assert!(rendered.contains(visible), "{rendered}");
+        let rendered = rendered_text(400, 50, &snapshot, &state)?;
+        assert!(rendered.contains(visible_prefix), "{rendered}");
+        for token in directional_tokens {
+            assert!(rendered.contains(token), "missing {token}: {rendered}");
+        }
         assert!(rendered.contains('\u{d55c}'));
         assert!(rendered.contains('\u{1f642}'));
         for character in [
-            '\u{7}', '\u{9b}', '\u{202e}', '\u{202d}', '\u{2066}', '\u{2069}',
+            '\u{7}', '\u{9b}', '\u{202e}', '\u{202d}', '\u{2066}', '\u{2069}', '\u{206a}',
+            '\u{206b}', '\u{206c}', '\u{206d}', '\u{206e}', '\u{206f}',
         ] {
             assert!(!rendered.contains(character));
         }
@@ -2731,17 +2739,24 @@ mod tests {
             let mut terminal = Terminal::with_options(
                 backend,
                 TerminalOptions {
-                    viewport: Viewport::Fixed(Rect::new(0, 0, 200, 50)),
+                    viewport: Viewport::Fixed(Rect::new(0, 0, 400, 50)),
                 },
             )?;
             terminal.draw(|frame| render_workspace(frame, &snapshot, &state))?;
         }
         let backend_text = String::from_utf8_lossy(&backend_bytes);
-        assert!(backend_text.contains(visible), "{backend_text}");
+        assert!(backend_text.contains(visible_prefix), "{backend_text}");
+        for token in directional_tokens {
+            assert!(
+                backend_text.contains(token),
+                "missing {token}: {backend_text}"
+            );
+        }
         assert!(!backend_bytes.windows(5).any(|window| window == b"\x1b]52;"));
         assert!(!backend_bytes.contains(&b'\x07'));
         for forbidden in [
             '\u{9b}', '\u{202e}', '\u{202d}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+            '\u{206a}', '\u{206b}', '\u{206c}', '\u{206d}', '\u{206e}', '\u{206f}',
         ] {
             let mut encoded = [0; 4];
             let bytes = forbidden.encode_utf8(&mut encoded).as_bytes();

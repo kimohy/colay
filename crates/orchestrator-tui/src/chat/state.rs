@@ -9,6 +9,7 @@ use crate::chat::{
     cancel_document, cancel_metrics, compute_layout, integration_authority, integration_document,
     layout_key, modal_geometry, plan_authority, plan_document, review_metrics,
 };
+use crate::terminal_text::escape_terminal_text;
 
 impl FeedbackLevel {
     #[must_use]
@@ -203,8 +204,11 @@ impl WorkspaceState {
         self.feedback.as_ref()
     }
 
-    pub fn set_feedback(&mut self, feedback: ActionFeedback) {
+    pub fn set_feedback(&mut self, mut feedback: ActionFeedback) -> bool {
+        feedback.message = escape_terminal_text(&feedback.message);
+        let changed = self.feedback.as_ref() != Some(&feedback);
         self.feedback = Some(feedback);
+        changed
     }
 
     pub(crate) fn clear_feedback_if(&mut self, feedback: &ActionFeedback) -> bool {
@@ -1521,6 +1525,22 @@ mod tests {
     #[test]
     fn composer_is_the_default_focus() {
         assert_eq!(WorkspaceState::default().focus(), FocusPane::Composer);
+    }
+
+    #[test]
+    fn raw_feedback_struct_is_sanitized_before_storage() {
+        let raw = "raw \u{1b}]52;c;secret\u{7}\u{9b}\u{202e}\u{2066}\u{206a}";
+        let mut state = WorkspaceState::default();
+
+        state.set_feedback(ActionFeedback {
+            level: crate::chat::FeedbackLevel::Error,
+            message: raw.to_owned(),
+        });
+
+        assert_eq!(
+            state.feedback().map(|feedback| feedback.message.as_str()),
+            Some("raw [U+001B]]52;c;secret[U+0007][U+009B][U+202E][U+2066][U+206A]")
+        );
     }
 
     #[test]

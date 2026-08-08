@@ -57,6 +57,7 @@ const fn requires_visible_escape(character: char) -> bool {
             | '\u{2028}'
             | '\u{2029}'
             | '\u{2066}'..='\u{2069}'
+            | '\u{206a}'..='\u{206f}'
             | '\u{2060}'
             | '\u{feff}'
             | '\u{e0000}'..='\u{e007f}'
@@ -65,7 +66,10 @@ const fn requires_visible_escape(character: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{escape_terminal_text, escape_terminal_text_preserving_newlines, normalize_paste};
+    use super::{
+        contains_unsafe_terminal_text, escape_terminal_text,
+        escape_terminal_text_preserving_newlines, normalize_paste,
+    };
 
     #[test]
     fn normalizes_cr_lf_and_tab_runs_to_spaces() {
@@ -114,5 +118,20 @@ mod tests {
             escape_terminal_text(&escape_terminal_text("\u{1b}\u{202e}")),
             "[U+001B][U+202E]"
         );
+    }
+
+    #[test]
+    fn escapes_deprecated_directional_formatting_controls_through_u206f() {
+        let raw = "\u{206a}\u{206b}\u{206c}\u{206d}\u{206e}\u{206f}";
+        let visible = "[U+206A][U+206B][U+206C][U+206D][U+206E][U+206F]";
+
+        assert_eq!(escape_terminal_text(raw), visible);
+        assert_eq!(
+            escape_terminal_text_preserving_newlines(&format!("{raw}\n{raw}")),
+            format!("{visible}\n{visible}")
+        );
+        for character in raw.chars() {
+            assert!(contains_unsafe_terminal_text(&character.to_string()));
+        }
     }
 }

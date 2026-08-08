@@ -91,7 +91,9 @@ impl DashboardSnapshot {
     }
 
     fn validate_terminal_authorities(&self) -> Result<(), TuiError> {
-        validate_dashboard_authority(&self.task.id, "task id")?;
+        if !self.task.id.is_empty() {
+            validate_dashboard_authority(&self.task.id, "task id")?;
+        }
         for provider in &self.provider_controls {
             validate_dashboard_authority(&provider.provider, "provider control identity")?;
         }
@@ -902,10 +904,16 @@ fn profile_editor_action(code: KeyCode, state: &mut InteractionState) -> Option<
             editor.model.push(character);
         }
         KeyCode::Enter if editor.field == ProfileEditorField::Confirm => {
-            let model = editor.model.trim();
-            if model.is_empty() {
-                state.feedback = Some("model must not be blank".to_owned());
-                return None;
+            for (value, field) in [
+                (editor.provider.as_str(), "model profile provider"),
+                (editor.profile.as_str(), "model profile name"),
+                (editor.model.as_str(), "model"),
+                (editor.effort.as_str(), "effort"),
+            ] {
+                if let Some(issue) = dashboard_authority_issue(value, field) {
+                    state.feedback = Some(issue);
+                    return None;
+                }
             }
             if !matches!(editor.effort.as_str(), "low" | "medium" | "high") {
                 state.feedback = Some("effort must be low, medium, or high".to_owned());
@@ -914,7 +922,7 @@ fn profile_editor_action(code: KeyCode, state: &mut InteractionState) -> Option<
             submitted = Some(ControlAction::SetModelProfile {
                 provider: editor.provider.clone(),
                 profile: editor.profile.clone(),
-                model: model.to_owned(),
+                model: editor.model.clone(),
                 effort: editor.effort.clone(),
             });
         }
@@ -1187,7 +1195,7 @@ fn action_for_provider(
     match purpose {
         PickerPurpose::ManualProvider => Ok(ControlAction::SelectProvider {
             task_id: required_task_id(snapshot)?,
-            provider: provider.to_owned(),
+            provider: exact_authority(provider, "provider identity")?,
         }),
         PickerPurpose::ToggleEnabled => {
             let option = snapshot
@@ -1196,13 +1204,13 @@ fn action_for_provider(
                 .find(|option| option.provider == provider)
                 .ok_or_else(|| invalid_control("provider is not configured"))?;
             Ok(ControlAction::SetProviderEnabled {
-                provider: provider.to_owned(),
+                provider: exact_authority(provider, "provider identity")?,
                 enabled: !option.enabled,
             })
         }
         PickerPurpose::Handover => Ok(ControlAction::Handover {
             task_id: required_task_id(snapshot)?,
-            to_provider: provider.to_owned(),
+            to_provider: exact_authority(provider, "provider identity")?,
         }),
         PickerPurpose::UsageOverride => Err(invalid_control(
             "usage override must be confirmed through the value editor",
@@ -1211,12 +1219,11 @@ fn action_for_provider(
 }
 
 fn required_task_id(snapshot: &DashboardSnapshot) -> Result<String, TuiError> {
-    nonempty(&snapshot.task.id, "task id")
+    exact_authority(&snapshot.task.id, "task id")
 }
 
 fn selected_task_id(snapshot: &DashboardSnapshot) -> Option<&str> {
-    let task_id = snapshot.task.id.trim();
-    (!task_id.is_empty()).then_some(task_id)
+    (!snapshot.task.id.is_empty()).then_some(snapshot.task.id.as_str())
 }
 
 const TASK_SCOPED_CONTROLS_UNAVAILABLE: &str =
@@ -1234,13 +1241,9 @@ const fn is_task_bound_dashboard_key(code: KeyCode) -> bool {
     matches!(code, KeyCode::Char('m' | 'p' | 'r' | 'c' | 'h'))
 }
 
-fn nonempty(value: &str, field: &str) -> Result<String, TuiError> {
-    let value = value.trim();
-    if value.is_empty() {
-        Err(invalid_control(format!("{field} is empty")))
-    } else {
-        Ok(value.to_owned())
-    }
+fn exact_authority(value: &str, field: &str) -> Result<String, TuiError> {
+    validate_dashboard_authority(value, field)?;
+    Ok(value.to_owned())
 }
 
 fn usage_override_from_draft(draft: &UsageOverrideDraft) -> Result<ControlAction, TuiError> {
@@ -1279,11 +1282,11 @@ fn usage_override_from_draft(draft: &UsageOverrideDraft) -> Result<ControlAction
         ));
     }
     Ok(ControlAction::UsageOverride {
-        provider: nonempty(&draft.provider, "usage provider")?,
+        provider: exact_authority(&draft.provider, "usage provider")?,
         used: draft.used,
         limit: draft.limit,
         remaining: draft.remaining,
-        entered_by: nonempty(&draft.entered_by, "usage audit identity")?,
+        entered_by: exact_authority(&draft.entered_by, "usage audit identity")?,
     })
 }
 
@@ -1291,13 +1294,22 @@ fn invalid_control(message: impl Into<String>) -> TuiError {
     TuiError::InvalidControlInput(message.into())
 }
 
-fn validate_dashboard_authority(value: &str, field: &'static str) -> Result<(), TuiError> {
-    if contains_unsafe_terminal_text(value) {
-        Err(invalid_control(format!(
-            "{field} contains unsafe terminal text"
-        )))
+fn validate_dashboard_authority(value: &str, field: &str) -> Result<(), TuiError> {
+    if let Some(issue) = dashboard_authority_issue(value, field) {
+        return Err(invalid_control(issue));
+    }
+    Ok(())
+}
+
+fn dashboard_authority_issue(value: &str, field: &str) -> Option<String> {
+    if value.trim().is_empty() {
+        Some(format!("{field} must not be blank"))
+    } else if value.trim() != value {
+        Some(format!("{field} contains surrounding whitespace"))
+    } else if contains_unsafe_terminal_text(value) {
+        Some(format!("{field} contains unsafe terminal text"))
     } else {
-        Ok(())
+        None
     }
 }
 
@@ -1317,7 +1329,7 @@ fn sanitize_dashboard_fields(values: &mut [String]) {
     }
 }
 
-pub fn render(frame: &mut Frame<'_>, snapshot: &DashboardSnapshot) {
+fn render(frame: &mut Frame<'_>, snapshot: &DashboardSnapshot) {
     let has_selected_task = !snapshot.task.id.trim().is_empty();
     let rows = Layout::default()
         .direction(Direction::Vertical)
@@ -1522,6 +1534,7 @@ fn render_profile_editor(
 ) {
     let area = centered_rect(frame.area().width.min(68), 9, frame.area());
     let presented_model = escape_terminal_text(&editor.model);
+    let presented_effort = escape_terminal_text(&editor.effort);
     let lines = vec![
         Line::from(format!("{}.{}", editor.provider, editor.profile)),
         Line::from(format!(
@@ -1540,7 +1553,7 @@ fn render_profile_editor(
             } else {
                 " "
             },
-            editor.effort,
+            presented_effort,
         )),
         Line::from(format!(
             "{} Confirm override",
@@ -1811,7 +1824,12 @@ fn render_verification(frame: &mut Frame<'_>, area: Rect, verification: &Verific
     );
 }
 
-/// Renders to any backend for snapshot and contract tests without entering raw mode.
+/// Renders a validated, sanitized presentation copy to any backend without
+/// entering raw mode. The raw renderer is intentionally not public:
+///
+/// ```compile_fail
+/// use orchestrator_tui::render;
+/// ```
 ///
 /// # Errors
 ///
@@ -1850,8 +1868,8 @@ mod tests {
         Rect::new(0, 0, width, height)
     }
 
-    const HOSTILE_DISPLAY: &str = "\u{d55c}\u{ae00}\u{1f642}\u{1b}]52;c;secret\u{7}\u{9b}[31m\u{202e}\u{202d}\u{2066}\u{2067}\u{2068}\u{2069}\u{2028}\u{2029}\u{200b}\u{2060}\u{feff}\u{e0001}";
-    const ESCAPED_DISPLAY: &str = "\u{d55c}\u{ae00}\u{1f642}[U+001B]]52;c;secret[U+0007][U+009B][31m[U+202E][U+202D][U+2066][U+2067][U+2068][U+2069][U+2028][U+2029][U+200B][U+2060][U+FEFF][U+E0001]";
+    const HOSTILE_DISPLAY: &str = "\u{d55c}\u{ae00}\u{1f642}\u{1b}]52;c;secret\u{7}\u{9b}[31m\u{202e}\u{202d}\u{2066}\u{2067}\u{2068}\u{2069}\u{206a}\u{206b}\u{206c}\u{206d}\u{206e}\u{206f}\u{2028}\u{2029}\u{200b}\u{2060}\u{feff}\u{e0001}";
+    const ESCAPED_DISPLAY: &str = "\u{d55c}\u{ae00}\u{1f642}[U+001B]]52;c;secret[U+0007][U+009B][31m[U+202E][U+202D][U+2066][U+2067][U+2068][U+2069][U+206A][U+206B][U+206C][U+206D][U+206E][U+206F][U+2028][U+2029][U+200B][U+2060][U+FEFF][U+E0001]";
 
     fn required<T>(value: Option<T>, field: &str) -> Result<T, io::Error> {
         value.ok_or_else(|| io::Error::other(format!("test fixture is missing {field}")))
@@ -3469,46 +3487,252 @@ mod tests {
             }
             assert_rejected(&snapshot, field)?;
         }
+        for character in [
+            '\u{206a}', '\u{206b}', '\u{206c}', '\u{206d}', '\u{206e}', '\u{206f}',
+        ] {
+            let mut snapshot = complete_dashboard("safe");
+            snapshot.task.id = format!("task-{character}");
+            assert_rejected(&snapshot, "task id")?;
+        }
         Ok(())
     }
 
     #[test]
-    fn legacy_profile_live_text_renders_escaped_but_action_keeps_raw_model()
+    fn dashboard_entry_rejects_blank_or_surrounding_whitespace_action_authorities()
+    -> Result<(), io::Error> {
+        fn assert_rejected(snapshot: &DashboardSnapshot, field: &str) -> Result<(), io::Error> {
+            let Err(error) = presentation_dashboard_snapshot(snapshot) else {
+                return Err(io::Error::other(format!("invalid {field} was accepted")));
+            };
+            assert!(error.to_string().contains(field), "{error}");
+            Ok(())
+        }
+
+        let mut no_selection = complete_dashboard("safe");
+        no_selection.task.id.clear();
+        if let Err(error) = presentation_dashboard_snapshot(&no_selection) {
+            return Err(io::Error::other(format!(
+                "empty no-selection task id was rejected: {error}"
+            )));
+        }
+
+        for invalid in [" padded ", "   "] {
+            let mut snapshot = complete_dashboard("safe");
+            snapshot.task.id = invalid.to_owned();
+            assert_rejected(&snapshot, "task id")?;
+
+            let mut snapshot = complete_dashboard("safe");
+            snapshot.provider_controls[0].provider = invalid.to_owned();
+            assert_rejected(&snapshot, "provider control identity")?;
+
+            let mut snapshot = complete_dashboard("safe");
+            snapshot.usage_override_drafts[0].provider = invalid.to_owned();
+            assert_rejected(&snapshot, "usage provider identity")?;
+
+            let mut snapshot = complete_dashboard("safe");
+            snapshot.usage_override_drafts[0].entered_by = invalid.to_owned();
+            assert_rejected(&snapshot, "usage audit identity")?;
+
+            for (field, mutate) in [
+                ("model profile provider", 0_u8),
+                ("model profile name", 1),
+                ("model profile model", 2),
+                ("model profile effort", 3),
+            ] {
+                let mut snapshot = complete_dashboard("safe");
+                match mutate {
+                    0 => snapshot.model_profiles[0].provider = invalid.to_owned(),
+                    1 => snapshot.model_profiles[0].profile = invalid.to_owned(),
+                    2 => snapshot.model_profiles[0].model = invalid.to_owned(),
+                    _ => snapshot.model_profiles[0].effort = invalid.to_owned(),
+                }
+                assert_rejected(&snapshot, field)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_actions_reject_surrounding_whitespace_instead_of_trimming_authority()
+    -> Result<(), io::Error> {
+        let mut snapshot = complete_dashboard("safe");
+        snapshot.task.id = " task-safe ".to_owned();
+        for code in [KeyCode::Char('p'), KeyCode::Char('c')] {
+            let Err(error) = action_for_key(code, &snapshot, &mut InteractionState::default())
+            else {
+                return Err(io::Error::other(format!(
+                    "{code:?} silently trimmed the task identity"
+                )));
+            };
+            assert!(error.to_string().contains("task id"), "{error}");
+        }
+        let Err(error) = action_for_provider(&snapshot, PickerPurpose::Handover, "provider-safe")
+        else {
+            return Err(io::Error::other(
+                "handover silently trimmed the task identity",
+            ));
+        };
+        assert!(error.to_string().contains("task id"), "{error}");
+
+        for draft in [
+            UsageOverrideDraft {
+                provider: " provider-safe ".to_owned(),
+                used: Some(1.0),
+                limit: Some(2.0),
+                remaining: Some(1.0),
+                entered_by: "operator-safe".to_owned(),
+            },
+            UsageOverrideDraft {
+                provider: "provider-safe".to_owned(),
+                used: Some(1.0),
+                limit: Some(2.0),
+                remaining: Some(1.0),
+                entered_by: " operator-safe ".to_owned(),
+            },
+        ] {
+            let Err(error) = usage_override_from_draft(&draft) else {
+                return Err(io::Error::other(
+                    "usage override silently trimmed an authority",
+                ));
+            };
+            assert!(error.to_string().contains("usage"), "{error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn safe_unicode_and_internal_spaces_round_trip_through_legacy_actions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let task_id = "\u{d300} A \u{1f469}\u{200d}\u{1f4bb}";
+        let provider = "provider \u{d55c}\u{ae00}";
+        let entered_by = "\u{c6b4}\u{c601}\u{c790} A";
+        let mut source = complete_dashboard("safe");
+        source.task.id = task_id.to_owned();
+        source.provider_controls[0].provider = provider.to_owned();
+        source.usage_override_drafts[0].provider = provider.to_owned();
+        source.usage_override_drafts[0].entered_by = entered_by.to_owned();
+        let snapshot = presentation_dashboard_snapshot(&source)?;
+
+        assert_eq!(
+            action_for_key(
+                KeyCode::Char('p'),
+                &snapshot,
+                &mut InteractionState::default(),
+            )?,
+            Some(ControlAction::Pause {
+                task_id: task_id.to_owned(),
+            })
+        );
+        assert_eq!(
+            action_for_key(
+                KeyCode::Char('c'),
+                &snapshot,
+                &mut InteractionState::default(),
+            )?,
+            Some(ControlAction::Cancel {
+                task_id: task_id.to_owned(),
+            })
+        );
+        assert_eq!(
+            action_for_provider(&snapshot, PickerPurpose::Handover, provider)?,
+            ControlAction::Handover {
+                task_id: task_id.to_owned(),
+                to_provider: provider.to_owned(),
+            }
+        );
+        assert_eq!(
+            usage_override_from_draft(&snapshot.usage_override_drafts[0])?,
+            ControlAction::UsageOverride {
+                provider: provider.to_owned(),
+                used: Some(1.0),
+                limit: Some(2.0),
+                remaining: Some(1.0),
+                entered_by: entered_by.to_owned(),
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_profile_unsafe_model_or_effort_renders_visibly_and_confirmation_fails_closed()
     -> Result<(), Box<dyn std::error::Error>> {
         let snapshot = complete_dashboard("safe");
+        for (model, effort, visible, expected_feedback) in [
+            (
+                "model-safe\u{202e}\u{206a}\u{1b}]52;c;secret\u{7}",
+                "medium",
+                "model-safe[U+202E][U+206A][U+001B]]52;c;secret[U+0007]",
+                "model contains unsafe terminal text",
+            ),
+            (
+                "model-safe",
+                "medium\u{202e}\u{206a}",
+                "medium[U+202E][U+206A]",
+                "effort contains unsafe terminal text",
+            ),
+        ] {
+            let mut state = InteractionState {
+                profile_list: Some(ProfileListState { selected: Some(0) }),
+                ..InteractionState::default()
+            };
+            assert_eq!(
+                profile_list_action(KeyCode::Enter, &snapshot, &mut state)?,
+                None
+            );
+            let editor = required(state.profile_editor.as_mut(), "profile editor")?;
+            editor.model = model.to_owned();
+            editor.effort = effort.to_owned();
+
+            let mut terminal = Terminal::new(TestBackend::new(160, 40))?;
+            terminal.draw(|frame| render_interactive(frame, &snapshot, &state))?;
+            let rendered = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(ratatui::buffer::Cell::symbol)
+                .collect::<String>();
+            assert!(rendered.contains(visible), "{rendered}");
+            assert!(!rendered.contains('\u{202e}'));
+            assert!(!rendered.contains('\u{206a}'));
+
+            assert_eq!(profile_editor_action(KeyCode::Down, &mut state), None);
+            assert_eq!(profile_editor_action(KeyCode::Down, &mut state), None);
+            assert_eq!(profile_editor_action(KeyCode::Enter, &mut state), None);
+            assert_eq!(state.feedback.as_deref(), Some(expected_feedback));
+            assert!(state.profile_editor.is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_profile_safe_unicode_authorities_remain_byte_identical_in_action()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let provider = "provider \u{d55c}\u{ae00}";
+        let profile = "profile \u{1f469}\u{200d}\u{1f4bb}";
+        let model = "model \u{d55c}\u{ae00} \u{1f469}\u{200d}\u{1f4bb}";
+        let mut source = complete_dashboard("safe");
+        source.model_profiles[0].provider = provider.to_owned();
+        source.model_profiles[0].profile = profile.to_owned();
+        source.model_profiles[0].model = model.to_owned();
+        let snapshot = presentation_dashboard_snapshot(&source)?;
         let mut state = InteractionState {
             profile_list: Some(ProfileListState { selected: Some(0) }),
             ..InteractionState::default()
         };
+
         assert_eq!(
             profile_list_action(KeyCode::Enter, &snapshot, &mut state)?,
             None
         );
-        assert_eq!(
-            profile_editor_action(KeyCode::Char('\u{202e}'), &mut state),
-            None
-        );
-
-        let mut terminal = Terminal::new(TestBackend::new(120, 40))?;
-        terminal.draw(|frame| render_interactive(frame, &snapshot, &state))?;
-        let rendered = terminal
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(ratatui::buffer::Cell::symbol)
-            .collect::<String>();
-        assert!(rendered.contains("model-safe[U+202E]"), "{rendered}");
-        assert!(!rendered.contains('\u{202e}'));
-
         assert_eq!(profile_editor_action(KeyCode::Down, &mut state), None);
         assert_eq!(profile_editor_action(KeyCode::Down, &mut state), None);
         assert_eq!(
             profile_editor_action(KeyCode::Enter, &mut state),
             Some(ControlAction::SetModelProfile {
-                provider: "provider-safe".to_owned(),
-                profile: "profile-safe".to_owned(),
-                model: "model-safe\u{202e}".to_owned(),
+                provider: provider.to_owned(),
+                profile: profile.to_owned(),
+                model: model.to_owned(),
                 effort: "medium".to_owned(),
             })
         );
@@ -3568,6 +3792,12 @@ mod tests {
             "[U+2067]",
             "[U+2068]",
             "[U+2069]",
+            "[U+206A]",
+            "[U+206B]",
+            "[U+206C]",
+            "[U+206D]",
+            "[U+206E]",
+            "[U+206F]",
             "[U+2028]",
             "[U+2029]",
             "[U+200B]",
@@ -3606,6 +3836,12 @@ mod tests {
             "[U+2067]",
             "[U+2068]",
             "[U+2069]",
+            "[U+206A]",
+            "[U+206B]",
+            "[U+206C]",
+            "[U+206D]",
+            "[U+206E]",
+            "[U+206F]",
             "[U+2028]",
             "[U+2029]",
             "[U+200B]",
@@ -3622,6 +3858,7 @@ mod tests {
         assert!(!backend_bytes.contains(&b'\x07'));
         for forbidden in [
             '\u{9b}', '\u{202e}', '\u{202d}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+            '\u{206a}', '\u{206b}', '\u{206c}', '\u{206d}', '\u{206e}', '\u{206f}',
         ] {
             let mut encoded = [0; 4];
             let bytes = forbidden.encode_utf8(&mut encoded).as_bytes();
