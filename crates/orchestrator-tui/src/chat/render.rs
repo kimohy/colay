@@ -303,11 +303,11 @@ fn render_overlay(
 ) {
     let overlay_area = centered_rect(area, 72, 70);
     match overlay {
-        Overlay::TaskSwitcher { selected_index } => {
+        Overlay::TaskSwitcher { selected_index, .. } => {
             render_task_switcher(frame, overlay_area, snapshot, *selected_index);
             return;
         }
-        Overlay::TargetPicker { selected_index } => {
+        Overlay::TargetPicker { selected_index, .. } => {
             render_target_picker(frame, overlay_area, snapshot, *selected_index);
             return;
         }
@@ -350,17 +350,25 @@ fn render_overlay(
                 Line::from("Esc close | q quit outside composer"),
             ],
         ),
-        Overlay::Inspector => {
-            let lines = snapshot.inspector.as_ref().map_or_else(
-                || vec![Line::from("Select a task to inspect")],
-                |inspector| {
-                    vec![
-                        Line::from(inspector.task_id.as_str()),
-                        Line::from(inspector.state.as_str()),
-                        Line::from(format!("{}/{}", inspector.profile, inspector.effort)),
-                    ]
-                },
-            );
+        Overlay::Inspector { task_id } => {
+            let lines = snapshot
+                .inspector
+                .as_ref()
+                .filter(|inspector| inspector.task_id == *task_id)
+                .map_or_else(
+                    || {
+                        vec![Line::from(format!(
+                            "Inspector details for {task_id} are loading or unavailable"
+                        ))]
+                    },
+                    |inspector| {
+                        vec![
+                            Line::from(inspector.task_id.as_str()),
+                            Line::from(inspector.state.as_str()),
+                            Line::from(format!("{}/{}", inspector.profile, inspector.effort)),
+                        ]
+                    },
+                );
             (" INSPECTOR ", lines)
         }
         Overlay::ApprovalConfirmation {
@@ -821,6 +829,41 @@ mod tests {
         let text = rendered_text(110, 30, &snapshot, &WorkspaceState::default())?;
         assert!(text.contains("No tasks yet"));
         assert!(text.contains("Send a goal to start this conversation"));
+        Ok(())
+    }
+
+    #[test]
+    fn medium_inspector_never_renders_details_for_a_previous_selection() -> Result<(), io::Error> {
+        let mut snapshot = snapshot();
+        snapshot.tasks[0].task_id = "task-a".to_owned();
+        snapshot.tasks.push(TaskSummary {
+            task_id: "task-b".to_owned(),
+            title: "fresh task B".to_owned(),
+            state: "running".to_owned(),
+            state_symbol: "*".to_owned(),
+            dependency_status: "ready".to_owned(),
+            needs_attention: false,
+            primary_control: Some(crate::chat::TaskPrimaryControl::Pause),
+        });
+        let Some(inspector) = snapshot.inspector.as_mut() else {
+            return Err(io::Error::other("fixture inspector missing"));
+        };
+        inspector.task_id = "task-a".to_owned();
+        inspector.state = "STALE-A-DETAIL".to_owned();
+
+        let mut state = WorkspaceState::default();
+        state.select_task(Some("task-b".to_owned()));
+        state.reconcile_snapshot(&snapshot);
+        state.set_focus(FocusPane::Tasks);
+        state.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &snapshot,
+            Rect::new(0, 0, 80, 24),
+        );
+
+        let text = rendered_text(80, 24, &snapshot, &state)?;
+        assert!(text.contains("Inspector details for task-b are loading or unavailable"));
+        assert!(!text.contains("STALE-A-DETAIL"));
         Ok(())
     }
 
