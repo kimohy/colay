@@ -180,6 +180,27 @@ Design: `docs/superpowers/specs/2026-08-08-tui-interaction-safety-design.md`
   formatting, TUI 252 plus 2 doctests, Linux CLI 102, reconnect 3, and
   warning-denied workspace Clippy with no provider executable on the restricted
   PATH, no provider credentials, no residual product process, and no socket.
+- PR #26 merged reviewed head `de238d225b0c0b68be05ba5eb0cfc3d6b0c056df`
+  as `ccedd4629b0b2b9f3087d16f86afe926a3e9e9f8` after all six duplicate
+  Ubuntu/macOS/Windows push and pull-request jobs passed and both review threads
+  were resolved. Release run `31307865301` published exact package
+  `0.1.1-nightly.20260809.ccedd46`; all build, validation, three-platform smoke,
+  attestation, and npm jobs passed.
+- The exact deployed package clean-installed into an isolated Ubuntu 24.04 WSL
+  root without changing the user's global Colay or `$HOME/.colay`. Fake-only
+  migration/compatibility/doctor/daemon checks, 32 concurrent status calls, four
+  provider plan-only turns, and six installed-wrapper PTY scenarios passed. The
+  final schema was 17 with migrations 1 through 17, integrity `ok`, zero foreign
+  key violations, and no writable-task, worktree, lease, or claim rows. All four
+  workspace directories remained empty, and no live daemon, socket, or QA
+  process remained.
+- Manual deployed-nightly canaries used a fresh state root per provider, one
+  enabled provider, zero retries, no fallback, no API-key environment variables,
+  and no writable operation. Codex 0.146.0 and Agy/Antigravity 1.1.11 returned
+  the exact success token. Claude 2.1.220 reached a durable external
+  quota/billing constraint, and Gemini 0.53.1 reached a durable external
+  non-interactive authentication constraint; neither is a Colay defect. Tests
+  and CI remained fake-only.
 
 ## Update log
 
@@ -243,3 +264,11 @@ Design: `docs/superpowers/specs/2026-08-08-tui-interaction-safety-design.md`
   and a final independent Critical/Important/Minor 0/0/0 review passed; all five
   items are `verified` for source. PR merge and deployed-nightly qualification
   remain Task 10 step 5 and are not claimed here.
+- 2026-08-09: The preceding source-only boundary was closed without relabeling
+  its historical evidence. PR #26 merged as `ccedd462`, its exact nightly
+  `0.1.1-nightly.20260809.ccedd46` passed release publication, isolated WSL
+  install, package/signature checks, fake-provider state and concurrency checks,
+  and all six installed TUI PTY scenarios. One bounded manual canary per actual
+  provider then confirmed successful Codex and Agy paths while preserving Claude
+  quota/billing and Gemini authentication as external account readiness. Task 10
+  step 5 and Task 11 step 5 are complete for that exact deployed nightly.

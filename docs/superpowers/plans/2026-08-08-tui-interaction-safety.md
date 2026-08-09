@@ -840,7 +840,7 @@ virtual time without sleeping.
 Run focused tests, repeated runtime stress, the required repository gates, and
 the fake-only WSL TUI/CLI/reconnect checks against one exact code commit.
 
-- [ ] **Step 5: Restore PR CI, merge, and qualify the deployed nightly**
+- [x] **Step 5: Restore PR CI, merge, and qualify the deployed nightly**
 
 Push the correction, require green Ubuntu/macOS/Windows checks, merge PR #26,
 wait for nightly publication, then clean-install and exercise the deployed WSL
@@ -894,9 +894,18 @@ verify its SHA-256 on both hosts, and run fake-only WSL formatting, TUI, Linux
 CLI, reconnect, and workspace Clippy from a WSL-native extraction. Confirm no
 residual product process/socket and do not touch the user's global nightly.
 
-- [ ] **Step 5: Complete Task 10 step 5 against the new PR head**
+- [x] **Step 5: Complete Task 10 step 5 against the new PR head**
 
 Push code and evidence, require the new Ubuntu/macOS/Windows PR checks, address
 the two GitHub review threads with exact commit evidence, merge only when the
 head is green, then qualify the newly published nightly from an isolated WSL
 install including the explicitly authorized bounded real-provider canaries.
+
+Completed on 2026-08-09: PR #26 merged as `ccedd4629b0b2b9f3087d16f86afe926a3e9e9f8`
+after all six duplicate platform checks passed and both review threads were
+resolved. Release run `31307865301` published
+`0.1.1-nightly.20260809.ccedd46`. Its isolated WSL install, fake-only daemon and
+four-provider baseline, six installed-wrapper PTY scenarios, state cleanup, and
+one no-retry manual canary per actual provider completed. Codex and
+Agy/Antigravity returned the canonical result; Claude quota/billing and Gemini
+authentication remained explicit external account-readiness constraints.

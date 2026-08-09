@@ -1,5 +1,58 @@
 # Colay WSL/Windows Nightly Error Tracker
 
+## 2026-08-09 PR #26 TUI merge and deployed-nightly QA
+
+- [PR #26](https://github.com/kimohy/colay/pull/26) merged reviewed head
+  `de238d225b0c0b68be05ba5eb0cfc3d6b0c056df` as
+  `ccedd4629b0b2b9f3087d16f86afe926a3e9e9f8`. Push and pull-request CI runs
+  `31307259862` and `31307262791` passed all six Ubuntu, macOS, and Windows jobs;
+  both review threads were resolved before merge.
+- [Release run 31307865301](https://github.com/kimohy/colay/actions/runs/31307865301)
+  passed classification, all three native builds, immutable validation, all
+  three platform smoke jobs, provenance attestation, and npm publication. The
+  normal nightly policy skipped `publish-github`. Retained artifact `9036626512`
+  is `release-0.1.1-nightly.20260809.ccedd46`, with Actions artifact digest
+  `sha256:f6ab4016038845d8fe01565f7bb1f48f5b0155e161a4dd0de30cff56395580be`.
+  At release-run completion, npm `nightly` and all four root/native packages
+  converged to the exact version.
+- Ubuntu 24.04 WSL clean-installed that exact package with Node 22.23.1 and npm
+  10.9.8 under retained root
+  `/home/kimohy/.cache/colay-tui-nightly-31307865301`. The user's NVM-global
+  Colay and `$HOME/.colay` were untouched. Wrapper and native SHA-256 values were
+  `c9d7731a1decfb4661a40a54b5ae4c4d2d32ee61a6f39f90c3c29c93f52cfed2`
+  and `6e37793421708726778a7cc8398da0a15d97b926e728bfea64b6594e4d0a944f`;
+  npm signature/attestation audit reported no invalid or missing entries.
+- The exact merge archive SHA-256 was
+  `9a2d0a5f3ba9daa3c0d49a17a5bc1ab7bba6f43a2205d1151b31172cb72da8fa`.
+  Its fake-only deployed baseline passed migration, compatibility, doctor,
+  daemon start/status/restart, 32 concurrent status calls, and one plan-only
+  turn for each of Codex, Claude, Gemini, and Agy in four distinct empty non-Git
+  workspaces. There were no SQLite lock failures or real-provider fallthroughs.
+- Six PTY sessions against the installed wrapper passed exact Unicode draft
+  preservation across `110x30 -> 80x7 -> 59x30 -> 110x30`, Tasks-pane ignored
+  paste latch disarming, the fresh two-press quit sequence, the safe `37x3` and
+  visible-warning `38x3` boundaries, palette/parser parity, empty `/tasks`
+  rollback, clean re-entry, and terminal-mode restoration. The authoritative
+  metadata is retained at `pty-run3/evidence/pty-meta.json` under the QA root.
+- One bounded no-retry manual canary per actual provider used a fresh
+  `COLAY_HOME`, one enabled provider, no fallback, no API-key environment
+  variables, an empty non-Git workspace, and no writable operation. Codex
+  `0.146.0` and Agy/Antigravity `1.1.11` returned the exact canonical token.
+  Claude `2.1.220` returned a durable quota/billing constraint and Gemini
+  `0.53.1` a durable non-interactive authentication constraint. Those are
+  external account-readiness results, not Colay defects; automated tests and CI
+  remained fake-only.
+- Final fake, PTY, and real-canary databases all had schema 17, migrations 1
+  through 17, integrity `ok`, zero foreign-key violations, and no writable task,
+  worktree, claim, or lease rows. Every QA workspace directory remained empty,
+  and no live daemon, socket, or QA process remained.
+  Earlier fresh runner scopes that failed marker metadata or a 3-row rendering
+  expectation were retained as harness-only diagnostics and never reused.
+- TUI-035 through TUI-039, Task 10 step 5, and Task 11 step 5 are closed for this
+  exact nightly. `WSL-040` remains external: the 19-to-32-second WSL cold start
+  and `Failed to start the systemd user session` warning also precede trivial
+  non-Colay host commands.
+
 ## 2026-08-08 PR #24 merge and deployed-nightly QA
 
 - PR #24 merged reviewed head `5316650055ec3253b7572a4c38d2976052d8d4de` as
@@ -141,8 +194,9 @@
 
 - Severity: medium (host environment latency; not a Colay release blocker)
 - Status: open external host remediation
-- Observed during: `0.1.1-nightly.20260807.a090a92` and
-  `0.1.1-nightly.20260808.106261c` preflight and clean-install QA
+- Observed during: `0.1.1-nightly.20260807.a090a92`,
+  `0.1.1-nightly.20260808.106261c`, and
+  `0.1.1-nightly.20260809.ccedd46` preflight and clean-install QA
 
 The latency reproduced before Node, Colay, SQLite, or a provider started. A cold `/bin/true` took
 21.147 seconds, the first read-only Bash entry exceeded 24 seconds, isolated root creation took
@@ -159,9 +213,11 @@ causal product change is considered.
 The 2026-08-08 provider-boundary source matrix does not change this classification. It exercised
 isolated native test processes and durable state, not the degraded WSL systemd/Docker cold-start
 path. No Colay correction or closure is claimed for `WSL-040`; it remains external host evidence.
-The final deployed-nightly run reproduced the same systemd user-session warning before the product
-process, while independent WSL startup receipts remained roughly 20-33 seconds. Product turns,
-daemon lifecycle, SQLite integrity, and cleanup then completed normally, so this remains external.
+The 2026-08-08 deployed-nightly run reproduced the same systemd user-session warning before the
+product process, while independent WSL startup receipts remained roughly 20-33 seconds. The
+2026-08-09 `ccedd46` campaign measured 19-32 seconds before trivial host commands. Product turns,
+daemon lifecycle, SQLite integrity, and cleanup then completed normally in both campaigns, so this
+remains external.
 
 ## 2026-08-07 PR #21 merge and deployed-nightly QA
 
