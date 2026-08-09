@@ -2,7 +2,9 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env, fs,
+    env,
+    ffi::OsStr,
+    fs,
     io::{Read as _, Seek as _, SeekFrom},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
@@ -324,8 +326,16 @@ impl DoctorFixture {
         args: [&str; N],
         marker: Option<&Path>,
     ) -> Result<Output> {
-        let mut stdout = tempfile::tempfile()?;
-        let mut stderr = tempfile::tempfile()?;
+        let command = self.colay_command(repository, args, marker)?;
+        Self::run_colay_command(command)
+    }
+
+    fn colay_command<const N: usize>(
+        &self,
+        repository: &Path,
+        args: [&str; N],
+        marker: Option<&Path>,
+    ) -> Result<Command> {
         #[cfg(windows)]
         let system_root = env::var_os("SystemRoot").context("SystemRoot is not set")?;
         #[cfg(not(windows))]
@@ -346,12 +356,38 @@ impl DoctorFixture {
             .env("PATHEXT", ".EXE;.CMD")
             .env("SystemRoot", system_root)
             .env("TEMP", &self.root)
-            .env("TMP", &self.root)
-            .stdout(Stdio::from(stdout.try_clone()?))
-            .stderr(Stdio::from(stderr.try_clone()?));
+            .env("TMP", &self.root);
         if let Some(marker) = marker {
             command.env("COLAY_TEST_LEGACY_INSPECT_MARKER", marker);
         }
+        Ok(command)
+    }
+
+    fn colay_command_with_bounded_workspace_register_wait<const N: usize>(
+        &self,
+        repository: &Path,
+        args: [&str; N],
+    ) -> Result<Command> {
+        let mut command = self.colay_command(repository, args, None)?;
+        command.env("COLAY_TEST_WORKSPACE_REGISTER_RESPONSE_TIMEOUT_MS", "30000");
+        Ok(command)
+    }
+
+    fn colay_in_with_bounded_workspace_register_wait<const N: usize>(
+        &self,
+        repository: &Path,
+        args: [&str; N],
+    ) -> Result<Output> {
+        let command = self.colay_command_with_bounded_workspace_register_wait(repository, args)?;
+        Self::run_colay_command(command)
+    }
+
+    fn run_colay_command(mut command: Command) -> Result<Output> {
+        let mut stdout = tempfile::tempfile()?;
+        let mut stderr = tempfile::tempfile()?;
+        command
+            .stdout(Stdio::from(stdout.try_clone()?))
+            .stderr(Stdio::from(stderr.try_clone()?));
         let status = command.status().context("failed to invoke colay")?;
         stdout.seek(SeekFrom::Start(0))?;
         stderr.seek(SeekFrom::Start(0))?;
@@ -542,6 +578,13 @@ fn fake_provider_binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_colay-e2e-fake-provider"))
 }
 
+fn command_environment<'a>(command: &'a Command, name: &str) -> Option<&'a OsStr> {
+    command
+        .get_envs()
+        .find(|(key, _)| *key == OsStr::new(name))
+        .and_then(|(_, value)| value)
+}
+
 fn toml_path(path: &Path) -> String {
     format!(
         "\"{}\"",
@@ -570,6 +613,38 @@ fn temporary_directory_entries(path: &Path) -> Result<Vec<PathBuf>> {
         .collect::<Vec<_>>();
     entries.sort();
     Ok(entries)
+}
+
+#[test]
+fn doctor_fixture_scopes_bounded_registration_wait_to_opted_in_commands() -> Result<()> {
+    let fixture = DoctorFixture::new()?;
+    let ordinary = fixture.colay_command(&fixture.repository, ["--json", "doctor"], None)?;
+    let opted_in = fixture.colay_command_with_bounded_workspace_register_wait(
+        &fixture.repository,
+        ["--json", "doctor"],
+    )?;
+
+    for command in [&ordinary, &opted_in] {
+        assert_eq!(
+            command_environment(command, "COLAY_TEST_FAKE_PROVIDERS_ONLY"),
+            Some(OsStr::new("1"))
+        );
+    }
+    assert_eq!(
+        command_environment(
+            &ordinary,
+            "COLAY_TEST_WORKSPACE_REGISTER_RESPONSE_TIMEOUT_MS"
+        ),
+        None
+    );
+    assert_eq!(
+        command_environment(
+            &opted_in,
+            "COLAY_TEST_WORKSPACE_REGISTER_RESPONSE_TIMEOUT_MS"
+        ),
+        Some(OsStr::new("30000"))
+    );
+    Ok(())
 }
 
 fn published_import_metadata(fixture: &DoctorFixture) -> Result<BTreeSet<(PathBuf, u64, String)>> {
@@ -1692,7 +1767,8 @@ fn incumbent_daemon_imports_a_distinct_second_workspace_before_returning() -> Re
     )?;
     let source_before = sqlite_family_content_snapshot(&legacy_database)?;
 
-    let status = fixture.colay_in(&second_repository, ["--json", "status"])?;
+    let status = fixture
+        .colay_in_with_bounded_workspace_register_wait(&second_repository, ["--json", "status"])?;
     assert!(
         status.status.success(),
         "{}",
