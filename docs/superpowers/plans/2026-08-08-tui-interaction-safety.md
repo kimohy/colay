@@ -805,3 +805,43 @@ git commit -m "docs(qa): record TUI safety verification"
 - [x] **Step 6: Perform independent final review**
 
 Dispatch one read-only specification-compliance reviewer and one read-only code-quality reviewer. Resolve every blocker with a new failing regression test before code changes. Re-run the focused test and the three repository gates after the last correction. Confirm `git status --short` is empty and `git diff --check origin/main...HEAD` exits 0.
+
+### Task 10: Cross-Platform CI Follow-up and Nightly Qualification
+
+PR #26 exposed two platform-sensitive runtime-test defects after the source
+campaign: a fixed viewport still re-queried the non-TTY host terminal, and
+scheduled refresh scenarios used scheduler-sensitive wall-clock sleeps.
+
+**Files:**
+- Modify: `crates/orchestrator-tui/src/chat/runtime.rs`
+- Modify: `docs/qa/tui-error-tracker.md`
+- Modify: `docs/qa/tui-windows-wsl-verification-2026-08-08.md`
+
+- [x] **Step 1: Preserve CI RED evidence and determine both root causes**
+
+Record the duplicate push/PR failures on Ubuntu and macOS, distinguish the
+portable `WouldBlock` defect from scheduler-dependent refresh ordering, and do
+not attribute either failure to provider credentials.
+
+- [x] **Step 2: Add portable runtime and clock regressions**
+
+Use a fixed-viewport backend whose `size()` always returns `WouldBlock`, and
+assert that the runtime exits normally without querying it. Assert scheduled
+events advance an exact virtual refresh clock.
+
+- [x] **Step 3: Correct viewport and refresh-test time ownership**
+
+Use Ratatui's current frame area as the initial runtime layout. Keep production
+event sources on monotonic `Instant`, while scheduled test events advance exact
+virtual time without sleeping.
+
+- [x] **Step 4: Requalify Windows and WSL source**
+
+Run focused tests, repeated runtime stress, the required repository gates, and
+the fake-only WSL TUI/CLI/reconnect checks against one exact code commit.
+
+- [ ] **Step 5: Restore PR CI, merge, and qualify the deployed nightly**
+
+Push the correction, require green Ubuntu/macOS/Windows checks, merge PR #26,
+wait for nightly publication, then clean-install and exercise the deployed WSL
+package including the real-provider manual canaries authorized for deployed QA.

@@ -1,15 +1,16 @@
 # TUI Windows and WSL Verification - 2026-08-08
 
-Status: `verified` for the current source commit. Exact 141a Windows gates and
-WSL delta qualification are complete; TUI-032 is `verified`. This source-level
-evidence does not qualify a separately deployed nightly package.
+Status: `verified` for the current source commit. Exact 797a Windows and WSL
+follow-up qualification is complete; TUI-033 and TUI-034 are `verified`. This
+source-level evidence does not qualify a separately deployed nightly package.
 
 Current committed code HEAD:
-`141a68b4a891370b0ad879bd26b6b781e8af0ec1` with tree
-`65f9e4ed2c14a2c179333b4a1858d143a1ea1872`; parent
-`3b030675044331bc62d8c34b8bd83cbfe3a43755`
+`797a60bc9de40c92ebe8c25ae67fd018fd0e4995` with tree
+`4a568387b5ac654f6522ac4a517137ff16b5a3eb`; parent
+`89ed2ebbf6a01ce1f9ee3dbfd40c001ee9358da1`
 (`codex/tui-interaction-safety`). Commit `141a68b` adds the TUI-032 stale-warning
-correction. Documentation changes are not yet committed.
+correction; `797a60b` adds the TUI-033/TUI-034 cross-platform CI correction.
+Documentation changes are not yet committed.
 The campaign date is 2026-08-08 UTC; the Windows host recorded the runs on
 2026-08-09 in Korea Standard Time.
 
@@ -42,7 +43,77 @@ The campaign date is 2026-08-08 UTC; the Windows host recorded the runs on
 - The historical 8a Windows run left no QA/provider process or temporary-fixture residue.
   The fake-only guard was active and provider credential variables were absent.
 
-## Final Windows evidence at 141a68b
+## Cross-platform CI follow-up at 797a60b
+
+PR #26 first ran the same `89ed2eb` source through both push run `31300614532`
+and pull-request run `31300636402`. Both Windows jobs passed. Both Ubuntu jobs
+failed `raw_accepted_and_rejected_feedback_never_reaches_test_or_crossterm_backends`
+with OS error 11 `WouldBlock`; both macOS jobs failed the same test with OS error
+35 plus five scheduler-sensitive refresh scenarios. All failures were in the
+fake-only `Test without provider credentials` step after formatting and Clippy
+had passed. No provider credential or provider process was involved.
+
+Root-cause analysis separated two defects:
+
+- `run_loop_with_state` called `Backend::size()` after Ratatui had already
+  established a fixed viewport. `CrosstermBackend<Vec<u8>>` therefore queried a
+  non-TTY host terminal and returned `WouldBlock`.
+- `ScheduledEvents` used real sleeps. Under macOS runner load, an intended 50 ms
+  poll could overshoot 200 ms and consume queued refresh results before the
+  declared event boundary.
+
+Commit `797a60b` uses Ratatui's current frame area at startup and after resize,
+including Fullscreen, Fixed, and Inline viewports. Production events still use
+monotonic `Instant` at poll and refresh-completion boundaries. Scheduled tests
+advance an exact virtual clock. Portable regressions force `Backend::size()` to
+return `WouldBlock`, retain the real Crossterm byte path, and verify that an
+Inline height-5 resize cannot make hidden paste writable.
+
+### Windows exact-source gates
+
+All commands used `COLAY_TEST_FAKE_PROVIDERS_ONLY=1` with provider credential
+variables and `COLAY_CONFIG` removed.
+
+| Command/check | Result | Duration |
+| --- | --- | ---: |
+| `cargo fmt --all -- --check` | exit 0 | 2,606 ms |
+| `cargo clippy --workspace --all-targets --all-features -- -D warnings` | exit 0 | 13,609 ms |
+| `npm test` | 67 passed, 0 failed | 27,936 ms |
+| `cargo test --workspace --all-features --quiet` | exit 0; no failed harness; TUI 237 passed, 1 intentional ignore, 2 doctests | 830,746 ms |
+| 20 repeated `chat::runtime::tests` suites | 20/20; each suite 45 passed, 0 failed | 22,642 ms |
+
+Named full-workspace results include `global_doctor` 36/36 in 109.45 seconds
+and `global_plan_first` 10/10 in 70.96 seconds. Unlike the historical 141a
+attempt, this exact-source full run required no retry.
+
+### WSL exact-source gates
+
+`git archive` of `797a60b` was extracted to
+`/home/kimohy/.cache/colay-tui-ci-797a60bc9de4.wDpxqKci`. Windows and WSL agreed
+on archive SHA-256
+`55bb42ae147f2a6b241716814d23e0872c1ae5f19111c014a17eb146be4c006f`;
+the extracted source contained 386 files. The environment was Ubuntu 24.04 on
+kernel `6.18.33.2-microsoft-standard-WSL2`, Rust/Cargo 1.95.0, and Git 2.43.0.
+
+The test PATH was restricted to the existing Rust 1.95 toolchain plus
+`/usr/bin:/bin`; Codex, Claude, Gemini, and Agy were absent from that PATH.
+`COLAY_TEST_FAKE_PROVIDERS_ONLY=1` was set and all provider credential variables
+plus `COLAY_CONFIG` were removed.
+
+| Command/check | Result | Duration |
+| --- | --- | ---: |
+| `cargo fmt --all -- --check` | exit 0 | 3.08 s |
+| `cargo test --locked -p orchestrator-tui --all-features` | 237 passed, 0 failed, 1 intentional ignore; 2 doctests passed | 29.00 s |
+| `cargo test --locked -p colay --bin colay --all-features` | 100 passed, 0 failed | 133.27 s |
+| `chat_tui_reconnect`, one test thread | 3 passed, 0 failed | 16.93 s |
+| `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` | exit 0 | 36.01 s |
+
+The WSL launcher emitted its pre-existing systemd user-session warning when
+starting some root-owned relay processes, but every command process started,
+completed, and returned the recorded exit code. No result invokes or qualifies
+a real provider; deployed-nightly provider canaries remain a post-merge step.
+
+## Historical final Windows evidence at 141a68b
 
 The authoritative log root is
 `C:\Users\kimoh\AppData\Local\Temp\colay-final-141a68b4-1786257056370`.
@@ -136,14 +207,14 @@ disabled until a valid writable refresh supplies the authoritative Inspector
 selection or authoritative absence.
 
 The 8a Windows evidence above and 8a WSL evidence later in this document are
-retained as superseded history. They do not qualify current commit `141a68b` and
-make no deployed-nightly claim.
+retained as superseded history. They qualify neither the later 141a candidate
+nor current commit `797a60b`, and make no deployed-nightly claim.
 
-## Current WSL delta qualification at 141a68b
+## Historical WSL delta qualification at 141a68b
 
 This campaign composes the full 3b parent qualification with exact 141a delta
 evidence. It does not relabel parent-only checks as executions against 141a.
-The separate authoritative 141a Windows record above completes the current
+The separate authoritative 141a Windows record above completed that historical
 cross-platform qualification.
 
 ### Source identity and delta boundary
@@ -600,10 +671,9 @@ evidence does not identify which of those transient mechanisms held the
 executable. The `03b` retry, not this `03` diagnostic attempt, is authoritative.
 
 This Windows evidence qualifies only historical commit `8a146ab`; it is not
-relabeled as 141a evidence. The full 3b WSL campaign is historical parent
-evidence, and the current 141a WSL record composes only the proven delta and
-unchanged scopes. The separate current 141a Windows record above supplies the
-authoritative full-workspace execution, including `global_doctor`. TUI-032 and
-all other named non-deferred items are `verified`; TUI-014, TUI-017, TUI-019,
-TUI-020, and TUI-025 remain `deferred` to their named follow-ups. A separately
-deployed nightly package is outside this source-level qualification.
+relabeled as 141a or 797a evidence. The full 3b WSL campaign and composed 141a
+delta remain historical. The exact 797a Windows and WSL records above supply the
+current source qualification. TUI-034 and all other named non-deferred items are
+`verified`; TUI-014, TUI-017, TUI-019, TUI-020, and TUI-025 remain `deferred` to
+their named follow-ups. A separately deployed nightly package is outside this
+source-level qualification.

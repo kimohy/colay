@@ -55,6 +55,8 @@ Design: `docs/superpowers/specs/2026-08-08-tui-interaction-safety-design.md`
 | TUI-030 | high | verified | Concurrent `global_doctor` fixtures can exhaust capacity or let singleton work starve an atomic pair | bounded-capacity and pair-priority harness tests |
 | TUI-031 | high | verified | Ignored or no-op paste can leave dirty-draft quit confirmation armed | paste/quit-latch state, runtime, and final WSL PTY tests |
 | TUI-032 | high | verified | Quit confirmation can be disarmed while its imperative warning remains visible | stored-feedback, redraw, task-pane PTY, and final Windows workspace tests |
+| TUI-033 | high | verified | Fixed-viewport runtime re-queries the host terminal size and fails with `WouldBlock` in non-TTY CI | size-failing backend plus fixed Crossterm runtime tests |
+| TUI-034 | medium | verified | Refresh/event tests use wall-clock sleeps, so scheduler overshoot changes state-transition order | exact virtual-clock and repeated runtime-suite tests |
 
 ## Design decisions
 
@@ -78,6 +80,10 @@ Design: `docs/superpowers/specs/2026-08-08-tui-interaction-safety-design.md`
   even when layout, focus, overlay, or the byte limit makes the paste a no-op.
 - Keep the dirty-draft quit latch and its warning in sync: accepted intervening
   keys and paste clear only that exact warning and preserve unrelated feedback.
+- Use Ratatui's authoritative current viewport instead of re-querying the host
+  terminal after construction, including for fixed and in-memory backends.
+- Drive scheduled refresh tests with exact virtual time; production event sources
+  continue to use monotonic wall time at poll and refresh completion boundaries.
 - Bound `global_doctor` fake fixtures and prioritize a waiting
   atomic pair over later singleton admissions.
 - Keep provider behavior identical; no provider-specific TUI policy is introduced.
@@ -131,6 +137,18 @@ Design: `docs/superpowers/specs/2026-08-08-tui-interaction-safety-design.md`
   retry with 1,160 top-level passes, 0 failures, and 1 intentional ignore. That
   Windows retry executed `global_doctor` at 36 of 36 and `global_plan_first` at
   10 of 10. No result makes a deployed-nightly claim.
+- PR #26 CI at source/docs HEAD `89ed2eb` reproduced TUI-033 and TUI-034 twice:
+  both Ubuntu jobs failed the fixed-Crossterm runtime test with OS error 11
+  `WouldBlock`, while both macOS jobs failed it with OS error 35 and five
+  scheduler-sensitive refresh scenarios. Both Windows jobs passed. The failures
+  occurred in the fake-only `Test without provider credentials` step; formatting
+  and warning-denied Clippy passed on all three platforms.
+- Exact correction commit `797a60bc9de40c92ebe8c25ae67fd018fd0e4995`
+  passed final Windows formatting, warning-denied workspace Clippy, 67 npm tests,
+  the full all-feature workspace suite, and 20 repeated runs of all 45 runtime
+  tests. The same archived source passed WSL formatting, TUI 237+2, CLI 100,
+  reconnect 3, and warning-denied workspace Clippy. The archive SHA-256 was
+  `55bb42ae147f2a6b241716814d23e0872c1ae5f19111c014a17eb146be4c006f`.
 
 ## Update log
 
@@ -175,3 +193,12 @@ Design: `docs/superpowers/specs/2026-08-08-tui-interaction-safety-design.md`
   `8d50f304a4daafda506d96389c5094bd07a2c7e2de3c285e21a1677a87b5aa93`;
   the first attempt's pre-start Git OS error 5 is retained as non-authoritative
   diagnostics. TUI-032 is now `verified`.
+- 2026-08-09: The first PR #26 CI run found TUI-033 and TUI-034. Root-cause
+  analysis traced TUI-033 to `run_loop_with_state` calling `Backend::size()`
+  after Ratatui had already established a fixed viewport, and TUI-034 to
+  `ScheduledEvents` sleeping on the host clock. The focused correction now uses
+  the current Ratatui frame area and an exact event-source test clock. Portable
+  size-failure and clock regressions pass, the final local TUI suite passes 237
+  tests with one intentional ignore, and 20 repeated 45-test runtime suites pass.
+  Exact-source Windows and WSL gates plus a final independent 0/0/0 review now
+  pass; TUI-033 and TUI-034 are `verified`.
