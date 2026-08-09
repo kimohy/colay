@@ -8,6 +8,7 @@ use std::{
     io::{Read as _, Seek as _, SeekFrom},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
+    sync::{Condvar, Mutex},
     time::Duration,
 };
 
@@ -63,12 +64,81 @@ const LEGACY_IMPORT_DETAIL_MAX_CHARS: usize = 256;
 const LEGACY_IMPORT_INCOMPLETE_PROPOSAL_DETAIL: &str = "legacy import source has an incomplete proposal seal; restore the repository-local database from a trusted backup or repair it, then rerun `colay doctor`";
 const LEGACY_IMPORT_INVALID_SOURCE_DETAIL: &str = "legacy import source failed integrity validation; restore the repository-local database from a trusted backup or repair it, then rerun `colay doctor`";
 const LEGACY_IMPORT_INVALID_DURABLE_EVIDENCE_DETAIL: &str = "legacy import durable evidence failed integrity validation; restore the user-global database and published import from a trusted backup or repair them, then rerun `colay doctor`";
+const DOCTOR_FIXTURE_CAPACITY: usize = 2;
+
+static DOCTOR_FIXTURE_GATE: DoctorFixtureGate = DoctorFixtureGate::new();
+
+struct DoctorFixtureGate {
+    active: Mutex<usize>,
+    available: Condvar,
+}
+
+struct DoctorFixturePermit<'a> {
+    gate: &'a DoctorFixtureGate,
+}
+
+impl DoctorFixtureGate {
+    const fn new() -> Self {
+        Self {
+            active: Mutex::new(0),
+            available: Condvar::new(),
+        }
+    }
+
+    fn acquire<const N: usize>(&self) -> [DoctorFixturePermit<'_>; N] {
+        assert!(N > 0 && N <= DOCTOR_FIXTURE_CAPACITY);
+        let active = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut active = self
+            .available
+            .wait_while(active, |active| {
+                active.saturating_add(N) > DOCTOR_FIXTURE_CAPACITY
+            })
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *active += N;
+        std::array::from_fn(|_| DoctorFixturePermit { gate: self })
+    }
+
+    fn try_acquire<const N: usize>(&self) -> Option<[DoctorFixturePermit<'_>; N]> {
+        assert!(N > 0 && N <= DOCTOR_FIXTURE_CAPACITY);
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if active.saturating_add(N) > DOCTOR_FIXTURE_CAPACITY {
+            return None;
+        }
+        *active += N;
+        Some(std::array::from_fn(|_| DoctorFixturePermit { gate: self }))
+    }
+}
+
+impl Drop for DoctorFixturePermit<'_> {
+    fn drop(&mut self) {
+        let mut active = self
+            .gate
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(remaining) = active.checked_sub(1) {
+            *active = remaining;
+        }
+        drop(active);
+        // Waiters can request either one permit or an atomic pair, so every
+        // release must let both request sizes re-check the available capacity.
+        self.gate.available.notify_all();
+    }
+}
 
 struct DoctorFixture {
     _temp: tempfile::TempDir,
     root: PathBuf,
     repository: PathBuf,
     colay_home: PathBuf,
+    // Field order keeps the permit through daemon shutdown and temporary-directory cleanup.
+    _permit: DoctorFixturePermit<'static>,
 }
 
 struct FutureWalState {
@@ -137,6 +207,18 @@ impl LegacyDoctorMutationSnapshot {
 
 impl DoctorFixture {
     fn new() -> Result<Self> {
+        let [permit] = DOCTOR_FIXTURE_GATE.acquire::<1>();
+        Self::new_with_permit(permit)
+    }
+
+    fn new_pair() -> Result<(Self, Self)> {
+        let [first_permit, second_permit] = DOCTOR_FIXTURE_GATE.acquire::<2>();
+        let first = Self::new_with_permit(first_permit)?;
+        let second = Self::new_with_permit(second_permit)?;
+        Ok((first, second))
+    }
+
+    fn new_with_permit(permit: DoctorFixturePermit<'static>) -> Result<Self> {
         let temp = tempfile::tempdir()?;
         let root = fs::canonicalize(temp.path())?;
         let repository = root.join("repository");
@@ -147,6 +229,7 @@ impl DoctorFixture {
             root,
             repository,
             colay_home,
+            _permit: permit,
         })
     }
 
@@ -644,6 +727,29 @@ fn doctor_fixture_scopes_bounded_registration_wait_to_opted_in_commands() -> Res
         ),
         Some(OsStr::new("30000"))
     );
+    Ok(())
+}
+
+#[test]
+fn doctor_fixture_gate_admits_two_lifecycles_and_reuses_released_capacity() -> Result<()> {
+    let gate = DoctorFixtureGate::new();
+    let [first, second] = gate
+        .try_acquire::<2>()
+        .context("fresh doctor fixture gate did not admit two lifecycles")?;
+    assert!(gate.try_acquire::<1>().is_none());
+
+    drop(first);
+    let [replacement] = gate
+        .try_acquire::<1>()
+        .context("doctor fixture gate did not reuse released capacity")?;
+    assert!(gate.try_acquire::<1>().is_none());
+
+    drop(second);
+    drop(replacement);
+    let pair = gate
+        .try_acquire::<2>()
+        .context("doctor fixture gate did not restore its full capacity")?;
+    drop(pair);
     Ok(())
 }
 
@@ -1566,9 +1672,8 @@ fn legacy_import_doctor_directs_source_corruption_to_repository_recovery_without
 
 #[test]
 fn daemon_fixtures_with_distinct_homes_start_concurrently() -> Result<()> {
-    let first = DoctorFixture::new()?;
+    let (first, second) = DoctorFixture::new_pair()?;
     first.configure_fake_providers()?;
-    let second = DoctorFixture::new()?;
     second.configure_fake_providers()?;
     let (first_start, second_start) = std::thread::scope(|scope| {
         let first_start = scope.spawn(|| first.colay(["daemon", "start"]));
