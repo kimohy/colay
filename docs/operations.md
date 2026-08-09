@@ -81,6 +81,14 @@ starts the daemon when needed. The header reports `online`, `stale`, or
 controls are rejected. Run `colay daemon restart` from another terminal, then
 the open workspace reconnects on its 200ms refresh cycle.
 
+Refresh transport or validation uncertainty remains fail-closed until a valid
+writable snapshot arrives. Persistence or post-accept dispatch uncertainty is
+sticky for the current TUI session: inspect the durable state, then exit and
+re-enter to reconcile authority. Inline Inspector details are shown only for the
+current selection. Writable refresh recovery restores the authoritative
+Inspector selection, including authoritative `None`, clears any stale list
+index, and never persists a local preview as authority.
+
 A session-level message automatically queues a read-only official-CLI
 conversation turn. A normal answer ends with only the durable timeline; an
 incomplete implementation request records an immutable requirement revision and
@@ -92,28 +100,91 @@ preparation guidance without creating tasks or leases.
 The text layout and bindings are:
 
 ```text
-wide (>=110):  tasks | conversation | inspector
+wide (>=110):    tasks | conversation | inspector
 medium (80-109): tasks | conversation, inspector overlay
-narrow (60-79): one primary view selected by focus/overview
-compact (<60): status and resize guidance, no mutation
+narrow (60-79):  one primary view selected by focus/overview
+compact (<60 columns or <8 rows): exact dimensions/status, no mutation
 
-Tab / Shift+Tab   traverse panes
-Ctrl+P, /tasks    task switcher
-Ctrl+O            overview
-Ctrl+L            full log
-Ctrl+T            explicit composer target
-?                 help
-/plan             revalidate the newest complete requirement (read-only)
-/integrate        build a read-only sealed result preview
-/approve          confirm the exact current graph or integration hash
-/resolve          create one task for a resolvable integration conflict
-/admin            five-panel administration compatibility view
+default focus          Composer; printable / ? q are text
+Left/Right/Home/End    move the Composer caret by Unicode grapheme
+Backspace/Delete       edit around the grapheme caret
+Tab / Shift+Tab        traverse visible panes
+arrows, j/k            move task/picker selection
+review navigation      arrows, PageUp/PageDown, Home/End
+Ctrl+P, /tasks         task switcher
+Ctrl+O                 overview
+Ctrl+L                 Loaded Log (current loaded window only)
+Ctrl+T                 explicit Composer target
+F1                     help from any pane
+?                      help outside Composer; text inside Composer
+/                      commands outside Composer; text inside Composer
+Ctrl+C                 exit; with a draft, confirm the visible warning
+q                      exit outside Composer; text inside Composer
+/plan                  revalidate newest complete requirement (read-only)
+/integrate             build a read-only sealed result preview
+/approve               review the exact current graph/integration hash
+/cancel                open exact selected-task Cancel confirmation
+/resolve               create one task for a resolvable integration conflict
+/admin                 five-panel administration compatibility view
 ```
+
+Bracketed paste is enabled only while the alternate-screen TUI is active and is
+restored in reverse terminal-setup order. Paste reaches only the active Composer
+or command editor, maps newline and tab runs to spaces, never submits, and warns
+when the safe 4,096-byte limit truncates it; other panes and overlays ignore it.
+Compact `TooSmall` mode ignores paste, preserves the hidden draft, reports the
+actual missing dimensions, and dispatches nothing. Picker commits likewise
+require an unmodified press; modified Enter, digit, `o`, or `a` input cannot
+turn a preview into authority. Any paste event, including an ignored or no-op
+paste, cancels a pending dirty-draft `Ctrl+C` quit confirmation; quitting still
+requires two consecutive `Ctrl+C` presses after the full
+`[WARN] Ctrl+C again: discard draft` message is visible. Accepted intervening
+keys, paste, feedback replacement, reconciliation, and resize also remove that
+now-stale quit warning while preserving unrelated feedback. Compact geometry
+below `38x3` cannot render the complete warning through the Cancel overlay and
+therefore never arms repeated `Ctrl+C`; resize first, or use explicit `q` to
+exit. `Esc` exits without a Cancel confirmation; with Cancel open, it closes the
+confirmation first and exits on the next press. `/tasks` clears its own command
+only after a resolvable task selection is committed. `Ctrl+P` preserves
+unrelated draft text, and a selection persistence failure restores the exact
+Composer text and cursor.
+
+Exact plan and integration reviews use Up/Down, PageUp/PageDown, Home, and End.
+When content does not fit, approval remains locked until the visible end has been
+reached; resize or authoritative-content changes relock the review. Cancel is
+also two-step: `/cancel` captures and displays the exact task identity, an
+unmodified `y` confirms only while that identity and the complete action remain
+visible and writable, and `n` or Esc closes without cancelling.
+
+Every `/admin` entry reloads the effective layered configuration before opening
+the legacy administration view, so provider/profile edits made between entries
+are not replaced by a TUI-startup snapshot.
+
+Plan and integration review latches use a private digest of the raw authority
+and raw document before terminal-text sanitation. Raw controls are not retained
+in the presentation snapshot. This keeps output safe while ensuring raw control
+text and visibly similar literal text cannot share approval readiness.
+
+Conversation renders a newest suffix of at most 100 loaded messages.
+`earlier loaded messages are omitted from this conversation tail` identifies
+that logical-entry cap. `earlier rendered rows are outside this visible tail`
+identifies local clipping after terminal-width wrapping. These are independent
+of `older durable messages are outside this loaded window`, which reports the
+daemon's durable-history boundary.
+
+`Ctrl+L` opens **Loaded Log**, which renders at most 100 messages from the
+snapshot already loaded in memory and anchors the visible content to the newest
+wrapped tail. `earlier loaded messages are omitted from this log tail` identifies
+the 100-message in-memory cap. `earlier rendered rows are outside this visible
+tail` identifies local visual clipping after wrapping. `older durable messages
+are outside this loaded window` means the daemon reports earlier durable history
+that this TUI does not paginate yet. None of these notices promises a
+load-on-scroll operation.
 
 Task selection never changes the composer target. `@task-<id>` is a one-message
 override that atomically records an ordered instruction for that graph task.
 `@all` fans the same redacted instruction out into separate durable rows for
-every current non-terminal graph task, preserving per-task audit identity.
+every currently running graph task, preserving per-task audit identity.
 `/plan` is an explicit compatibility trigger for the newest final session-level
 user message, but it cannot bypass the provider interview or manufacture approval
 authority. It succeeds only when the latest immutable requirement revision is complete;

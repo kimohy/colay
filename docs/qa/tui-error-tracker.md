@@ -1,0 +1,245 @@
+# TUI Error and Usability Tracker
+
+This is the durable working memo for Colay terminal UI defects. It is updated as
+reproduction, implementation, review, Windows verification, and WSL verification
+advance. It records product defects separately from external provider/account state.
+
+Audit baseline: `origin/main`
+`3b0f0d9c1b2b22f23750600edfd8517c8e3524d5` on 2026-08-08.
+
+Status values:
+
+- `confirmed`: reproduced in code or a deterministic test is missing;
+- `scoped`: accepted into the current implementation design;
+- `in progress`: a failing regression test or implementation exists;
+- `fixed`: focused verification passes in the feature worktree;
+- `verified`: required Windows/WSL and repository gates pass;
+- `deferred`: intentionally assigned to a named follow-up;
+- `external`: not a Colay product defect.
+
+## Current milestone
+
+Design: `docs/superpowers/specs/2026-08-08-tui-interaction-safety-design.md`
+
+| ID | Severity | Status | Defect | Planned evidence |
+| --- | --- | --- | --- | --- |
+| TUI-001 | high | verified | Default focus prevents immediate typing | reducer startup scenario |
+| TUI-002 | high | verified | `/` and `?` intercept Composer text and can replace a draft | literal path/URL/question tests |
+| TUI-003 | medium | verified | No caret, navigation, grapheme editing, or safe paste | buffer and cursor snapshots |
+| TUI-004 | high | verified | Draft clears before durable dispatch and on unknown command | fail-then-retry runtime test |
+| TUI-005 | high | verified | Medium layout permits invisible Inspector focus | width-boundary focus tests |
+| TUI-006 | critical | verified | Clipped approval content can still be approved | multi-page review-to-end tests |
+| TUI-007 | high | verified | Chat and legacy Cancel dispatch without confirmation | exact-task confirmation tests |
+| TUI-008 | critical | verified | Administration can control a task other than the chat selection | selector A / selection B bridge test |
+| TUI-009 | critical | verified | Refresh failure leaves an online writable-looking snapshot | online/offline/recovery runtime test |
+| TUI-010 | medium | verified | Compact copy confuses height/width and overclaims daemon execution | compact boundary snapshots |
+| TUI-011 | medium | verified | Large task/target lists lack usable selection and viewport | 100-task selection test |
+| TUI-012 | medium | verified | `Ctrl+Space` advertises Pause/Resume but always pauses | typed primary-control test |
+| TUI-013 | medium | verified | History and Full Log labels promise data that is not loaded | truthful loaded-window copy snapshots |
+| TUI-014 | high | deferred | Synchronous IPC can freeze input/render for up to 10 seconds | persistent transport follow-up |
+| TUI-015 | medium | verified | Idle runtime redraws at 20 FPS and ignores Resize/Paste | counting backend and scripted events |
+| TUI-016 | medium | verified | Terminal control/bidi handling lacks an explicit visible application contract | OSC/CSI/C0/C1/bidi snapshots |
+| TUI-017 | medium | deferred | Cold TUI startup can outrun command-consumer readiness | daemon readiness follow-up |
+| TUI-018 | high | verified | Raw-mode `Ctrl+C` is inconsistent and legacy drops modifiers | full-key modifier tests |
+| TUI-019 | medium | deferred | Legacy admin remains actionable in severely clipped layouts | legacy component/responsive follow-up |
+| TUI-020 | medium | deferred | Provider turns lack pending/running progress | projection follow-up |
+| TUI-021 | high | verified | Blocked integration details are unreachable from the review surface | non-approvable card snapshot |
+| TUI-022 | medium | verified | Feedback severity is discarded and can hide read-only state | non-color feedback snapshot |
+| TUI-023 | medium | verified | Task-switcher movement persists before Enter and Esc cannot revert | preview/commit/rollback tests |
+| TUI-024 | medium | verified | Selection persistence error leaves UI and durable selection divergent | runtime rollback test |
+| TUI-025 | high | deferred | Durable messages before the loaded cursor cannot be paged into the TUI | indexed pagination follow-up |
+| TUI-026 | high | verified | `TooSmall` mode can accept paste into a hidden draft | state/runtime hidden-paste tests |
+| TUI-027 | critical | verified | Raw-control and literal-text review documents can sanitize to the same approval fingerprint | plan/integration raw-fingerprint collision tests |
+| TUI-028 | high | verified | Inline Inspector and writable recovery can retain stale local selection authority | wide/narrow rendering and authoritative `Some`/`None` recovery tests |
+| TUI-029 | high | verified | Modified picker commit keys can turn a preview into selection/target authority | modified target/task picker tests |
+| TUI-030 | high | verified | Concurrent `global_doctor` fixtures can exhaust capacity or let singleton work starve an atomic pair | bounded-capacity and pair-priority harness tests |
+| TUI-031 | high | verified | Ignored or no-op paste can leave dirty-draft quit confirmation armed | paste/quit-latch state, runtime, and final WSL PTY tests |
+| TUI-032 | high | verified | Quit confirmation can be disarmed while its imperative warning remains visible | stored-feedback, redraw, task-pane PTY, and final Windows workspace tests |
+| TUI-033 | high | verified | Fixed-viewport runtime re-queries the host terminal size and fails with `WouldBlock` in non-TTY CI | size-failing backend plus fixed Crossterm runtime tests |
+| TUI-034 | medium | verified | Refresh/event tests use wall-clock sleeps, so scheduler overshoot changes state-transition order | exact virtual-clock and repeated runtime-suite tests |
+| TUI-035 | medium | verified | `/tasks` can leave its command draft after a successful commit or clear it when no task was committed | success, same-selection, read-only, empty, disappeared-preview, shortcut, and rollback tests |
+| TUI-036 | medium | verified | Returning to administration reuses the TUI startup configuration instead of reloading current provider/profile settings | two-entry config reload and call-signature contract tests |
+| TUI-037 | high | verified | Refresh, reconciliation, or resize can replace the quit warning while leaving a destructive dirty-draft latch armed | refresh, reconciliation, and resize two-press runtime tests |
+| TUI-038 | medium | verified | Command palette advertises unavailable controls and omits the live `/admin` command | parser/render parity at 60, 80, and 110 columns |
+| TUI-039 | high | verified | Read-only, compact, or compact-Cancel rendering can hide the destructive meaning of the next `Ctrl+C` | 60-column read-only, 38x3 Cancel, and below-threshold no-arm tests |
+
+## Design decisions
+
+- Preserve the existing reducer/effect/driver/render architecture.
+- Clear a Composer draft only after durable action acceptance.
+- Derive focus order from the visible layout.
+- Require the visual end of exact approval content before enabling `y`.
+- Capture task IDs in every destructive or administration transition.
+- Treat any unclassified refresh/dispatch transport failure as local offline and
+  read-only until a valid refresh succeeds.
+- Ignore paste while the layout is `TooSmall`; preserve the hidden draft and
+  dispatch nothing.
+- Compute a private review digest over raw authority and document bytes before
+  presentation sanitation. Do not retain raw controls in the presentation
+  snapshot; the digest only invalidates visually colliding review readiness.
+- On writable recovery, restore selection from the authoritative Inspector,
+  including `None`, clear the local index, and never persist a stale preview.
+- Require unmodified picker commit presses before changing selection or target
+  authority.
+- Treat every paste event as intervening input for dirty-draft quit confirmation,
+  even when layout, focus, overlay, or the byte limit makes the paste a no-op.
+- Keep the dirty-draft quit latch and its warning in sync: accepted intervening
+  keys and paste clear only that exact warning and preserve unrelated feedback.
+- Use Ratatui's authoritative current viewport instead of re-querying the host
+  terminal after construction, including for fixed and in-memory backends.
+- Drive scheduled refresh tests with exact virtual time; production event sources
+  continue to use monotonic wall time at poll and refresh completion boundaries.
+- Treat `/tasks` as a local navigation command: clear it only after a resolvable
+  selection is committed, preserve unrelated `Ctrl+P` drafts, and restore the
+  exact Composer buffer and cursor if selection persistence is uncertain.
+- Reload layered configuration at every administration entry. The legacy TUI
+  entry point cannot accept a startup `ConfigRuntime` snapshot.
+- Keep dirty-draft quit authority coupled to visible copy. Feedback replacement,
+  reconciliation, paste, accepted keys, and resize disarm the old authority.
+  Render `[WARN] Ctrl+C again: discard draft` ahead of lower-priority copy; in
+  compact mode it arms only at 38x3 or larger, where the full warning also fits
+  inside the Cancel overlay. At smaller geometry `q` exits directly; `Esc`
+  closes an active Cancel confirmation before a following `Esc` exits.
+- Render and parse only live palette commands, including `/admin`. Retain the
+  public typed Retry/Checkpoint intents and defensive driver rejection for API
+  compatibility without advertising dead TUI controls.
+- Bound `global_doctor` fake fixtures and prioritize a waiting
+  atomic pair over later singleton admissions.
+- Keep provider behavior identical; no provider-specific TUI policy is introduced.
+- Use deterministic fake/test transports only in automated tests, with the
+  fake-only boundary covering every configured provider.
+- Split asynchronous IPC, real pagination, atomic broadcast, and legacy consolidation
+  into follow-up changes rather than weakening this milestone's reviewability.
+
+## Audit evidence
+
+- `cargo test -p orchestrator-tui` on the baseline: 42 passed, 0 failed.
+- Wide/Medium/Narrow/TooSmall layout code and reducer behavior were inspected against
+  the authoritative tree.
+- The production driver ignores the refresh cursor and performs blocking IPC on the
+  render thread; these are recorded as TUI-025 and TUI-014 rather than misrepresented
+  as fixed here.
+- The baseline relied on Ratatui filtering without an application-visible escape
+  contract. TUI-016 is now verified by application-boundary control/bidi snapshots
+  and TestBackend/Crossterm byte checks without claiming confirmed OSC execution.
+- No real Codex, Claude, Gemini, or Agy inference was invoked during this audit.
+- The fake-only guard applies to every configured provider, not only the provider
+  named by a scenario; automated evidence must never fall through to a real CLI.
+- Historical Windows gates at exact HEAD `8a146ab` passed: fmt, warning-denied full
+  workspace Clippy, and the required full-workspace test retry (60 top-level
+  sections, 1,154 passed, 0 failed, 1 intentional ignored). The first full-test
+  attempt is retained as non-authoritative diagnostics: Windows OS error 5
+  occurred before executable startup, while direct listing, the focused 1-of-1
+  test, and the uncontended full retry all passed.
+- Historical WSL source qualification at exact commit
+  `8a146ab9f7d345339063e9d324f405e05c07f934` and tree
+  `8fd59f5ac83c7aeb63ed56d743f055b8168a35ab`
+  passed the focused TUI/CLI/reconnect suites, warning-denied workspace Clippy,
+  uncontended 36-test `global_doctor`, isolated install, real bracketed-paste PTY,
+  database/process cleanup, and the 75-of-75 final verifier. Commit `3b03067`
+  superseded that source candidate with the TUI-031 correction.
+- Historical full WSL parent qualification at exact commit
+  `3b030675044331bc62d8c34b8bd83cbfe3a43755` and tree
+  `2488c373707245f8129cfa6b3a248f1bda38b662` passed 229 TUI tests plus 2
+  doctests, the CLI/reconnect suites, warning-denied workspace Clippy,
+  uncontended 36-test `global_doctor`, isolated install, the TUI-031 real-paste
+  PTY scenario, database/process cleanup, and the 95-of-95 verifier.
+- Current 141a WSL delta qualification at exact commit
+  `141a68b4a891370b0ad879bd26b6b781e8af0ec1` and tree
+  `65f9e4ed2c14a2c179333b4a1858d143a1ea1872` passed 234 TUI tests plus 2
+  doctests, the CLI/reconnect suites, warning-denied workspace Clippy, isolated
+  install, the Tasks-pane TUI-032 paste/warning PTY, cleanup, and the 214-of-214
+  verifier. The exact delta touches only TUI runtime/state; the unchanged 3b
+  `global_doctor` result is inherited scope evidence and was not rerun or
+  relabeled as a WSL 141a execution. Final 141a Windows gates then passed fmt,
+  warning-denied workspace Clippy, 67 npm tests, and the authoritative full Cargo
+  retry with 1,160 top-level passes, 0 failures, and 1 intentional ignore. That
+  Windows retry executed `global_doctor` at 36 of 36 and `global_plan_first` at
+  10 of 10. No result makes a deployed-nightly claim.
+- PR #26 CI at source/docs HEAD `89ed2eb` reproduced TUI-033 and TUI-034 twice:
+  both Ubuntu jobs failed the fixed-Crossterm runtime test with OS error 11
+  `WouldBlock`, while both macOS jobs failed it with OS error 35 and five
+  scheduler-sensitive refresh scenarios. Both Windows jobs passed. The failures
+  occurred in the fake-only `Test without provider credentials` step; formatting
+  and warning-denied Clippy passed on all three platforms.
+- Exact correction commit `797a60bc9de40c92ebe8c25ae67fd018fd0e4995`
+  passed final Windows formatting, warning-denied workspace Clippy, 67 npm tests,
+  the full all-feature workspace suite, and 20 repeated runs of all 45 runtime
+  tests. The same archived source passed WSL formatting, TUI 237+2, CLI 100,
+  reconnect 3, and warning-denied workspace Clippy. The archive SHA-256 was
+  `55bb42ae147f2a6b241716814d23e0872c1ae5f19111c014a17eb146be4c006f`.
+- Review-follow-up code commit `34da123d56488bffa4b9872a2b014f49a27e1368`
+  (tree `b44280ac299849ee898eab0793e4f64f3e1446a1`) fixes TUI-035..039.
+  Final Windows formatting, warning-denied workspace Clippy, and the full
+  all-feature workspace suite exited 0 in one 773.6-second command; named results
+  include TUI 252 passed plus 2 doctests with 1 intentional benchmark ignored,
+  CLI 109 passed, `global_doctor` 36 passed, and `global_plan_first` 10 passed.
+  npm passed 67 of 67. The exact 8,202,240-byte archive SHA-256
+  `908ca4f0afb8e44b86b92bc0a02eb2ac2779c90c647bfc44411c15945549c137`
+  extracted as 386 files to a WSL-native path. Ubuntu 24.04.3 / WSL2 then passed
+  formatting, TUI 252 plus 2 doctests, Linux CLI 102, reconnect 3, and
+  warning-denied workspace Clippy with no provider executable on the restricted
+  PATH, no provider credentials, no residual product process, and no socket.
+
+## Update log
+
+- 2026-08-08: Created the focused TUI tracker from architecture, terminal-resilience,
+  and user-scenario audits. Selected the safety-first interaction design and separated
+  transport/pagination/legacy follow-ups.
+- 2026-08-08 UTC / 2026-08-09 KST: Focused Windows verification at final code
+  candidate `bb75ee1f9d8789b3bbe9430a64ef5b9bb3adb5fe` passed 327 tests with 0
+  failures and one explicitly manual benchmark ignored. The earlier `fb4a50c`
+  evidence is retained but superseded after WSL exposed Linux-only fixture-helper
+  warnings. This entire candidate is now historical and superseded by `8a146ab`.
+- 2026-08-09: Review corrections at `654b48a` added TUI-026..029. The
+  `global_doctor` harness was bounded at `5498754` and then superseded by
+  pair-priority fairness at `8a146ab`. The now-historical Windows evidence at `8a146ab`
+  includes TUI 228+2, CLI bridge 107, `global_doctor` 36 in 96.75 seconds,
+  both focused fairness tests, focused Clippy, and all three required Cargo gates.
+  The authoritative full-workspace retry passed 1,154 tests with no failures.
+  WSL source verification passed at that same historical commit with manifest
+  SHA-256 `c782b91d289787d80bcfd803bb3307695f630d2ca987ab39bbd5ad7216e5aa99`.
+  The then-named non-deferred items were `verified` at that exact candidate;
+  deferred items remain assigned to their named follow-ups. See
+  `docs/qa/tui-windows-wsl-verification-2026-08-08.md`.
+- 2026-08-09: Independent final review found TUI-031: an ignored or no-op paste
+  did not break the advertised consecutive-`Ctrl+C` sequence. Four reducer
+  scenarios failed before the correction and five reducer/runtime scenarios
+  passed afterward at `3b03067`. Final WSL exact-source requalification then
+  passed the real `TooSmall` paste-disarm sequence: pre-paste quit warning,
+  ignored paste with the exact draft preserved, restored `INFO` without `WARN`,
+  and a newly required first/second `Ctrl+C` sequence. TUI-031 is now `verified`.
+  That historical 3b manifest SHA-256 is
+  `03d6f0ede67ae792304f405d6d76374a318ed118ad8b87851ffe7ff912ea625f`.
+- 2026-08-09: A fresh final review found TUI-032: the TUI correctly disarmed the
+  quit latch but could leave the imperative "press Ctrl+C again" warning visible.
+  Stored-feedback and ignored-key redraw tests failed before the correction and
+  the full TUI suite passed 234 tests afterward at `141a68b`. Exact-source WSL
+  delta qualification then passed the Tasks-pane paste scenario: the stale
+  warning cleared and redrew after ignored paste, and the next `Ctrl+C` armed a
+  new warning before the following press exited. Its manifest SHA-256 is
+  `dd4ef4bd83ecc48a37bf4f71bd6c08462eabb73bfe33ef3cf298803d77b1e938`.
+  Final 141a Windows/repository gates then passed. The authoritative full Cargo
+  retry SHA-256 is
+  `8d50f304a4daafda506d96389c5094bd07a2c7e2de3c285e21a1677a87b5aa93`;
+  the first attempt's pre-start Git OS error 5 is retained as non-authoritative
+  diagnostics. TUI-032 is now `verified`.
+- 2026-08-09: The first PR #26 CI run found TUI-033 and TUI-034. Root-cause
+  analysis traced TUI-033 to `run_loop_with_state` calling `Backend::size()`
+  after Ratatui had already established a fixed viewport, and TUI-034 to
+  `ScheduledEvents` sleeping on the host clock. The focused correction now uses
+  the current Ratatui frame area and an exact event-source test clock. Portable
+  size-failure and clock regressions pass, the final local TUI suite passes 237
+  tests with one intentional ignore, and 20 repeated 45-test runtime suites pass.
+  Exact-source Windows and WSL gates plus a final independent 0/0/0 review now
+  pass; TUI-033 and TUI-034 are `verified`.
+- 2026-08-09: GitHub review and adjacent-scenario auditing found TUI-035..039.
+  The corrections make `/tasks` commit-aware and rollback-exact, reload config
+  on every administration entry, keep the dirty-draft latch synchronized with
+  visible feedback across async refresh and resize, align the palette with live
+  commands, and refuse to arm destructive `Ctrl+C` confirmation when its full
+  short warning cannot be rendered. Deterministic RED tests reproduced every
+  path before the corrections. Exact-source Windows and WSL gates at `34da123`
+  and a final independent Critical/Important/Minor 0/0/0 review passed; all five
+  items are `verified` for source. PR merge and deployed-nightly qualification
+  remain Task 10 step 5 and are not claimed here.

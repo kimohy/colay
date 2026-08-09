@@ -8,9 +8,12 @@ license.workspace = true
 
 [dependencies]
 crossterm.workspace = true
-ratatui.workspace = true
+ratatui = { workspace = true, features = ["unstable-rendered-line-info"] }
 serde.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
+unicode-segmentation.workspace = true
+unicode-width.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

@@ -11,8 +11,6 @@ pub enum PaletteCommand {
     Resume,
     Cancel,
     Handover,
-    Retry,
-    Checkpoint,
     Provider,
     Admin,
 }
@@ -29,8 +27,6 @@ pub fn parse_palette_command(value: &str) -> Option<PaletteCommand> {
         "/resume" => Some(PaletteCommand::Resume),
         "/cancel" => Some(PaletteCommand::Cancel),
         "/handover" => Some(PaletteCommand::Handover),
-        "/retry" => Some(PaletteCommand::Retry),
-        "/checkpoint" => Some(PaletteCommand::Checkpoint),
         "/provider" => Some(PaletteCommand::Provider),
         "/admin" => Some(PaletteCommand::Admin),
         _ => None,
@@ -99,13 +95,13 @@ mod tests {
             ("/resume", PaletteCommand::Resume),
             ("/cancel", PaletteCommand::Cancel),
             ("/handover", PaletteCommand::Handover),
-            ("/retry", PaletteCommand::Retry),
-            ("/checkpoint", PaletteCommand::Checkpoint),
             ("/provider", PaletteCommand::Provider),
             ("/admin", PaletteCommand::Admin),
         ] {
             assert_eq!(parse_palette_command(value), Some(expected));
         }
-        assert_eq!(parse_palette_command("/unknown"), None);
+        for unsupported in ["/retry", "/checkpoint", "/unknown"] {
+            assert_eq!(parse_palette_command(unsupported), None);
+        }
     }
 }

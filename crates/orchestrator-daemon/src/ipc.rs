@@ -2777,9 +2777,13 @@ fn workspace_dashboard(database: &Database, request: &IpcRequest) -> Result<Valu
     })?;
     let payload = serde_json::from_value::<WorkspaceDashboardPayload>(request.payload.clone())?;
     let workspace = database.workspace(workspace_id);
-    let tasks = if let Some(task_id) = payload.task_id {
-        let task_id =
-            TaskId::from_str(&task_id).map_err(|error| IpcError::Protocol(error.to_string()))?;
+    let selected_task_id = payload
+        .task_id
+        .as_deref()
+        .map(TaskId::from_str)
+        .transpose()
+        .map_err(|error| IpcError::Protocol(error.to_string()))?;
+    let tasks = if let Some(task_id) = selected_task_id {
         workspace
             .load_task(task_id)?
             .into_iter()
@@ -2791,7 +2795,6 @@ fn workspace_dashboard(database: &Database, request: &IpcRequest) -> Result<Valu
             limit: 100,
         })?
     };
-    let selected_task_id = tasks.first().map(|task| task.task_id);
     let routing = selected_task_id
         .map(|task_id| workspace.list_routing_audits(task_id, 1))
         .transpose()?
@@ -3142,7 +3145,7 @@ mod tests {
         TASK_STREAM_INTERLEAVE_HOOK, TaskStreamInterleaveHook, WorkspaceDoctorLookup,
         WorkspaceDoctorLookupPayload, WriterBackend, WriterIngress, dispatch_read_request,
         dispatch_request, handle_connection, process_writer_request, resume_workspace_task,
-        workspace_conversation, workspace_doctor_lookup, workspace_projection,
+        workspace_conversation, workspace_dashboard, workspace_doctor_lookup, workspace_projection,
     };
     #[cfg(windows)]
     use super::{
@@ -3153,7 +3156,7 @@ mod tests {
     use orchestrator_state::{
         DaemonLeaseRequest, DaemonStatus, Database, DatabaseHealth, GlobalStatePaths,
         LegacyImporter, NewSessionRecord, NewTaskRecord, RepositoryStatePaths, RootConfig,
-        StateEnvironment, WorkspaceId, WorkspaceReadRequest,
+        RoutingAuditRecord, StateEnvironment, WorkspaceId, WorkspaceReadRequest,
     };
 
     #[derive(serde::Deserialize)]
@@ -4020,6 +4023,82 @@ mod tests {
             Some("IPC request exceeds the one MiB limit")
         );
         server_task.await??;
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_dashboard_null_selector_lists_overview_without_task_projection_and_explicit_selector_is_exact()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let database = Database::open_in_memory()?;
+        database.migrate_with_backup(std::path::Path::new("unused"))?;
+        let repository = tempfile::tempdir()?;
+        let workspace_id = database
+            .resolve_repository_workspace(repository.path())?
+            .workspace_id;
+        let workspace = database.workspace(workspace_id);
+        let now = Utc::now();
+        let task_a = TaskId::new();
+        let task_b = TaskId::new();
+
+        for (task_id, objective) in [(task_a, "overview task A"), (task_b, "overview task B")] {
+            let envelope = TaskEnvelope::new(objective, objective, now);
+            workspace.create_task(&NewTaskRecord {
+                task_id,
+                schema_version: SchemaVersion::V1.to_owned(),
+                state: TaskState::Running,
+                objective: envelope.objective.clone(),
+                original_request_redacted: envelope.original_request_redacted.clone(),
+                envelope,
+                created_at: now,
+            })?;
+        }
+        for (task_id, decision_id) in [(task_a, "route-a"), (task_b, "route-b")] {
+            workspace.record_routing_audit(&RoutingAuditRecord {
+                decision_id: decision_id.to_owned(),
+                task_id,
+                schema_version: SchemaVersion::V1.to_owned(),
+                selected_provider: None,
+                model_profile: None,
+                effort: None,
+                difficulty: "simple".to_owned(),
+                risks: serde_json::json!([]),
+                candidates: serde_json::json!([]),
+                policy: serde_json::json!({"name": "test"}),
+                downgraded: false,
+                rationale: serde_json::json!([decision_id]),
+                decided_at: now,
+            })?;
+        }
+
+        let overview = workspace_dashboard(
+            &database,
+            &IpcRequest {
+                schema_version: IPC_SCHEMA_VERSION,
+                request_id: "dashboard-overview".to_owned(),
+                workspace_id: Some(workspace_id),
+                action: "workspace.dashboard".to_owned(),
+                payload: serde_json::json!({"task_id": null, "defaults": []}),
+            },
+        )?;
+        assert_eq!(overview["tasks"].as_array().map(Vec::len), Some(2));
+        assert!(overview["routing"].is_null());
+        assert!(overview["handover"].is_null());
+        assert_eq!(overview["handover_count"], 0);
+        assert!(overview["verification"].is_null());
+
+        let explicit = workspace_dashboard(
+            &database,
+            &IpcRequest {
+                schema_version: IPC_SCHEMA_VERSION,
+                request_id: "dashboard-task-b".to_owned(),
+                workspace_id: Some(workspace_id),
+                action: "workspace.dashboard".to_owned(),
+                payload: serde_json::json!({"task_id": task_b, "defaults": []}),
+            },
+        )?;
+        assert_eq!(explicit["tasks"].as_array().map(Vec::len), Some(1));
+        assert_eq!(explicit["tasks"][0]["task_id"], task_b.to_string());
+        assert_eq!(explicit["routing"]["decision_id"], "route-b");
         Ok(())
     }
 

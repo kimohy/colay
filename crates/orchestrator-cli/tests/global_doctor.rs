@@ -2,10 +2,13 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env, fs,
+    env,
+    ffi::OsStr,
+    fs,
     io::{Read as _, Seek as _, SeekFrom},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
+    sync::{Condvar, Mutex, mpsc},
     time::Duration,
 };
 
@@ -61,12 +64,124 @@ const LEGACY_IMPORT_DETAIL_MAX_CHARS: usize = 256;
 const LEGACY_IMPORT_INCOMPLETE_PROPOSAL_DETAIL: &str = "legacy import source has an incomplete proposal seal; restore the repository-local database from a trusted backup or repair it, then rerun `colay doctor`";
 const LEGACY_IMPORT_INVALID_SOURCE_DETAIL: &str = "legacy import source failed integrity validation; restore the repository-local database from a trusted backup or repair it, then rerun `colay doctor`";
 const LEGACY_IMPORT_INVALID_DURABLE_EVIDENCE_DETAIL: &str = "legacy import durable evidence failed integrity validation; restore the user-global database and published import from a trusted backup or repair them, then rerun `colay doctor`";
+const DOCTOR_FIXTURE_CAPACITY: usize = 2;
+
+static DOCTOR_FIXTURE_GATE: DoctorFixtureGate = DoctorFixtureGate::new();
+
+struct DoctorFixtureGate {
+    state: Mutex<DoctorFixtureGateState>,
+    available: Condvar,
+}
+
+struct DoctorFixtureGateState {
+    active: usize,
+    waiting_pairs: usize,
+    waiting_singletons: usize,
+}
+
+struct DoctorFixturePermit<'a> {
+    gate: &'a DoctorFixtureGate,
+}
+
+impl DoctorFixtureGate {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(DoctorFixtureGateState {
+                active: 0,
+                waiting_pairs: 0,
+                waiting_singletons: 0,
+            }),
+            available: Condvar::new(),
+        }
+    }
+
+    fn acquire<const N: usize>(&self) -> [DoctorFixturePermit<'_>; N] {
+        assert!(N > 0 && N <= DOCTOR_FIXTURE_CAPACITY);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if N == DOCTOR_FIXTURE_CAPACITY {
+            state.waiting_pairs += 1;
+        } else {
+            state.waiting_singletons += 1;
+        }
+        self.available.notify_all();
+        let mut state = self
+            .available
+            .wait_while(state, |state| !Self::can_admit::<N>(state))
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if N == DOCTOR_FIXTURE_CAPACITY {
+            assert!(state.waiting_pairs > 0, "pair waiter count underflowed");
+            state.waiting_pairs -= 1;
+        } else {
+            assert!(
+                state.waiting_singletons > 0,
+                "singleton waiter count underflowed"
+            );
+            state.waiting_singletons -= 1;
+        }
+        state.active += N;
+        std::array::from_fn(|_| DoctorFixturePermit { gate: self })
+    }
+
+    fn try_acquire<const N: usize>(&self) -> Option<[DoctorFixturePermit<'_>; N]> {
+        assert!(N > 0 && N <= DOCTOR_FIXTURE_CAPACITY);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !Self::can_admit::<N>(&state) {
+            return None;
+        }
+        state.active += N;
+        Some(std::array::from_fn(|_| DoctorFixturePermit { gate: self }))
+    }
+
+    fn can_admit<const N: usize>(state: &DoctorFixtureGateState) -> bool {
+        state.active.saturating_add(N) <= DOCTOR_FIXTURE_CAPACITY
+            && (N == DOCTOR_FIXTURE_CAPACITY || state.waiting_pairs == 0)
+    }
+
+    fn wait_for_waiters(&self, pairs: usize, singletons: usize) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (state, _) = self
+            .available
+            .wait_timeout_while(state, Duration::from_secs(10), |state| {
+                state.waiting_pairs < pairs || state.waiting_singletons < singletons
+            })
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.waiting_pairs >= pairs && state.waiting_singletons >= singletons
+    }
+}
+
+impl Drop for DoctorFixturePermit<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .gate
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(remaining) = state.active.checked_sub(1) {
+            state.active = remaining;
+        }
+        drop(state);
+        // Waiters can request either one permit or an atomic pair, so every
+        // release must let both request sizes re-check the available capacity.
+        self.gate.available.notify_all();
+    }
+}
 
 struct DoctorFixture {
     _temp: tempfile::TempDir,
     root: PathBuf,
     repository: PathBuf,
     colay_home: PathBuf,
+    // Field order keeps the permit through daemon shutdown and temporary-directory cleanup.
+    _permit: DoctorFixturePermit<'static>,
 }
 
 struct FutureWalState {
@@ -135,6 +250,18 @@ impl LegacyDoctorMutationSnapshot {
 
 impl DoctorFixture {
     fn new() -> Result<Self> {
+        let [permit] = DOCTOR_FIXTURE_GATE.acquire::<1>();
+        Self::new_with_permit(permit)
+    }
+
+    fn new_pair() -> Result<(Self, Self)> {
+        let [first_permit, second_permit] = DOCTOR_FIXTURE_GATE.acquire::<2>();
+        let first = Self::new_with_permit(first_permit)?;
+        let second = Self::new_with_permit(second_permit)?;
+        Ok((first, second))
+    }
+
+    fn new_with_permit(permit: DoctorFixturePermit<'static>) -> Result<Self> {
         let temp = tempfile::tempdir()?;
         let root = fs::canonicalize(temp.path())?;
         let repository = root.join("repository");
@@ -145,6 +272,7 @@ impl DoctorFixture {
             root,
             repository,
             colay_home,
+            _permit: permit,
         })
     }
 
@@ -324,8 +452,16 @@ impl DoctorFixture {
         args: [&str; N],
         marker: Option<&Path>,
     ) -> Result<Output> {
-        let mut stdout = tempfile::tempfile()?;
-        let mut stderr = tempfile::tempfile()?;
+        let command = self.colay_command(repository, args, marker)?;
+        Self::run_colay_command(command)
+    }
+
+    fn colay_command<const N: usize>(
+        &self,
+        repository: &Path,
+        args: [&str; N],
+        marker: Option<&Path>,
+    ) -> Result<Command> {
         #[cfg(windows)]
         let system_root = env::var_os("SystemRoot").context("SystemRoot is not set")?;
         #[cfg(not(windows))]
@@ -346,12 +482,38 @@ impl DoctorFixture {
             .env("PATHEXT", ".EXE;.CMD")
             .env("SystemRoot", system_root)
             .env("TEMP", &self.root)
-            .env("TMP", &self.root)
-            .stdout(Stdio::from(stdout.try_clone()?))
-            .stderr(Stdio::from(stderr.try_clone()?));
+            .env("TMP", &self.root);
         if let Some(marker) = marker {
             command.env("COLAY_TEST_LEGACY_INSPECT_MARKER", marker);
         }
+        Ok(command)
+    }
+
+    fn colay_command_with_bounded_workspace_register_wait<const N: usize>(
+        &self,
+        repository: &Path,
+        args: [&str; N],
+    ) -> Result<Command> {
+        let mut command = self.colay_command(repository, args, None)?;
+        command.env("COLAY_TEST_WORKSPACE_REGISTER_RESPONSE_TIMEOUT_MS", "30000");
+        Ok(command)
+    }
+
+    fn colay_in_with_bounded_workspace_register_wait<const N: usize>(
+        &self,
+        repository: &Path,
+        args: [&str; N],
+    ) -> Result<Output> {
+        let command = self.colay_command_with_bounded_workspace_register_wait(repository, args)?;
+        Self::run_colay_command(command)
+    }
+
+    fn run_colay_command(mut command: Command) -> Result<Output> {
+        let mut stdout = tempfile::tempfile()?;
+        let mut stderr = tempfile::tempfile()?;
+        command
+            .stdout(Stdio::from(stdout.try_clone()?))
+            .stderr(Stdio::from(stderr.try_clone()?));
         let status = command.status().context("failed to invoke colay")?;
         stdout.seek(SeekFrom::Start(0))?;
         stderr.seek(SeekFrom::Start(0))?;
@@ -542,6 +704,13 @@ fn fake_provider_binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_colay-e2e-fake-provider"))
 }
 
+fn command_environment<'a>(command: &'a Command, name: &str) -> Option<&'a OsStr> {
+    command
+        .get_envs()
+        .find(|(key, _)| *key == OsStr::new(name))
+        .and_then(|(_, value)| value)
+}
+
 fn toml_path(path: &Path) -> String {
     format!(
         "\"{}\"",
@@ -570,6 +739,143 @@ fn temporary_directory_entries(path: &Path) -> Result<Vec<PathBuf>> {
         .collect::<Vec<_>>();
     entries.sort();
     Ok(entries)
+}
+
+#[test]
+fn doctor_fixture_scopes_bounded_registration_wait_to_opted_in_commands() -> Result<()> {
+    let fixture = DoctorFixture::new()?;
+    let ordinary = fixture.colay_command(&fixture.repository, ["--json", "doctor"], None)?;
+    let opted_in = fixture.colay_command_with_bounded_workspace_register_wait(
+        &fixture.repository,
+        ["--json", "doctor"],
+    )?;
+
+    for command in [&ordinary, &opted_in] {
+        assert_eq!(
+            command_environment(command, "COLAY_TEST_FAKE_PROVIDERS_ONLY"),
+            Some(OsStr::new("1"))
+        );
+    }
+    assert_eq!(
+        command_environment(
+            &ordinary,
+            "COLAY_TEST_WORKSPACE_REGISTER_RESPONSE_TIMEOUT_MS"
+        ),
+        None
+    );
+    assert_eq!(
+        command_environment(
+            &opted_in,
+            "COLAY_TEST_WORKSPACE_REGISTER_RESPONSE_TIMEOUT_MS"
+        ),
+        Some(OsStr::new("30000"))
+    );
+    Ok(())
+}
+
+#[test]
+fn doctor_fixture_gate_admits_two_lifecycles_and_reuses_released_capacity() -> Result<()> {
+    let gate = DoctorFixtureGate::new();
+    let [first, second] = gate
+        .try_acquire::<2>()
+        .context("fresh doctor fixture gate did not admit two lifecycles")?;
+    assert!(gate.try_acquire::<1>().is_none());
+
+    drop(first);
+    let [replacement] = gate
+        .try_acquire::<1>()
+        .context("doctor fixture gate did not reuse released capacity")?;
+    assert!(gate.try_acquire::<1>().is_none());
+
+    drop(second);
+    drop(replacement);
+    let pair = gate
+        .try_acquire::<2>()
+        .context("doctor fixture gate did not restore its full capacity")?;
+    drop(pair);
+    Ok(())
+}
+
+#[test]
+fn doctor_fixture_gate_reserves_capacity_for_a_waiting_pair() -> Result<()> {
+    let gate = DoctorFixtureGate::new();
+    let [held] = gate
+        .try_acquire::<1>()
+        .context("fresh doctor fixture gate did not admit one lifecycle")?;
+    let (acquired_sender, acquired_receiver) = mpsc::channel();
+    let (release_pair_sender, release_pair_receiver) = mpsc::channel();
+
+    std::thread::scope(|scope| {
+        let pair_gate = &gate;
+        let pair_acquired_sender = acquired_sender.clone();
+        let pair_waiter = scope.spawn(move || -> Result<()> {
+            let pair = pair_gate.acquire::<2>();
+            pair_acquired_sender
+                .send("pair")
+                .context("pair acquisition receiver disappeared")?;
+            release_pair_receiver
+                .recv()
+                .context("pair release sender disappeared")?;
+            drop(pair);
+            Ok(())
+        });
+
+        assert!(
+            gate.wait_for_waiters(1, 0),
+            "pair did not register as waiting before the watchdog elapsed"
+        );
+        let singleton_gate = &gate;
+        let singleton_acquired_sender = acquired_sender.clone();
+        let singleton_waiter = scope.spawn(move || -> Result<()> {
+            let singleton = singleton_gate.acquire::<1>();
+            singleton_acquired_sender
+                .send("singleton")
+                .context("singleton acquisition receiver disappeared")?;
+            drop(singleton);
+            Ok(())
+        });
+        assert!(
+            gate.wait_for_waiters(1, 1),
+            "blocking singleton did not remain queued behind the registered pair"
+        );
+
+        drop(held);
+        assert_eq!(
+            acquired_receiver
+                .recv_timeout(Duration::from_secs(10))
+                .context("neither waiter acquired the released capacity")?,
+            "pair",
+            "blocking singleton overtook the registered atomic pair"
+        );
+        assert!(matches!(
+            acquired_receiver.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        release_pair_sender
+            .send(())
+            .context("pair waiter disappeared before release")?;
+        assert_eq!(
+            acquired_receiver
+                .recv_timeout(Duration::from_secs(10))
+                .context("singleton did not acquire after the pair released")?,
+            "singleton"
+        );
+        match pair_waiter.join() {
+            Ok(result) => result?,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+        match singleton_waiter.join() {
+            Ok(result) => result?,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+        Ok::<(), anyhow::Error>(())
+    })?;
+
+    let pair = gate
+        .try_acquire::<2>()
+        .context("doctor fixture gate was not reusable after the pair released its permits")?;
+    drop(pair);
+    Ok(())
 }
 
 fn published_import_metadata(fixture: &DoctorFixture) -> Result<BTreeSet<(PathBuf, u64, String)>> {
@@ -1491,9 +1797,8 @@ fn legacy_import_doctor_directs_source_corruption_to_repository_recovery_without
 
 #[test]
 fn daemon_fixtures_with_distinct_homes_start_concurrently() -> Result<()> {
-    let first = DoctorFixture::new()?;
+    let (first, second) = DoctorFixture::new_pair()?;
     first.configure_fake_providers()?;
-    let second = DoctorFixture::new()?;
     second.configure_fake_providers()?;
     let (first_start, second_start) = std::thread::scope(|scope| {
         let first_start = scope.spawn(|| first.colay(["daemon", "start"]));
@@ -1692,7 +1997,8 @@ fn incumbent_daemon_imports_a_distinct_second_workspace_before_returning() -> Re
     )?;
     let source_before = sqlite_family_content_snapshot(&legacy_database)?;
 
-    let status = fixture.colay_in(&second_repository, ["--json", "status"])?;
+    let status = fixture
+        .colay_in_with_bounded_workspace_register_wait(&second_repository, ["--json", "status"])?;
     assert!(
         status.status.success(),
         "{}",
