@@ -69,6 +69,10 @@ pub enum WorkspaceExit {
 trait EventSource {
     fn poll(&mut self, timeout: Duration) -> io::Result<bool>;
     fn read(&mut self) -> io::Result<Event>;
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
 }
 
 struct CrosstermEvents;
@@ -151,33 +155,47 @@ where
         .map_err(|error| TuiError::InvalidControlInput(error.to_string()))?;
     let mut snapshot = presentation.snapshot;
     state.reconcile_presented_snapshot(&snapshot, presentation.review_fingerprints);
-    let mut last_refresh = Instant::now();
-    let terminal_size = terminal.size()?;
-    let mut area = Rect::new(0, 0, terminal_size.width, terminal_size.height);
+    let mut last_refresh = events.now();
+    let mut area = terminal.get_frame().area();
     state.reconcile_layout(area);
     let mut dirty = true;
     let mut safety = RuntimeSafety::default();
 
     loop {
-        if last_refresh.elapsed() >= SNAPSHOT_REFRESH_INTERVAL {
-            dirty |= refresh_snapshot(driver, &mut snapshot, state, &mut last_refresh, &mut safety);
+        if events.now().saturating_duration_since(last_refresh) >= SNAPSHOT_REFRESH_INTERVAL {
+            dirty |= refresh_snapshot_with_completion(
+                driver,
+                &mut snapshot,
+                state,
+                &mut last_refresh,
+                &mut safety,
+                |_, _| events.now(),
+            );
         }
         if dirty {
             terminal.draw(|frame| render_workspace(frame, &snapshot, state))?;
             dirty = false;
         }
-        let remaining_refresh = SNAPSHOT_REFRESH_INTERVAL.saturating_sub(last_refresh.elapsed());
+        let remaining_refresh = SNAPSHOT_REFRESH_INTERVAL
+            .saturating_sub(events.now().saturating_duration_since(last_refresh));
         let event_ready = events.poll(INPUT_POLL_INTERVAL.min(remaining_refresh))?;
-        if last_refresh.elapsed() >= SNAPSHOT_REFRESH_INTERVAL {
-            dirty |= refresh_snapshot(driver, &mut snapshot, state, &mut last_refresh, &mut safety);
+        if events.now().saturating_duration_since(last_refresh) >= SNAPSHOT_REFRESH_INTERVAL {
+            dirty |= refresh_snapshot_with_completion(
+                driver,
+                &mut snapshot,
+                state,
+                &mut last_refresh,
+                &mut safety,
+                |_, _| events.now(),
+            );
         }
         if !event_ready {
             continue;
         }
         match events.read()? {
             Event::Resize(width, height) => {
-                area = Rect::new(0, 0, width, height);
-                terminal.resize(area)?;
+                terminal.resize(Rect::new(0, 0, width, height))?;
+                area = terminal.get_frame().area();
                 state.reconcile_layout(area);
                 dirty = true;
             }
@@ -214,6 +232,7 @@ where
                     state,
                     &mut last_refresh,
                     &mut safety,
+                    events,
                 ) {
                     RuntimeEffect::Continue(effect_dirty) => {
                         dirty |= effect_dirty || state.feedback() != previous_feedback.as_ref();
@@ -243,13 +262,14 @@ fn apply_local_effect(effect: UiEffect, state: &mut WorkspaceState) -> bool {
     }
 }
 
-fn apply_runtime_effect<D: WorkspaceDriver>(
+fn apply_runtime_effect<D: WorkspaceDriver, E: EventSource>(
     effect: UiEffect,
     driver: &mut D,
     snapshot: &mut WorkspaceSnapshot,
     state: &mut WorkspaceState,
     last_refresh: &mut Instant,
     safety: &mut RuntimeSafety,
+    events: &E,
 ) -> RuntimeEffect {
     match effect {
         UiEffect::None => RuntimeEffect::Continue(false),
@@ -276,7 +296,14 @@ fn apply_runtime_effect<D: WorkspaceDriver>(
                     state.clear_composer();
                 }
                 state.set_feedback(feedback);
-                let _ = refresh_snapshot(driver, snapshot, state, last_refresh, safety);
+                let _ = refresh_snapshot_with_completion(
+                    driver,
+                    snapshot,
+                    state,
+                    last_refresh,
+                    safety,
+                    |_, _| events.now(),
+                );
                 RuntimeEffect::Continue(true)
             }
             Ok(DispatchOutcome::Rejected(feedback)) => {
@@ -291,18 +318,6 @@ fn apply_runtime_effect<D: WorkspaceDriver>(
             )),
         },
     }
-}
-
-fn refresh_snapshot<D: WorkspaceDriver>(
-    driver: &mut D,
-    snapshot: &mut WorkspaceSnapshot,
-    state: &mut WorkspaceState,
-    last_refresh: &mut Instant,
-    safety: &mut RuntimeSafety,
-) -> bool {
-    refresh_snapshot_with_completion(driver, snapshot, state, last_refresh, safety, |_, _| {
-        Instant::now()
-    })
 }
 
 fn refresh_snapshot_with_completion<D, F>(
@@ -580,6 +595,7 @@ mod tests {
     struct ScheduledEvents {
         events: VecDeque<(Duration, Event)>,
         timeouts: Arc<Mutex<Vec<Duration>>>,
+        now: Instant,
     }
 
     impl ScheduledEvents {
@@ -587,6 +603,7 @@ mod tests {
             Self {
                 events: events.into_iter().collect(),
                 timeouts: Arc::new(Mutex::new(Vec::new())),
+                now: Instant::now(),
             }
         }
     }
@@ -601,10 +618,8 @@ mod tests {
                 return Ok(false);
             };
             let elapsed = timeout.min(*remaining);
-            if !elapsed.is_zero() {
-                std::thread::sleep(elapsed);
-                *remaining = remaining.saturating_sub(elapsed);
-            }
+            self.now += elapsed;
+            *remaining = remaining.saturating_sub(elapsed);
             Ok(remaining.is_zero())
         }
 
@@ -614,11 +629,19 @@ mod tests {
                 .map(|(_, event)| event)
                 .ok_or_else(|| io::Error::other("scheduled events exhausted"))
         }
+
+        fn now(&self) -> Instant {
+            self.now
+        }
     }
 
     struct CountingBackend {
         inner: TestBackend,
         frames: Arc<Mutex<usize>>,
+    }
+
+    struct SizeFailingBackend {
+        inner: TestBackend,
     }
 
     impl CountingBackend {
@@ -671,6 +694,50 @@ mod tests {
                 .frames
                 .lock()
                 .map_err(|_| io::Error::other("frame counter was poisoned"))? += 1;
+            self.inner.flush()
+        }
+    }
+
+    impl Backend for SizeFailingBackend {
+        fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
+        where
+            I: Iterator<Item = (u16, u16, &'a Cell)>,
+        {
+            self.inner.draw(content)
+        }
+
+        fn hide_cursor(&mut self) -> io::Result<()> {
+            self.inner.hide_cursor()
+        }
+
+        fn show_cursor(&mut self) -> io::Result<()> {
+            self.inner.show_cursor()
+        }
+
+        fn get_cursor_position(&mut self) -> io::Result<Position> {
+            self.inner.get_cursor_position()
+        }
+
+        fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> io::Result<()> {
+            self.inner.set_cursor_position(position)
+        }
+
+        fn clear(&mut self) -> io::Result<()> {
+            self.inner.clear()
+        }
+
+        fn size(&self) -> io::Result<Size> {
+            Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "host terminal size is unavailable",
+            ))
+        }
+
+        fn window_size(&mut self) -> io::Result<WindowSize> {
+            self.inner.window_size()
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
             self.inner.flush()
         }
     }
@@ -880,6 +947,99 @@ mod tests {
         );
         assert_eq!(driver.actions.len(), 1);
         Ok(state)
+    }
+
+    #[test]
+    fn scheduled_events_advance_an_exact_virtual_refresh_clock() -> Result<(), io::Error> {
+        let mut events = ScheduledEvents::new([(
+            Duration::from_millis(205),
+            key(KeyCode::Char('q'), KeyModifiers::NONE),
+        )]);
+        let started_at = events.now();
+
+        for expected_elapsed in [50, 100, 150, 200] {
+            assert!(!events.poll(INPUT_POLL_INTERVAL)?);
+            assert_eq!(
+                events.now().saturating_duration_since(started_at),
+                Duration::from_millis(expected_elapsed)
+            );
+        }
+        assert!(events.poll(INPUT_POLL_INTERVAL)?);
+        assert_eq!(
+            events.now().saturating_duration_since(started_at),
+            Duration::from_millis(205)
+        );
+        assert!(matches!(events.read()?, Event::Key(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn fixed_viewport_runtime_does_not_requery_the_host_terminal_size()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let backend = SizeFailingBackend {
+            inner: TestBackend::new(110, 30),
+        };
+        let mut terminal = Terminal::with_options(
+            backend,
+            TerminalOptions {
+                viewport: Viewport::Fixed(Rect::new(0, 0, 110, 30)),
+            },
+        )?;
+        let mut driver = FakeDriver {
+            snapshot: valid_snapshot(),
+            refreshes: 0,
+            actions: Vec::new(),
+            fail_dispatch: false,
+        };
+        let mut events = ScriptedEvents {
+            events: [key(KeyCode::Char('c'), KeyModifiers::CONTROL)]
+                .into_iter()
+                .collect(),
+            initial_delay: None,
+        };
+
+        assert_eq!(
+            run_loop(&mut driver, &mut terminal, &mut events)?,
+            WorkspaceExit::Quit
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn inline_viewport_resize_reconciles_the_actual_frame_area()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let backend = TestBackend::new(110, 30);
+        let mut terminal = Terminal::with_options(
+            backend,
+            TerminalOptions {
+                viewport: Viewport::Inline(5),
+            },
+        )?;
+        let mut driver = FakeDriver {
+            snapshot: valid_snapshot(),
+            refreshes: 0,
+            actions: Vec::new(),
+            fail_dispatch: false,
+        };
+        let mut state = WorkspaceState::default();
+        let mut events = ScriptedEvents {
+            events: [
+                Event::Resize(120, 40),
+                Event::Paste("must remain hidden".to_owned()),
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            ]
+            .into_iter()
+            .collect(),
+            initial_delay: None,
+        };
+
+        assert_eq!(
+            run_loop_with_state(&mut driver, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+        assert_eq!(state.composer(), "");
+        Ok(())
     }
 
     #[test]
