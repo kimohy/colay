@@ -1,16 +1,17 @@
 # TUI Windows and WSL Verification - 2026-08-08
 
-Status: `verified` for the current source commit. Exact 797a Windows and WSL
-follow-up qualification is complete; TUI-033 and TUI-034 are `verified`. This
+Status: `verified` for the current source commit. Exact 34da Windows and WSL
+review-follow-up qualification is complete; TUI-035..039 are `verified`. This
 source-level evidence does not qualify a separately deployed nightly package.
 
 Current committed code HEAD:
-`797a60bc9de40c92ebe8c25ae67fd018fd0e4995` with tree
-`4a568387b5ac654f6522ac4a517137ff16b5a3eb`; parent
-`89ed2ebbf6a01ce1f9ee3dbfd40c001ee9358da1`
-(`codex/tui-interaction-safety`). Commit `141a68b` adds the TUI-032 stale-warning
-correction; `797a60b` adds the TUI-033/TUI-034 cross-platform CI correction.
-Documentation changes are not yet committed.
+`34da123d56488bffa4b9872a2b014f49a27e1368` with tree
+`b44280ac299849ee898eab0793e4f64f3e1446a1`; parent
+`649ac36334d45d4269d43b1bbc71839550edfeb5`
+(`codex/tui-interaction-safety`). Commit `797a60b` remains the source correction
+for TUI-033/TUI-034; `34da123` adds the review and adjacent-scenario corrections
+for TUI-035..039. Documentation is intentionally recorded in a separate evidence
+commit so every platform result remains bound to the exact code tree above.
 The campaign date is 2026-08-08 UTC; the Windows host recorded the runs on
 2026-08-09 in Korea Standard Time.
 
@@ -42,6 +43,87 @@ The campaign date is 2026-08-08 UTC; the Windows host recorded the runs on
   provenance but are not current acceptance evidence and are not counted twice.
 - The historical 8a Windows run left no QA/provider process or temporary-fixture residue.
   The fake-only guard was active and provider credential variables were absent.
+
+## Review follow-up at 34da123
+
+GitHub review identified two state-lifecycle defects: `/tasks` did not clear its
+command after a committed selection, and administration reused a startup
+`ConfigRuntime`. Adjacent scenario review then found three related presentation
+contracts: async feedback or resize could hide an armed dirty-draft quit latch;
+the palette advertised unavailable controls while omitting `/admin`; and
+read-only/compact/Cancel rendering could truncate or overwrite the destructive
+meaning of the next `Ctrl+C`.
+
+The correction preserves the exact Composer buffer and cursor across failed
+selection persistence, clears `/tasks` only after a resolvable local commit,
+reloads layered config inside every legacy administration entry, and keeps the
+quit latch coupled to a visible 34-column warning:
+`[WARN] Ctrl+C again: discard draft`. Compact mode arms that latch only at 38x3
+or larger so the complete warning also fits through the Cancel overlay's
+horizontal inset. Smaller geometry never dispatches Quit from repeated
+`Ctrl+C`; `q` exits directly, while `Esc` closes an active Cancel confirmation
+before a following `Esc` exits. The TUI palette now renders and parses its 11
+live commands, including `/admin`, while the public typed Retry/Checkpoint
+intents and defensive driver rejection remain unchanged.
+
+### Named correction evidence
+
+| Tracker ID | Corrected scenario | Deterministic evidence |
+| --- | --- | --- |
+| TUI-035 | `/tasks` clears only after a valid commit and restores exact draft/cursor on persistence failure | `tasks_command_clears_only_after_switcher_commit`; `tasks_command_clears_after_selection_persistence_succeeds`; `tasks_command_clears_when_committing_the_already_selected_task`; `read_only_tasks_command_commits_local_navigation_without_persistence`; `tasks_command_restores_exact_draft_when_selection_persistence_fails`; empty/disappeared-preview and `Ctrl+P` draft tests |
+| TUI-036 | Every administration entry observes current layered provider/profile configuration | `tui_administration_runtime_reloads_config_before_each_entry`; `legacy_tui_entry_cannot_accept_a_startup_config_snapshot` |
+| TUI-037 | Feedback replacement, reconciliation, and resize cannot retain hidden quit authority | `refresh_feedback_replacement_requires_a_new_two_press_quit_sequence`; `reconciliation_feedback_disarms_a_hidden_dirty_draft_quit_latch`; `resize_requires_a_fresh_visible_dirty_draft_quit_confirmation` |
+| TUI-038 | Parser, state, and palette expose the same live commands | `command_palette_parses_every_approved_command`; `command_palette_shows_every_live_command_and_no_unavailable_control` |
+| TUI-039 | The full destructive warning is visible in read-only, compact, and compact-Cancel modes; unrenderable geometry never arms | `read_only_footer_keeps_the_dirty_draft_quit_instruction_visible`; `compact_cancel_keeps_dirty_draft_quit_warning_visible`; `ctrl_c_never_arms_when_the_confirmation_cannot_be_rendered` |
+
+All new behavior was first reproduced by a failing regression. A final
+independent review of the complete diff reported Critical 0, Important 0, and
+Minor 0 after the 38x3 exact-copy assertion was added.
+
+### Windows exact-source gates
+
+Every command used `COLAY_TEST_FAKE_PROVIDERS_ONLY=1` after removing Codex,
+Claude, Gemini, Agy, and generic provider credential variables plus
+`COLAY_CONFIG`.
+
+| Command/check | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | exit 0 |
+| `cargo clippy --workspace --all-targets --all-features -- -D warnings` | exit 0 |
+| `cargo test --workspace --all-features --quiet` | exit 0; no failed harness; TUI 252 passed, 1 intentional benchmark ignored, 2 doctests passed; CLI 109, `global_doctor` 36, and `global_plan_first` 10 passed |
+| Combined required Cargo gate command | exit 0 in 773.6 seconds |
+| Focused TUI/CLI and Clippy rechecks | TUI 252+2 and CLI 109 passed; warning-denied focused Clippy passed |
+| `npm test` | 67 passed, 0 failed in 25.31 seconds |
+| `git diff --check` and post-test `git status --short` | clean |
+
+### WSL exact-source gates
+
+`git archive` of `34da123` produced an 8,202,240-byte tar with SHA-256
+`908ca4f0afb8e44b86b92bc0a02eb2ac2779c90c647bfc44411c15945549c137`.
+Windows and WSL agreed on that digest. It extracted as 386 files to the
+WSL-native path `/home/kimohy/.cache/colay-tui-34da123.Qc8SuolT`.
+
+The environment was Ubuntu 24.04.3 LTS on kernel
+`6.18.33.2-microsoft-standard-WSL2`, Rust/Cargo 1.95.0, and Git 2.43.0. PATH was
+restricted to the installed Rust 1.95 toolchain plus `/usr/bin:/bin`; Codex,
+Claude, Gemini, and Agy were absent. The fake-only guard was set and all provider
+credential variables plus `COLAY_CONFIG` were removed.
+
+| Command/check | Result | Labeled recheck duration |
+| --- | --- | ---: |
+| `cargo fmt --all -- --check` | exit 0 | 20.03 s |
+| `cargo test --locked -p orchestrator-tui --all-features` | 252 passed, 0 failed, 1 intentional benchmark ignored; 2 doctests passed | 17.02 s |
+| `cargo test --locked -p colay --bin colay --all-features` | 102 passed, 0 failed | 25.41 s |
+| `chat_tui_reconnect`, one test thread | 3 passed, 0 failed | 9.01 s |
+| `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` | exit 0 | 1.82 s |
+
+The initial uncached sequential campaign also exited 0 in 216.1 seconds. WSL
+again emitted its pre-existing systemd user-session warning; each command itself
+started and returned the recorded code. Final inspection found zero sockets and
+no residual Colay/provider process (the only path match was the inspection shell
+itself, followed by an exact process-name count of zero). The source directory
+contained 386 source files after the campaign. No real
+provider was invoked, and the user's global nightly installation was untouched.
 
 ## Cross-platform CI follow-up at 797a60b
 

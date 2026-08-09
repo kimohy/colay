@@ -845,3 +845,58 @@ the fake-only WSL TUI/CLI/reconnect checks against one exact code commit.
 Push the correction, require green Ubuntu/macOS/Windows checks, merge PR #26,
 wait for nightly publication, then clean-install and exercise the deployed WSL
 package including the real-provider manual canaries authorized for deployed QA.
+
+### Task 11: Review and Adjacent-Scenario State Synchronization
+
+GitHub review and a fresh user-scenario audit found five defects after the first
+cross-platform correction: local `/tasks` draft ownership, stale administration
+configuration, hidden dirty-draft quit authority, palette contract drift, and
+destructive warning truncation/overlay occlusion.
+
+**Files:**
+- Modify: `crates/orchestrator-cli/src/app.rs`
+- Modify: `crates/orchestrator-tui/src/chat/input.rs`
+- Modify: `crates/orchestrator-tui/src/chat/render.rs`
+- Modify: `crates/orchestrator-tui/src/chat/runtime.rs`
+- Modify: `crates/orchestrator-tui/src/chat/state.rs`
+- Modify: `docs/qa/tui-error-tracker.md`
+- Modify: `docs/qa/tui-windows-wsl-verification-2026-08-08.md`
+
+- [x] **Step 1: Reproduce TUI-035..039 before implementation**
+
+Add deterministic RED coverage for successful/failed/empty/disappeared `/tasks`
+commits, two administration entries with changed layered config, async and
+resize feedback replacement, palette parser/render parity, 60-column read-only
+warning copy, compact Cancel geometry, and geometry below the visible-warning
+threshold.
+
+- [x] **Step 2: Couple state authority to committed and visible UI state**
+
+Clear `/tasks` only after a resolvable selection commit and include the exact
+Composer buffer in rollback. Reload `ConfigRuntime` inside each legacy admin
+entry. Centralize feedback/latch replacement, disarm on resize, render the short
+dirty-draft warning with highest priority, and never arm it below compact 38x3.
+Keep `q` as direct tiny-terminal exit; `Esc` closes an active Cancel confirmation
+before a following `Esc` exits. Align the private palette with its 11 live
+commands without removing public typed Retry/Checkpoint compatibility.
+
+- [x] **Step 3: Perform independent review and focused verification**
+
+Resolve every review finding test-first. Require TUI 252 passed plus 2 doctests,
+CLI 109 passed on Windows, npm 67 passed, formatting, focused warning-denied
+Clippy, diff-check, and an independent Critical/Important/Minor 0/0/0 verdict.
+
+- [x] **Step 4: Requalify exact commit 34da123 on Windows and WSL**
+
+Run all three required workspace Cargo gates without provider credentials on
+Windows. Archive exact commit `34da123d56488bffa4b9872a2b014f49a27e1368`,
+verify its SHA-256 on both hosts, and run fake-only WSL formatting, TUI, Linux
+CLI, reconnect, and workspace Clippy from a WSL-native extraction. Confirm no
+residual product process/socket and do not touch the user's global nightly.
+
+- [ ] **Step 5: Complete Task 10 step 5 against the new PR head**
+
+Push code and evidence, require the new Ubuntu/macOS/Windows PR checks, address
+the two GitHub review threads with exact commit evidence, merge only when the
+head is green, then qualify the newly published nightly from an isolated WSL
+install including the explicitly authorized bounded real-provider canaries.

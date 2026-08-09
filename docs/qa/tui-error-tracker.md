@@ -57,6 +57,11 @@ Design: `docs/superpowers/specs/2026-08-08-tui-interaction-safety-design.md`
 | TUI-032 | high | verified | Quit confirmation can be disarmed while its imperative warning remains visible | stored-feedback, redraw, task-pane PTY, and final Windows workspace tests |
 | TUI-033 | high | verified | Fixed-viewport runtime re-queries the host terminal size and fails with `WouldBlock` in non-TTY CI | size-failing backend plus fixed Crossterm runtime tests |
 | TUI-034 | medium | verified | Refresh/event tests use wall-clock sleeps, so scheduler overshoot changes state-transition order | exact virtual-clock and repeated runtime-suite tests |
+| TUI-035 | medium | verified | `/tasks` can leave its command draft after a successful commit or clear it when no task was committed | success, same-selection, read-only, empty, disappeared-preview, shortcut, and rollback tests |
+| TUI-036 | medium | verified | Returning to administration reuses the TUI startup configuration instead of reloading current provider/profile settings | two-entry config reload and call-signature contract tests |
+| TUI-037 | high | verified | Refresh, reconciliation, or resize can replace the quit warning while leaving a destructive dirty-draft latch armed | refresh, reconciliation, and resize two-press runtime tests |
+| TUI-038 | medium | verified | Command palette advertises unavailable controls and omits the live `/admin` command | parser/render parity at 60, 80, and 110 columns |
+| TUI-039 | high | verified | Read-only, compact, or compact-Cancel rendering can hide the destructive meaning of the next `Ctrl+C` | 60-column read-only, 38x3 Cancel, and below-threshold no-arm tests |
 
 ## Design decisions
 
@@ -84,6 +89,20 @@ Design: `docs/superpowers/specs/2026-08-08-tui-interaction-safety-design.md`
   terminal after construction, including for fixed and in-memory backends.
 - Drive scheduled refresh tests with exact virtual time; production event sources
   continue to use monotonic wall time at poll and refresh completion boundaries.
+- Treat `/tasks` as a local navigation command: clear it only after a resolvable
+  selection is committed, preserve unrelated `Ctrl+P` drafts, and restore the
+  exact Composer buffer and cursor if selection persistence is uncertain.
+- Reload layered configuration at every administration entry. The legacy TUI
+  entry point cannot accept a startup `ConfigRuntime` snapshot.
+- Keep dirty-draft quit authority coupled to visible copy. Feedback replacement,
+  reconciliation, paste, accepted keys, and resize disarm the old authority.
+  Render `[WARN] Ctrl+C again: discard draft` ahead of lower-priority copy; in
+  compact mode it arms only at 38x3 or larger, where the full warning also fits
+  inside the Cancel overlay. At smaller geometry `q` exits directly; `Esc`
+  closes an active Cancel confirmation before a following `Esc` exits.
+- Render and parse only live palette commands, including `/admin`. Retain the
+  public typed Retry/Checkpoint intents and defensive driver rejection for API
+  compatibility without advertising dead TUI controls.
 - Bound `global_doctor` fake fixtures and prioritize a waiting
   atomic pair over later singleton admissions.
 - Keep provider behavior identical; no provider-specific TUI policy is introduced.
@@ -149,6 +168,18 @@ Design: `docs/superpowers/specs/2026-08-08-tui-interaction-safety-design.md`
   tests. The same archived source passed WSL formatting, TUI 237+2, CLI 100,
   reconnect 3, and warning-denied workspace Clippy. The archive SHA-256 was
   `55bb42ae147f2a6b241716814d23e0872c1ae5f19111c014a17eb146be4c006f`.
+- Review-follow-up code commit `34da123d56488bffa4b9872a2b014f49a27e1368`
+  (tree `b44280ac299849ee898eab0793e4f64f3e1446a1`) fixes TUI-035..039.
+  Final Windows formatting, warning-denied workspace Clippy, and the full
+  all-feature workspace suite exited 0 in one 773.6-second command; named results
+  include TUI 252 passed plus 2 doctests with 1 intentional benchmark ignored,
+  CLI 109 passed, `global_doctor` 36 passed, and `global_plan_first` 10 passed.
+  npm passed 67 of 67. The exact 8,202,240-byte archive SHA-256
+  `908ca4f0afb8e44b86b92bc0a02eb2ac2779c90c647bfc44411c15945549c137`
+  extracted as 386 files to a WSL-native path. Ubuntu 24.04.3 / WSL2 then passed
+  formatting, TUI 252 plus 2 doctests, Linux CLI 102, reconnect 3, and
+  warning-denied workspace Clippy with no provider executable on the restricted
+  PATH, no provider credentials, no residual product process, and no socket.
 
 ## Update log
 
@@ -202,3 +233,13 @@ Design: `docs/superpowers/specs/2026-08-08-tui-interaction-safety-design.md`
   tests with one intentional ignore, and 20 repeated 45-test runtime suites pass.
   Exact-source Windows and WSL gates plus a final independent 0/0/0 review now
   pass; TUI-033 and TUI-034 are `verified`.
+- 2026-08-09: GitHub review and adjacent-scenario auditing found TUI-035..039.
+  The corrections make `/tasks` commit-aware and rollback-exact, reload config
+  on every administration entry, keep the dirty-draft latch synchronized with
+  visible feedback across async refresh and resize, align the palette with live
+  commands, and refuse to arm destructive `Ctrl+C` confirmation when its full
+  short warning cannot be rendered. Deterministic RED tests reproduced every
+  path before the corrections. Exact-source Windows and WSL gates at `34da123`
+  and a final independent Critical/Important/Minor 0/0/0 review passed; all five
+  items are `verified` for source. PR merge and deployed-nightly qualification
+  remain Task 10 step 5 and are not claimed here.

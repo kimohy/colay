@@ -95,10 +95,15 @@ limit truncates it; other panes and overlays ignore paste. Compact `TooSmall`
 mode also ignores paste, preserves any hidden draft, and reports the missing
 dimensions instead of dispatching. Every paste event, including an ignored or
 no-op paste, cancels a pending dirty-draft `Ctrl+C` quit confirmation and clears
-only that confirmation's warning. Outside the Composer,
+only that confirmation's warning. Feedback replacement, reconciliation, and
+resize do the same. Outside the Composer,
 `/` opens commands, `?` or `F1` opens help, and `q` exits. `Ctrl+C` exits
 immediately only with an empty draft; a non-empty draft requires a second
-consecutive `Ctrl+C`.
+consecutive `Ctrl+C` after the complete `[WARN] Ctrl+C again: discard draft`
+message is visible. Compact geometry smaller than `38x3` cannot show that
+message through every overlay, so it never arms the destructive `Ctrl+C` latch;
+resize first, or use explicit `q` to exit. `Esc` exits when no Cancel confirmation
+is open; with Cancel open, the first `Esc` closes it and the next exits.
 
 Use `Tab`/`Shift+Tab` to traverse panes, `Ctrl+P` or `/tasks` to switch tasks,
 `Ctrl+O` for the overview, `Ctrl+L` for the Loaded Log, and `Ctrl+T` to change the
@@ -108,8 +113,11 @@ a task never silently retargets the Composer. Picker authority changes only on
 an unmodified commit key; modified Enter, digit, `o`, or `a` input cannot commit
 a preview. `/cancel` opens a confirmation for
 the exact selected task; only a subsequent unmodified `y` cancels, while `n` or
-Esc closes it. `/admin` opens the preserved five-panel administration dashboard
-and returns to chat without losing the explicit target. The Loaded Log renders
+Esc closes it. `/tasks` clears its own command only after a task selection is
+committed; `Ctrl+P` preserves unrelated draft text, and persistence failure
+restores the exact draft and cursor. `/admin` opens the preserved five-panel
+administration dashboard with freshly reloaded layered configuration and returns
+to chat without losing the explicit target. The Loaded Log renders
 at most 100 messages from the current loaded projection and anchors its visible
 content to the newest wrapped tail. Conversation also bounds each rendered tail
 to 100 logical entries. Separate notices identify the Conversation or Loaded Log

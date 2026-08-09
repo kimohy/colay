@@ -118,7 +118,7 @@ Ctrl+T                 explicit Composer target
 F1                     help from any pane
 ?                      help outside Composer; text inside Composer
 /                      commands outside Composer; text inside Composer
-Ctrl+C                 exit; with a draft, press twice consecutively
+Ctrl+C                 exit; with a draft, confirm the visible warning
 q                      exit outside Composer; text inside Composer
 /plan                  revalidate newest complete requirement (read-only)
 /integrate             build a read-only sealed result preview
@@ -137,8 +137,17 @@ actual missing dimensions, and dispatches nothing. Picker commits likewise
 require an unmodified press; modified Enter, digit, `o`, or `a` input cannot
 turn a preview into authority. Any paste event, including an ignored or no-op
 paste, cancels a pending dirty-draft `Ctrl+C` quit confirmation; quitting still
-requires two consecutive `Ctrl+C` presses. Accepted intervening keys and paste
-also remove that now-stale quit warning while preserving unrelated feedback.
+requires two consecutive `Ctrl+C` presses after the full
+`[WARN] Ctrl+C again: discard draft` message is visible. Accepted intervening
+keys, paste, feedback replacement, reconciliation, and resize also remove that
+now-stale quit warning while preserving unrelated feedback. Compact geometry
+below `38x3` cannot render the complete warning through the Cancel overlay and
+therefore never arms repeated `Ctrl+C`; resize first, or use explicit `q` to
+exit. `Esc` exits without a Cancel confirmation; with Cancel open, it closes the
+confirmation first and exits on the next press. `/tasks` clears its own command
+only after a resolvable task selection is committed. `Ctrl+P` preserves
+unrelated draft text, and a selection persistence failure restores the exact
+Composer text and cursor.
 
 Exact plan and integration reviews use Up/Down, PageUp/PageDown, Home, and End.
 When content does not fit, approval remains locked until the visible end has been
@@ -146,6 +155,10 @@ reached; resize or authoritative-content changes relock the review. Cancel is
 also two-step: `/cancel` captures and displays the exact task identity, an
 unmodified `y` confirms only while that identity and the complete action remain
 visible and writable, and `n` or Esc closes without cancelling.
+
+Every `/admin` entry reloads the effective layered configuration before opening
+the legacy administration view, so provider/profile edits made between entries
+are not replaced by a TUI-startup snapshot.
 
 Plan and integration review latches use a private digest of the raw authority
 and raw document before terminal-text sanitation. Raw controls are not retained
