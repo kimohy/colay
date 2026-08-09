@@ -970,6 +970,7 @@ dependencies = [
  "ratatui",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "unicode-segmentation",
  "unicode-width 0.2.0",

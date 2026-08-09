@@ -147,9 +147,10 @@ where
             }
             TuiError::Driver(message)
         })?;
-    let mut snapshot = presentation_workspace_snapshot(source_snapshot)
+    let presentation = presentation_workspace_snapshot(source_snapshot)
         .map_err(|error| TuiError::InvalidControlInput(error.to_string()))?;
-    state.reconcile_snapshot(&snapshot);
+    let mut snapshot = presentation.snapshot;
+    state.reconcile_presented_snapshot(&snapshot, presentation.review_fingerprints);
     let mut last_refresh = Instant::now();
     let terminal_size = terminal.size()?;
     let mut area = Rect::new(0, 0, terminal_size.width, terminal_size.height);
@@ -182,7 +183,7 @@ where
             }
             Event::Paste(value) => {
                 let previous_state = state.clone();
-                let effect = state.handle_paste(&value);
+                let effect = state.handle_paste(&value, area);
                 dirty |= apply_local_effect(effect, state) || *state != previous_state;
             }
             Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
@@ -316,11 +317,21 @@ where
     let result = driver.refresh(&snapshot.cursor);
     let dirty = match result {
         Ok(candidate) => match presentation_workspace_snapshot(candidate) {
-            Ok(candidate) => {
+            Ok(presentation) => {
                 let previous_snapshot = snapshot.clone();
                 let previous_state = state.clone();
-                *snapshot = candidate;
-                state.reconcile_snapshot(snapshot);
+                *snapshot = presentation.snapshot;
+                let recovered_writable = previous_snapshot.read_only_reason.is_some()
+                    && snapshot.read_only_reason.is_none()
+                    && safety.mutation_uncertain.is_none();
+                if recovered_writable {
+                    state.reconcile_presented_writable_recovery(
+                        snapshot,
+                        presentation.review_fingerprints,
+                    );
+                } else {
+                    state.reconcile_presented_snapshot(snapshot, presentation.review_fingerprints);
+                }
                 if let Some(degradation) = safety.mutation_uncertain.as_ref() {
                     apply_degradation(snapshot, state, degradation);
                 } else if let Some(degradation) = safety.refresh_degradation.take() {
@@ -348,12 +359,21 @@ where
     dirty
 }
 
+struct PresentationWorkspaceSnapshot {
+    snapshot: WorkspaceSnapshot,
+    review_fingerprints: crate::chat::ReviewFingerprints,
+}
+
 fn presentation_workspace_snapshot(
     mut source: WorkspaceSnapshot,
-) -> Result<WorkspaceSnapshot, WorkspaceModelError> {
+) -> Result<PresentationWorkspaceSnapshot, WorkspaceModelError> {
     source.validate()?;
+    let review_fingerprints = crate::chat::review_fingerprints(&source);
     source.sanitize_terminal_text();
-    Ok(source)
+    Ok(PresentationWorkspaceSnapshot {
+        snapshot: source,
+        review_fingerprints,
+    })
 }
 
 #[derive(Clone)]
@@ -467,9 +487,9 @@ mod tests {
     };
     use crate::chat::{
         ActionFeedback, AdministrationIntent, ComposerTarget, DaemonConnectivity, DispatchOutcome,
-        FeedbackLevel, FocusPane, PlanApprovalCard, PlanNodeSummary, TaskPrimaryControl,
-        TaskSummary, TimelineEntry, UiEffect, WorkspaceAction, WorkspaceCursor, WorkspaceSnapshot,
-        WorkspaceState,
+        FeedbackLevel, FocusPane, IntegrationApprovalCard, IntegrationSourceSummary,
+        PlanApprovalCard, PlanNodeSummary, TaskPrimaryControl, TaskSummary, TimelineEntry,
+        UiEffect, WorkspaceAction, WorkspaceCursor, WorkspaceSnapshot, WorkspaceState,
     };
 
     const HOSTILE_DRIVER_TEXT: &str = "driver \u{1b}]52;c;secret\u{7}\u{9b}\u{202e}\u{2066}\u{206a}\u{206b}\u{206c}\u{206d}\u{206e}\u{206f}";
@@ -768,6 +788,59 @@ mod tests {
         snapshot
     }
 
+    #[derive(Clone, Copy)]
+    enum CollisionReview {
+        Plan,
+        Integration,
+    }
+
+    fn collision_review_snapshot(review: CollisionReview, raw_control: bool) -> WorkspaceSnapshot {
+        let collision = if raw_control { "\u{1b}" } else { "[U+001B]" };
+        let mut snapshot = snapshot_with_two_tasks();
+        match review {
+            CollisionReview::Plan => {
+                snapshot.plan_approval = Some(PlanApprovalCard {
+                    revision_id: "revision-collision-01".to_owned(),
+                    proposal_hash: "d".repeat(64),
+                    objective: format!("{collision}{}", " exact plan review".repeat(80)),
+                    nodes: vec![PlanNodeSummary {
+                        key: "node-collision-01".to_owned(),
+                        title: "Review collision".to_owned(),
+                        objective: "Reset stale readiness".to_owned(),
+                        provider: "fake".to_owned(),
+                        profile: "test".to_owned(),
+                        parallel_safety: "isolated".to_owned(),
+                        ..PlanNodeSummary::default()
+                    }],
+                    proposed_parallelism: 1,
+                    ..PlanApprovalCard::default()
+                });
+            }
+            CollisionReview::Integration => {
+                snapshot.integration_approval = Some(IntegrationApprovalCard {
+                    batch_id: "batch-collision-01".to_owned(),
+                    preview_hash: "e".repeat(64),
+                    base_revision: "f".repeat(40),
+                    destination: format!(
+                        ".colay/integration/{collision}{}",
+                        "exact-preview".repeat(80)
+                    ),
+                    sources: vec![IntegrationSourceSummary {
+                        task_id: "task-a".to_owned(),
+                        checkpoint_id: "checkpoint-collision-01".to_owned(),
+                        verification_id: "verification-collision-01".to_owned(),
+                        diff_sha256: "a".repeat(64),
+                        changed_files: vec!["src/collision.rs".to_owned()],
+                    }],
+                    blockers: Vec::new(),
+                    approvable: true,
+                    resolution_available: false,
+                });
+            }
+        }
+        snapshot
+    }
+
     fn submit_then_quit_events() -> ScriptedEvents {
         ScriptedEvents {
             events: [
@@ -1061,7 +1134,7 @@ mod tests {
         }];
         let content_pointer = source.messages[0].content.as_ptr();
 
-        let presentation = presentation_workspace_snapshot(source)?;
+        let presentation = presentation_workspace_snapshot(source)?.snapshot;
 
         assert_eq!(presentation.messages[0].content.as_ptr(), content_pointer);
         assert_eq!(
@@ -1846,6 +1919,108 @@ mod tests {
     }
 
     #[test]
+    fn writable_recovery_restores_authoritative_inspector_selection_without_persisting()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut offline = snapshot_with_two_tasks();
+        offline.daemon = DaemonConnectivity::Offline;
+        offline.read_only_reason = Some("projection refresh pending".to_owned());
+        offline.inspector = Some(crate::chat::TaskInspector {
+            task_id: "task-a".to_owned(),
+            state: "running".to_owned(),
+            ..crate::chat::TaskInspector::default()
+        });
+        let mut recovered = offline.clone();
+        recovered.daemon = DaemonConnectivity::Online;
+        recovered.read_only_reason = None;
+
+        let mut driver = QueuedDriver::new(offline.clone());
+        driver.fallback_snapshot = recovered.clone();
+        driver.refreshes = [Ok(offline.clone()), Ok(recovered)].into_iter().collect();
+        let mut state = WorkspaceState::default();
+        state.handle_key(
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+            &offline,
+            Rect::new(0, 0, 110, 30),
+        );
+        for _ in 0..3 {
+            state.handle_key(
+                KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+                &offline,
+                Rect::new(0, 0, 110, 30),
+            );
+        }
+        state.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &offline,
+            Rect::new(0, 0, 110, 30),
+        );
+        assert_eq!(
+            state.composer_target(),
+            &ComposerTarget::Task("task-b".to_owned())
+        );
+        state.select_task(Some("task-a".to_owned()));
+        state.reconcile_snapshot(&offline);
+        state.set_focus(FocusPane::Tasks);
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScheduledEvents::new([
+            (Duration::ZERO, key(KeyCode::Down, KeyModifiers::NONE)),
+            (Duration::from_millis(205), Event::FocusGained),
+            (Duration::ZERO, key(KeyCode::Char('q'), KeyModifiers::NONE)),
+        ]);
+
+        assert_eq!(
+            run_loop_with_state(&mut driver, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+        assert_eq!(state.selected_task(), Some("task-a"));
+        assert_eq!(
+            state.composer_target(),
+            &ComposerTarget::Task("task-b".to_owned())
+        );
+        assert!(driver.selection_calls.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn writable_recovery_without_an_inspector_restores_authoritative_no_selection() {
+        let mut offline = snapshot_with_two_tasks();
+        offline.daemon = DaemonConnectivity::Offline;
+        offline.read_only_reason = Some("projection refresh pending".to_owned());
+        let mut recovered = offline.clone();
+        recovered.daemon = DaemonConnectivity::Online;
+        recovered.read_only_reason = None;
+        let mut driver = QueuedDriver::new(recovered);
+        let mut snapshot = offline;
+        let mut state = WorkspaceState::default();
+        state.select_task(Some("task-b".to_owned()));
+        state.reconcile_snapshot(&snapshot);
+        let mut safety = RuntimeSafety::default();
+        let mut last_refresh = Instant::now();
+
+        refresh_snapshot_with_completion(
+            &mut driver,
+            &mut snapshot,
+            &mut state,
+            &mut last_refresh,
+            &mut safety,
+            |_, _| Instant::now(),
+        );
+
+        assert_eq!(state.selected_task(), None);
+        assert!(driver.selection_calls.is_empty());
+        state.set_focus(FocusPane::Tasks);
+        assert_eq!(
+            state.handle_key(
+                KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+                &snapshot,
+                Rect::new(0, 0, 110, 30),
+            ),
+            UiEffect::Redraw
+        );
+        assert_eq!(state.selected_task(), Some("task-b"));
+    }
+
+    #[test]
     fn paste_event_uses_the_editor_path_and_never_submits() -> Result<(), Box<dyn std::error::Error>>
     {
         let mut driver = QueuedDriver::new(valid_snapshot());
@@ -1866,6 +2041,131 @@ mod tests {
         assert_eq!(state.composer(), "hello world");
         assert!(driver.actions.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn too_small_runtime_paste_preserves_the_hidden_draft_without_dispatch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut driver = QueuedDriver::new(valid_snapshot());
+        let mut state = WorkspaceState::default();
+        state.set_composer("exact hidden runtime draft");
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScriptedEvents {
+            events: [
+                Event::Resize(59, 7),
+                Event::Paste(" must not be inserted".to_owned()),
+                Event::Resize(110, 30),
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            ]
+            .into_iter()
+            .collect(),
+            initial_delay: None,
+        };
+
+        assert_eq!(
+            run_loop_with_state(&mut driver, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+        assert_eq!(state.composer(), "exact hidden runtime draft");
+        assert!(driver.actions.is_empty());
+        Ok(())
+    }
+
+    fn assert_raw_review_sanitizer_collision_resets_readiness(
+        review: CollisionReview,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let area = Rect::new(0, 0, 110, 30);
+        let initial_source = collision_review_snapshot(review, true);
+        let refreshed_source = collision_review_snapshot(review, false);
+        let presentation = presentation_workspace_snapshot(initial_source)?;
+        let mut snapshot = presentation.snapshot;
+        let mut state = WorkspaceState::default();
+        state.reconcile_presented_snapshot(&snapshot, presentation.review_fingerprints);
+        let initial_visible_content = match review {
+            CollisionReview::Plan => snapshot
+                .plan_approval
+                .as_ref()
+                .map(|plan| plan.objective.clone()),
+            CollisionReview::Integration => snapshot
+                .integration_approval
+                .as_ref()
+                .map(|card| card.destination.clone()),
+        }
+        .ok_or("initial review card is missing")?;
+        assert!(initial_visible_content.contains("[U+001B]"));
+        assert!(!initial_visible_content.contains('\u{1b}'));
+        state.set_composer("/approve");
+        assert_eq!(
+            state.handle_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &snapshot,
+                area,
+            ),
+            UiEffect::Redraw
+        );
+        state.handle_key(
+            KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
+            &snapshot,
+            area,
+        );
+        assert!(state.confirmation_ready(&snapshot, area));
+
+        let mut driver = QueuedDriver::new(refreshed_source);
+        let mut safety = RuntimeSafety::default();
+        let mut last_refresh = Instant::now();
+        refresh_snapshot_with_completion(
+            &mut driver,
+            &mut snapshot,
+            &mut state,
+            &mut last_refresh,
+            &mut safety,
+            |_, _| Instant::now(),
+        );
+
+        match review {
+            CollisionReview::Plan => {
+                let Some(plan) = snapshot.plan_approval.as_ref() else {
+                    return Err("refreshed plan card is missing".into());
+                };
+                assert_eq!(plan.revision_id, "revision-collision-01");
+                assert_eq!(plan.proposal_hash, "d".repeat(64));
+                assert!(plan.objective.starts_with("[U+001B]"));
+                assert_eq!(plan.objective, initial_visible_content);
+            }
+            CollisionReview::Integration => {
+                let Some(card) = snapshot.integration_approval.as_ref() else {
+                    return Err("refreshed integration card is missing".into());
+                };
+                assert_eq!(card.batch_id, "batch-collision-01");
+                assert_eq!(card.preview_hash, "e".repeat(64));
+                assert!(card.destination.contains("[U+001B]"));
+                assert_eq!(card.destination, initial_visible_content);
+            }
+        }
+        assert!(!state.confirmation_ready(&snapshot, area));
+        assert!(matches!(
+            state.handle_key(
+                KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+                &snapshot,
+                area,
+            ),
+            UiEffect::Feedback(_)
+        ));
+        assert!(driver.actions.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn raw_plan_review_sanitizer_collision_resets_readiness()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_raw_review_sanitizer_collision_resets_readiness(CollisionReview::Plan)
+    }
+
+    #[test]
+    fn raw_integration_review_sanitizer_collision_resets_readiness()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_raw_review_sanitizer_collision_resets_readiness(CollisionReview::Integration)
     }
 
     #[test]

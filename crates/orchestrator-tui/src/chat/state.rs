@@ -5,9 +5,10 @@ use super::input::{PaletteCommand, parse_palette_command, parse_submission};
 use crate::chat::{
     ActionFeedback, AdministrationIntent, ComposerBuffer, ComposerTarget, ComposerViewport,
     FeedbackLevel, InsertOutcome, LayoutMode, MAX_COMPOSER_BYTES, OverlayDocument, PrimaryView,
-    ReviewLayoutKey, ReviewMetrics, TaskControlIntent, WorkspaceAction, WorkspaceSnapshot,
-    cancel_document, cancel_metrics, compute_layout, integration_authority, integration_document,
-    layout_key, modal_geometry, plan_authority, plan_document, review_metrics,
+    ReviewFingerprints, ReviewLayoutKey, ReviewMetrics, TaskControlIntent, WorkspaceAction,
+    WorkspaceSnapshot, cancel_document, cancel_metrics, compute_layout, integration_authority,
+    integration_document, layout_key, modal_geometry, plan_authority, plan_document,
+    raw_review_fingerprint, review_fingerprints, review_metrics,
 };
 use crate::terminal_text::escape_terminal_text;
 
@@ -95,6 +96,7 @@ pub struct WorkspaceState {
     conversation_scroll: usize,
     feedback: Option<ActionFeedback>,
     quit_armed: bool,
+    review_fingerprints: ReviewFingerprints,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,6 +119,7 @@ impl Default for WorkspaceState {
             conversation_scroll: 0,
             feedback: None,
             quit_armed: false,
+            review_fingerprints: ReviewFingerprints::default(),
         }
     }
 }
@@ -234,7 +237,8 @@ impl WorkspaceState {
         let Some(overlay) = self.overlay.as_ref() else {
             return false;
         };
-        let Some(current) = current_review(overlay, snapshot, area) else {
+        let Some(current) = current_review(overlay, snapshot, area, &self.review_fingerprints)
+        else {
             return false;
         };
         if !current.document.approvable || !current.metrics.safe_scroll {
@@ -289,6 +293,15 @@ impl WorkspaceState {
     }
 
     pub fn reconcile_snapshot(&mut self, snapshot: &WorkspaceSnapshot) {
+        self.reconcile_presented_snapshot(snapshot, review_fingerprints(snapshot));
+    }
+
+    pub(crate) fn reconcile_presented_snapshot(
+        &mut self,
+        snapshot: &WorkspaceSnapshot,
+        review_fingerprints: ReviewFingerprints,
+    ) {
+        self.review_fingerprints = review_fingerprints;
         self.close_confirmation_for_read_only(snapshot);
         if let Some(Overlay::ApprovalConfirmation {
             revision_id,
@@ -379,6 +392,19 @@ impl WorkspaceState {
                 "previewed task {task_id} is no longer available; selection was reset"
             )));
         }
+    }
+
+    pub(crate) fn reconcile_presented_writable_recovery(
+        &mut self,
+        snapshot: &WorkspaceSnapshot,
+        review_fingerprints: ReviewFingerprints,
+    ) {
+        self.selected_task = snapshot
+            .inspector
+            .as_ref()
+            .map(|inspector| inspector.task_id.clone());
+        self.selected_task_index = None;
+        self.reconcile_presented_snapshot(snapshot, review_fingerprints);
     }
 
     pub fn reconcile_layout(&mut self, area: Rect) {
@@ -560,7 +586,10 @@ impl WorkspaceState {
         }
     }
 
-    pub fn handle_paste(&mut self, value: &str) -> UiEffect {
+    pub fn handle_paste(&mut self, value: &str, area: Rect) -> UiEffect {
+        if compute_layout(area, self.primary_view()).mode == LayoutMode::TooSmall {
+            return compact_dimension_feedback(area);
+        }
         if self.focus != FocusPane::Composer
             || self
                 .overlay
@@ -722,17 +751,19 @@ impl WorkspaceState {
         }
         match self.overlay {
             Some(Overlay::TargetPicker { .. }) => match key.code {
-                KeyCode::Char('o' | 'O') => {
+                KeyCode::Char('o' | 'O') if is_unmodified_press(key) => {
                     self.composer_target = ComposerTarget::Orchestrator;
                     self.overlay = None;
                     UiEffect::Redraw
                 }
-                KeyCode::Char('a' | 'A') => {
+                KeyCode::Char('a' | 'A') if is_unmodified_press(key) => {
                     self.composer_target = ComposerTarget::AllRunning;
                     self.overlay = None;
                     UiEffect::Redraw
                 }
-                KeyCode::Char(digit) if digit.is_ascii_digit() && digit != '0' => {
+                KeyCode::Char(digit)
+                    if is_unmodified_press(key) && digit.is_ascii_digit() && digit != '0' =>
+                {
                     let index = digit
                         .to_digit(10)
                         .and_then(|value| usize::try_from(value).ok())
@@ -764,7 +795,7 @@ impl WorkspaceState {
                     }
                     UiEffect::Redraw
                 }
-                KeyCode::Enter => {
+                KeyCode::Enter if is_unmodified_press(key) => {
                     let selected_target = match self.overlay.as_ref() {
                         Some(Overlay::TargetPicker {
                             selected_target, ..
@@ -797,7 +828,7 @@ impl WorkspaceState {
                     }
                     UiEffect::Redraw
                 }
-                KeyCode::Enter => {
+                KeyCode::Enter if is_unmodified_press(key) => {
                     if let Some(Overlay::TaskSwitcher {
                         selected_task_id: Some(task_id),
                         ..
@@ -878,7 +909,7 @@ impl WorkspaceState {
         let Some(current) = self
             .overlay
             .as_ref()
-            .and_then(|overlay| current_review(overlay, snapshot, area))
+            .and_then(|overlay| current_review(overlay, snapshot, area, &self.review_fingerprints))
         else {
             self.overlay = None;
             return UiEffect::Feedback(ActionFeedback::warning(
@@ -1104,7 +1135,12 @@ impl WorkspaceState {
             let document = plan_document(plan);
             let geometry = modal_geometry(area, &document);
             let metrics = review_metrics(&document, geometry);
-            let key = layout_key(plan_authority(plan), &document, geometry, metrics);
+            let authority = plan_authority(plan);
+            let fingerprint = self
+                .review_fingerprints
+                .plan()
+                .unwrap_or_else(|| raw_review_fingerprint(&authority, &document));
+            let key = layout_key(authority, &document, fingerprint, geometry, metrics);
             let reviewed_key = initial_reviewed_key(&document, metrics, &key);
             self.overlay = Some(Overlay::ApprovalConfirmation {
                 revision_id: plan.revision_id.clone(),
@@ -1120,7 +1156,12 @@ impl WorkspaceState {
             let document = integration_document(card);
             let geometry = modal_geometry(area, &document);
             let metrics = review_metrics(&document, geometry);
-            let key = layout_key(integration_authority(card), &document, geometry, metrics);
+            let authority = integration_authority(card);
+            let fingerprint = self
+                .review_fingerprints
+                .integration()
+                .unwrap_or_else(|| raw_review_fingerprint(&authority, &document));
+            let key = layout_key(authority, &document, fingerprint, geometry, metrics);
             let reviewed_key = initial_reviewed_key(&document, metrics, &key);
             self.overlay = Some(Overlay::IntegrationApprovalConfirmation {
                 batch_id: card.batch_id.clone(),
@@ -1293,8 +1334,9 @@ fn current_review(
     overlay: &Overlay,
     snapshot: &WorkspaceSnapshot,
     area: Rect,
+    review_fingerprints: &ReviewFingerprints,
 ) -> Option<CurrentReview> {
-    let (authority, document) = match overlay {
+    let (authority, document, fingerprint) = match overlay {
         Overlay::ApprovalConfirmation {
             revision_id,
             proposal_hash,
@@ -1303,7 +1345,12 @@ fn current_review(
             let plan = snapshot.plan_approval.as_ref().filter(|plan| {
                 plan.revision_id == *revision_id && plan.proposal_hash == *proposal_hash
             })?;
-            (plan_authority(plan), plan_document(plan))
+            let authority = plan_authority(plan);
+            let document = plan_document(plan);
+            let fingerprint = review_fingerprints
+                .plan()
+                .unwrap_or_else(|| raw_review_fingerprint(&authority, &document));
+            (authority, document, fingerprint)
         }
         Overlay::IntegrationApprovalConfirmation {
             batch_id,
@@ -1314,13 +1361,18 @@ fn current_review(
                 .integration_approval
                 .as_ref()
                 .filter(|card| card.batch_id == *batch_id && card.preview_hash == *preview_hash)?;
-            (integration_authority(card), integration_document(card))
+            let authority = integration_authority(card);
+            let document = integration_document(card);
+            let fingerprint = review_fingerprints
+                .integration()
+                .unwrap_or_else(|| raw_review_fingerprint(&authority, &document));
+            (authority, document, fingerprint)
         }
         _ => return None,
     };
     let geometry = modal_geometry(area, &document);
     let metrics = review_metrics(&document, geometry);
-    let key = layout_key(authority, &document, geometry, metrics);
+    let key = layout_key(authority, &document, fingerprint, geometry, metrics);
     Some(CurrentReview {
         document,
         key,
@@ -1364,9 +1416,11 @@ fn initial_reviewed_key(
 }
 
 fn is_unmodified_press_y(key: KeyEvent) -> bool {
-    key.kind == KeyEventKind::Press
-        && key.modifiers.is_empty()
-        && matches!(key.code, KeyCode::Char('y'))
+    is_unmodified_press(key) && matches!(key.code, KeyCode::Char('y'))
+}
+
+fn is_unmodified_press(key: KeyEvent) -> bool {
+    key.kind == KeyEventKind::Press && key.modifiers.is_empty()
 }
 
 fn is_review_navigation(key: KeyEvent) -> bool {
@@ -1754,7 +1808,10 @@ mod tests {
         ));
         state.set_focus(FocusPane::Tasks);
 
-        assert_eq!(state.handle_paste("must not edit"), UiEffect::None);
+        assert_eq!(
+            state.handle_paste("must not edit", area(110, 30)),
+            UiEffect::None
+        );
         assert_eq!(state.composer(), "unsent draft");
         assert_eq!(
             state.handle_key(
@@ -1777,12 +1834,35 @@ mod tests {
             UiEffect::Feedback(_)
         ));
 
-        assert!(matches!(state.handle_paste("y"), UiEffect::Feedback(_)));
+        assert!(matches!(
+            state.handle_paste("y", area(110, 30)),
+            UiEffect::Feedback(_)
+        ));
         assert_eq!(state.composer(), "x".repeat(MAX_COMPOSER_BYTES));
         assert_eq!(
             state.handle_key(ctrl_c, &snapshot, area(110, 30)),
             expected_dispatch(WorkspaceAction::Quit)
         );
+    }
+
+    #[test]
+    fn too_small_paste_preserves_the_hidden_draft_and_reports_missing_dimensions() {
+        let mut state = WorkspaceState::default();
+        state.set_composer("exact hidden draft");
+
+        let effect = state.handle_paste(" must not be inserted", area(59, 7));
+
+        let UiEffect::Feedback(feedback) = effect else {
+            assert!(
+                matches!(effect, UiEffect::Feedback(_)),
+                "too-small paste did not return compact feedback"
+            );
+            return;
+        };
+        assert_eq!(state.composer(), "exact hidden draft");
+        assert!(feedback.message.contains("width and height"));
+        assert!(feedback.message.contains("59x7"));
+        assert!(feedback.message.contains("60x8"));
     }
 
     #[test]
@@ -2000,7 +2080,7 @@ mod tests {
     fn paste_truncation_reports_feedback_and_keeps_the_safe_prefix() {
         let mut state = WorkspaceState::default();
         let paste = "x".repeat(MAX_COMPOSER_BYTES + 1);
-        let effect = state.handle_paste(&paste);
+        let effect = state.handle_paste(&paste, area(110, 30));
         assert!(matches!(effect, UiEffect::Feedback(_)));
         let UiEffect::Feedback(feedback) = effect else {
             return;
@@ -3158,6 +3238,62 @@ mod tests {
     }
 
     #[test]
+    fn modified_picker_commits_leave_preview_and_authority_unchanged() {
+        let snapshot = snapshot();
+        for modified_commit in [
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT),
+            KeyEvent::new(KeyCode::Char('1'), KeyModifiers::SHIFT),
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL),
+        ] {
+            let mut state = WorkspaceState::default();
+            state.handle_key(
+                KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+                &snapshot,
+                area(110, 30),
+            );
+            state.handle_key(key(KeyCode::Down), &snapshot, area(110, 30));
+            state.handle_key(key(KeyCode::Down), &snapshot, area(110, 30));
+            let overlay_before = state.overlay().cloned();
+            let target_before = state.composer_target().clone();
+
+            assert_eq!(
+                state.handle_key(modified_commit, &snapshot, area(110, 30)),
+                UiEffect::None,
+                "modified target-picker commit {modified_commit:?} was handled"
+            );
+            assert_eq!(state.overlay(), overlay_before.as_ref());
+            assert_eq!(state.composer_target(), &target_before);
+        }
+    }
+
+    #[test]
+    fn modified_task_switcher_enter_keeps_preview_without_committing_selection() {
+        let snapshot = snapshot();
+        let mut switcher = WorkspaceState::default();
+        switcher.select_task(Some("task-01".to_owned()));
+        switcher.reconcile_snapshot(&snapshot);
+        switcher.handle_key(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+            &snapshot,
+            area(110, 30),
+        );
+        switcher.handle_key(key(KeyCode::Down), &snapshot, area(110, 30));
+        let overlay_before = switcher.overlay().cloned();
+
+        assert_eq!(
+            switcher.handle_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
+                &snapshot,
+                area(110, 30),
+            ),
+            UiEffect::None
+        );
+        assert_eq!(switcher.overlay(), overlay_before.as_ref());
+        assert_eq!(switcher.selected_task(), Some("task-01"));
+    }
+
+    #[test]
     fn target_picker_reaches_task_one_hundred_with_end_and_enter() {
         let mut snapshot = snapshot();
         snapshot.tasks = (1..=100)
@@ -3357,7 +3493,7 @@ mod tests {
             );
         }
         assert_eq!(
-            state.handle_paste("\u{1b}]52;c;secret\u{7}"),
+            state.handle_paste("\u{1b}]52;c;secret\u{7}", area(110, 30)),
             UiEffect::Redraw
         );
         let raw = "message \u{202e}\u{2066}\u{1b}]52;c;secret\u{7}";

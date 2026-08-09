@@ -3,8 +3,9 @@ use ratatui::{
     text::Line,
     widgets::{Paragraph, Wrap},
 };
+use sha2::{Digest as _, Sha256};
 
-use crate::chat::{IntegrationApprovalCard, PlanApprovalCard};
+use crate::chat::{IntegrationApprovalCard, PlanApprovalCard, WorkspaceSnapshot};
 
 const HORIZONTAL_MARGIN: u16 = 2;
 const VERTICAL_MARGIN: u16 = 1;
@@ -22,9 +23,28 @@ pub struct OverlayDocument {
 pub struct ReviewLayoutKey {
     pub authority: Vec<String>,
     pub document: Vec<String>,
+    pub raw_fingerprint: [u8; 32],
     pub body_width: u16,
     pub body_height: u16,
     pub total_visual_lines: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReviewFingerprints {
+    plan: Option<[u8; 32]>,
+    integration: Option<[u8; 32]>,
+}
+
+impl ReviewFingerprints {
+    #[must_use]
+    pub(crate) const fn plan(&self) -> Option<[u8; 32]> {
+        self.plan
+    }
+
+    #[must_use]
+    pub(crate) const fn integration(&self) -> Option<[u8; 32]> {
+        self.integration
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -291,6 +311,7 @@ pub(crate) fn integration_authority(card: &IntegrationApprovalCard) -> Vec<Strin
 pub(crate) fn layout_key(
     authority: Vec<String>,
     document: &OverlayDocument,
+    raw_fingerprint: [u8; 32],
     geometry: ModalGeometry,
     metrics: ReviewMetrics,
 ) -> ReviewLayoutKey {
@@ -312,10 +333,55 @@ pub(crate) fn layout_key(
     ReviewLayoutKey {
         authority,
         document: exact_document,
+        raw_fingerprint,
         body_width: geometry.body_inner.width,
         body_height: geometry.body_inner.height,
         total_visual_lines: metrics.total_visual_lines,
     }
+}
+
+#[must_use]
+pub(crate) fn review_fingerprints(snapshot: &WorkspaceSnapshot) -> ReviewFingerprints {
+    let plan = snapshot.plan_approval.as_ref().map(|plan| {
+        let authority = plan_authority(plan);
+        let document = plan_document(plan);
+        raw_review_fingerprint(&authority, &document)
+    });
+    let integration = snapshot.integration_approval.as_ref().map(|card| {
+        let authority = integration_authority(card);
+        let document = integration_document(card);
+        raw_review_fingerprint(&authority, &document)
+    });
+    ReviewFingerprints { plan, integration }
+}
+
+#[must_use]
+pub(crate) fn raw_review_fingerprint(authority: &[String], document: &OverlayDocument) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    hash_bytes(&mut digest, b"colay.tui.raw-review.v1");
+    hash_strings(&mut digest, authority);
+    hash_bytes(&mut digest, document.title.as_bytes());
+    hash_strings(&mut digest, &document.identity);
+    hash_strings(&mut digest, &document.body);
+    hash_bytes(&mut digest, &[u8::from(document.approvable)]);
+    digest.finalize().into()
+}
+
+fn hash_strings(digest: &mut Sha256, values: &[String]) {
+    hash_length(digest, values.len());
+    for value in values {
+        hash_bytes(digest, value.as_bytes());
+    }
+}
+
+fn hash_bytes(digest: &mut Sha256, bytes: &[u8]) {
+    hash_length(digest, bytes.len());
+    digest.update(bytes);
+}
+
+fn hash_length(digest: &mut Sha256, length: usize) {
+    let length = u64::try_from(length).unwrap_or(u64::MAX);
+    digest.update(length.to_be_bytes());
 }
 
 fn push_field(lines: &mut Vec<String>, path: &str, value: &str) {

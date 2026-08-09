@@ -15,6 +15,7 @@ use crate::chat::{
     WorkspaceState, cancel_document, cancel_metrics, compute_layout, integration_document,
     modal_geometry, plan_document, review_metrics,
 };
+use crate::terminal_text::escape_terminal_text;
 
 const MAX_RENDERED_MESSAGES: usize = 100;
 const MAX_TAIL_RENDER_UNITS: usize = u16::MAX as usize;
@@ -193,9 +194,19 @@ fn render_inspector(
     state: &WorkspaceState,
 ) {
     let title = focused_title("INSPECTOR", state.focus() == FocusPane::Inspector);
-    let lines = snapshot.inspector.as_ref().map_or_else(
+    let lines = state.selected_task().map_or_else(
         || vec![Line::from("No task; select one")],
-        |inspector| {
+        |selected_task| {
+            let Some(inspector) = snapshot
+                .inspector
+                .as_ref()
+                .filter(|inspector| inspector.task_id == selected_task)
+            else {
+                return vec![Line::from(format!(
+                    "Inspector details for {} are loading or unavailable",
+                    escape_terminal_text(selected_task)
+                ))];
+            };
             let mut lines = vec![
                 Line::from(Span::styled(
                     inspector.task_id.as_str(),
@@ -1295,8 +1306,11 @@ mod tests {
 
     #[test]
     fn wide_layout_renders_three_panes_attention_and_explicit_target() -> Result<(), io::Error> {
+        let snapshot = snapshot();
+        let mut state = WorkspaceState::default();
+        state.reconcile_snapshot(&snapshot);
         for width in [110, 160] {
-            let text = rendered_text(width, 40, &snapshot(), &WorkspaceState::default())?;
+            let text = rendered_text(width, 40, &snapshot, &state)?;
             for expected in [
                 "COLAY",
                 "TASK GRAPH",
@@ -1311,7 +1325,7 @@ mod tests {
                 assert!(text.contains(expected), "missing `{expected}` at {width}");
             }
         }
-        let tall = rendered_text(160, 50, &snapshot(), &WorkspaceState::default())?;
+        let tall = rendered_text(160, 50, &snapshot, &state)?;
         assert!(tall.contains("#1 applied: update tests"));
         Ok(())
     }
@@ -1795,6 +1809,70 @@ mod tests {
         );
 
         let text = rendered_text(80, 24, &snapshot, &state)?;
+        assert!(text.contains("Inspector details for task-b are loading or unavailable"));
+        assert!(!text.contains("STALE-A-DETAIL"));
+        Ok(())
+    }
+
+    #[test]
+    fn wide_inline_inspector_never_renders_details_for_a_previous_selection()
+    -> Result<(), io::Error> {
+        let mut snapshot = snapshot();
+        snapshot.tasks[0].task_id = "task-a".to_owned();
+        snapshot.tasks.push(TaskSummary {
+            task_id: "task-b".to_owned(),
+            title: "fresh task B".to_owned(),
+            state: "running".to_owned(),
+            state_symbol: "*".to_owned(),
+            dependency_status: "ready".to_owned(),
+            needs_attention: false,
+            primary_control: Some(crate::chat::TaskPrimaryControl::Pause),
+        });
+        let Some(inspector) = snapshot.inspector.as_mut() else {
+            return Err(io::Error::other("fixture inspector missing"));
+        };
+        inspector.task_id = "task-a".to_owned();
+        inspector.state = "STALE-A-DETAIL".to_owned();
+        let mut state = WorkspaceState::default();
+        state.select_task(Some("task-b".to_owned()));
+        state.reconcile_snapshot(&snapshot);
+
+        let text = rendered_text(110, 30, &snapshot, &state)?;
+
+        assert!(text.contains("task-b"));
+        assert!(text.contains("loading or"));
+        assert!(text.contains("unavailable"));
+        assert!(!text.contains("STALE-A-DETAIL"));
+        Ok(())
+    }
+
+    #[test]
+    fn narrow_read_only_inline_inspector_never_renders_previous_selection_details()
+    -> Result<(), io::Error> {
+        let mut snapshot = snapshot();
+        snapshot.tasks[0].task_id = "task-a".to_owned();
+        snapshot.tasks.push(TaskSummary {
+            task_id: "task-b".to_owned(),
+            title: "fresh task B".to_owned(),
+            state: "running".to_owned(),
+            state_symbol: "*".to_owned(),
+            dependency_status: "ready".to_owned(),
+            needs_attention: false,
+            primary_control: Some(crate::chat::TaskPrimaryControl::Pause),
+        });
+        snapshot.read_only_reason = Some("projection refresh pending".to_owned());
+        let Some(inspector) = snapshot.inspector.as_mut() else {
+            return Err(io::Error::other("fixture inspector missing"));
+        };
+        inspector.task_id = "task-a".to_owned();
+        inspector.state = "STALE-A-DETAIL".to_owned();
+        let mut state = WorkspaceState::default();
+        state.select_task(Some("task-b".to_owned()));
+        state.reconcile_snapshot(&snapshot);
+        state.set_focus(FocusPane::Inspector);
+
+        let text = rendered_text(60, 20, &snapshot, &state)?;
+
         assert!(text.contains("Inspector details for task-b are loading or unavailable"));
         assert!(!text.contains("STALE-A-DETAIL"));
         Ok(())
