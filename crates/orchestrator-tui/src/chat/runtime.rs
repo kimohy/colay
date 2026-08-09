@@ -1932,6 +1932,215 @@ mod tests {
     }
 
     #[test]
+    fn tasks_command_clears_after_selection_persistence_succeeds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let snapshot = snapshot_with_two_tasks();
+        let mut driver = QueuedDriver::new(snapshot);
+        let mut state = WorkspaceState::default();
+        state.select_task(Some("task-a".to_owned()));
+        state.set_composer("/tasks");
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScriptedEvents {
+            events: [
+                key(KeyCode::Enter, KeyModifiers::NONE),
+                key(KeyCode::Down, KeyModifiers::NONE),
+                key(KeyCode::Enter, KeyModifiers::NONE),
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            ]
+            .into_iter()
+            .collect(),
+            initial_delay: None,
+        };
+
+        assert_eq!(
+            run_loop_with_state(&mut driver, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+        assert_eq!(driver.selection_calls, vec![Some("task-b".to_owned())]);
+        assert_eq!(state.selected_task(), Some("task-b"));
+        assert_eq!(state.composer(), "");
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_feedback_replacement_requires_a_new_two_press_quit_sequence()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let snapshot = valid_snapshot();
+        let mut driver = QueuedDriver::new(snapshot);
+        driver
+            .refreshes
+            .push_back(Err(DriverError::new("refresh failed after quit warning")));
+        let mut state = WorkspaceState::default();
+        state.set_composer("preserve this draft");
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScheduledEvents::new([
+            (
+                Duration::ZERO,
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            ),
+            (Duration::from_millis(210), Event::FocusGained),
+            (
+                Duration::ZERO,
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            ),
+            (
+                Duration::ZERO,
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            ),
+        ]);
+
+        assert_eq!(
+            run_loop_with_state(&mut driver, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+        assert_eq!(state.composer(), "preserve this draft");
+        assert!(state.feedback().is_some_and(|feedback| {
+            feedback.message == "draft is not empty; press Ctrl+C again to quit without sending"
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn resize_requires_a_fresh_visible_dirty_draft_quit_confirmation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut driver = QueuedDriver::new(valid_snapshot());
+        let mut state = WorkspaceState::default();
+        state.set_composer("preserve this resized draft");
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScriptedEvents {
+            events: [
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                Event::Resize(59, 7),
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            ]
+            .into_iter()
+            .collect(),
+            initial_delay: None,
+        };
+
+        assert_eq!(
+            run_loop_with_state(&mut driver, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+        assert!(
+            events.events.is_empty(),
+            "the resize must consume the old quit confirmation"
+        );
+        assert_eq!(state.composer(), "preserve this resized draft");
+        assert!(rendered(&terminal).contains("Ctrl+C again: discard draft"));
+        Ok(())
+    }
+
+    #[test]
+    fn tasks_command_restores_exact_draft_when_selection_persistence_fails()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let snapshot = snapshot_with_two_tasks();
+        let mut state = WorkspaceState::default();
+        state.select_task(Some("task-a".to_owned()));
+        state.set_composer("/tasks");
+        state.handle_key(
+            KeyEvent::new(KeyCode::Home, KeyModifiers::NONE),
+            &snapshot,
+            Rect::new(0, 0, 110, 30),
+        );
+        let exact_draft = state.composer_viewport(80);
+        let mut driver = QueuedDriver::new(snapshot);
+        driver
+            .selection_results
+            .push_back(Err(DriverError::new("selection persistence failed")));
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScriptedEvents {
+            events: [
+                key(KeyCode::Enter, KeyModifiers::NONE),
+                key(KeyCode::Down, KeyModifiers::NONE),
+                key(KeyCode::Enter, KeyModifiers::NONE),
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            ]
+            .into_iter()
+            .collect(),
+            initial_delay: None,
+        };
+
+        assert_eq!(
+            run_loop_with_state(&mut driver, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+        assert_eq!(driver.selection_calls, vec![Some("task-b".to_owned())]);
+        assert_eq!(state.selected_task(), Some("task-a"));
+        assert_eq!(state.composer(), "/tasks");
+        assert_eq!(state.composer_viewport(80), exact_draft);
+        assert!(rendered(&terminal).contains("READ ONLY"));
+        Ok(())
+    }
+
+    #[test]
+    fn tasks_command_clears_when_committing_the_already_selected_task()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let snapshot = snapshot_with_two_tasks();
+        let mut driver = QueuedDriver::new(snapshot);
+        let mut state = WorkspaceState::default();
+        state.select_task(Some("task-a".to_owned()));
+        state.set_composer("/tasks");
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScriptedEvents {
+            events: [
+                key(KeyCode::Enter, KeyModifiers::NONE),
+                key(KeyCode::Enter, KeyModifiers::NONE),
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            ]
+            .into_iter()
+            .collect(),
+            initial_delay: None,
+        };
+
+        assert_eq!(
+            run_loop_with_state(&mut driver, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+        assert!(driver.selection_calls.is_empty());
+        assert_eq!(state.selected_task(), Some("task-a"));
+        assert_eq!(state.composer(), "");
+        Ok(())
+    }
+
+    #[test]
+    fn read_only_tasks_command_commits_local_navigation_without_persistence()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut snapshot = snapshot_with_two_tasks();
+        snapshot.read_only_reason = Some("offline projection".to_owned());
+        let mut driver = QueuedDriver::new(snapshot);
+        let mut state = WorkspaceState::default();
+        state.select_task(Some("task-a".to_owned()));
+        state.set_composer("/tasks");
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScriptedEvents {
+            events: [
+                key(KeyCode::Enter, KeyModifiers::NONE),
+                key(KeyCode::Down, KeyModifiers::NONE),
+                key(KeyCode::Enter, KeyModifiers::NONE),
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            ]
+            .into_iter()
+            .collect(),
+            initial_delay: None,
+        };
+
+        assert_eq!(
+            run_loop_with_state(&mut driver, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+        assert!(driver.selection_calls.is_empty());
+        assert_eq!(state.selected_task(), Some("task-b"));
+        assert_eq!(state.composer(), "");
+        Ok(())
+    }
+
+    #[test]
     fn selection_uncertainty_blocks_more_persistence_and_administration_after_refreshes()
     -> Result<(), Box<dyn std::error::Error>> {
         let snapshot = snapshot_with_two_tasks();
@@ -2368,24 +2577,21 @@ mod tests {
     }
 
     #[test]
-    fn full_truncated_paste_disarms_quit_confirmation_and_draws_latch_changes()
+    fn full_truncated_paste_replaces_quit_warning_and_requires_new_confirmation()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut driver = QueuedDriver::new(valid_snapshot());
         let frames = Arc::new(Mutex::new(0));
         let mut terminal = Terminal::new(CountingBackend::new(110, 30, Arc::clone(&frames)))?;
         let mut state = WorkspaceState::default();
         state.set_composer("x".repeat(4096));
-        assert!(matches!(
-            state.handle_key(
-                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
-                &valid_snapshot(),
-                Rect::new(0, 0, 110, 30),
-            ),
-            crate::chat::UiEffect::Feedback(_)
-        ));
-        state.set_feedback(ActionFeedback::warning(
-            "composer input was truncated at the 4096-byte limit",
-        ));
+        let UiEffect::Feedback(quit_warning) = state.handle_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &valid_snapshot(),
+            Rect::new(0, 0, 110, 30),
+        ) else {
+            return Err("first Ctrl+C did not arm dirty-draft confirmation".into());
+        };
+        state.set_feedback(quit_warning);
         let mut events = ScriptedEvents {
             events: [
                 Event::Paste("y".to_owned()),

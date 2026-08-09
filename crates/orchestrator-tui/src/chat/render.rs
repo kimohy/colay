@@ -10,6 +10,7 @@ use ratatui::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use super::state::DIRTY_DRAFT_QUIT_SHORT_WARNING;
 use crate::chat::{
     AttentionSeverity, FocusPane, LayoutMode, Overlay, OverlayDocument, WorkspaceSnapshot,
     WorkspaceState, cancel_document, cancel_metrics, compute_layout, integration_document,
@@ -35,6 +36,7 @@ pub(super) fn render_workspace(
             frame,
             layout.compact_status.unwrap_or(frame.area()),
             snapshot,
+            state,
         );
         if let Some(overlay @ Overlay::CancelConfirmation { .. }) = state.overlay() {
             render_overlay(frame, frame.area(), overlay, snapshot, state);
@@ -275,6 +277,7 @@ fn render_composer(
         area.width,
         snapshot.read_only_reason.as_deref(),
         state.feedback(),
+        state.dirty_draft_quit_confirmation_armed(),
     );
     let viewport = state.composer_viewport(area.width);
     let input = if state.composer().is_empty() {
@@ -309,7 +312,12 @@ fn render_composer(
     }
 }
 
-fn render_compact(frame: &mut Frame<'_>, area: Rect, snapshot: &WorkspaceSnapshot) {
+fn render_compact(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    snapshot: &WorkspaceSnapshot,
+    state: &WorkspaceState,
+) {
     let inner_width = area.width.saturating_sub(2);
     let inner_height = area.height.saturating_sub(2);
     let dimension = format!("terminal {}x{}; required 60x8", area.width, area.height);
@@ -339,14 +347,33 @@ fn render_compact(frame: &mut Frame<'_>, area: Rect, snapshot: &WorkspaceSnapsho
             "execution status unknown; controls disabled".to_owned(),
         ),
     };
-    let exit = "q/Esc/Ctrl+C: exit".to_owned();
-    let prioritized = match inner_height {
-        0 => Vec::new(),
-        1 => vec![exit],
-        2 => vec![daemon, exit],
-        3 => vec![daemon, execution, exit],
-        4 => vec![dimension, daemon, execution, exit],
-        _ => vec![dimension, resize, daemon, execution, exit],
+    let feedback = if state.dirty_draft_quit_confirmation_armed() {
+        Some(DIRTY_DRAFT_QUIT_SHORT_WARNING.to_owned())
+    } else {
+        state
+            .feedback()
+            .map(|feedback| format!("{} {}", feedback.level.label(), feedback.message))
+    };
+    let exit = if state.composer().is_empty() {
+        "q/Esc/Ctrl+C: exit"
+    } else if state.dirty_draft_quit_confirmation_available(area) {
+        "q/Esc: exit | Ctrl+C twice"
+    } else {
+        "q/Esc: exit | resize for Ctrl+C"
+    }
+    .to_owned();
+    let prioritized = match (inner_height, feedback) {
+        (0, _) => Vec::new(),
+        (1, Some(feedback)) => vec![feedback],
+        (1, None) => vec![exit],
+        (2, Some(feedback)) => vec![feedback, exit],
+        (2, None) => vec![daemon, exit],
+        (3, Some(feedback)) => vec![daemon, feedback, exit],
+        (3, None) => vec![daemon, execution, exit],
+        (4, Some(feedback)) => vec![dimension, daemon, feedback, exit],
+        (4, None) => vec![dimension, daemon, execution, exit],
+        (_, Some(feedback)) => vec![dimension, resize, daemon, feedback, exit],
+        (_, None) => vec![dimension, resize, daemon, execution, exit],
     };
     let text = prioritized
         .into_iter()
@@ -359,7 +386,17 @@ fn composer_footer(
     width: u16,
     read_only_reason: Option<&str>,
     feedback: Option<&crate::chat::ActionFeedback>,
+    dirty_draft_quit_confirmation_armed: bool,
 ) -> String {
+    if dirty_draft_quit_confirmation_armed {
+        return truncate_to_width(
+            &match read_only_reason {
+                Some(_) => format!("[READ ONLY] {DIRTY_DRAFT_QUIT_SHORT_WARNING}"),
+                None => DIRTY_DRAFT_QUIT_SHORT_WARNING.to_owned(),
+            },
+            width,
+        );
+    }
     match (read_only_reason, feedback) {
         (Some(reason), Some(feedback)) => {
             let labels = format!("[READ ONLY] {}", feedback.level.label());
@@ -614,9 +651,11 @@ fn render_overlay(
         ),
         Overlay::CommandPalette => (
             " COMMAND PALETTE ",
-            vec![Line::from(
-                "/tasks /plan /integrate /approve /resolve /pause /resume /cancel /handover /retry /checkpoint /provider",
-            )],
+            vec![
+                Line::from("/tasks /plan /integrate /approve /resolve"),
+                Line::from("/pause /resume /cancel /handover"),
+                Line::from("/provider /admin"),
+            ],
         ),
         Overlay::Help => (
             " HELP ",
@@ -803,6 +842,25 @@ fn render_cancel_overlay(
             "cancel action was not retargeted".to_owned(),
             "n/Esc close without cancelling".to_owned(),
         ]
+    };
+    let footer = if let Some(feedback) = state.feedback() {
+        let feedback = if state.dirty_draft_quit_confirmation_armed() {
+            DIRTY_DRAFT_QUIT_SHORT_WARNING.to_owned()
+        } else {
+            format!("{} {}", feedback.level.label(), feedback.message)
+        };
+        let status = footer
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "[LOCKED] cancel action unavailable".to_owned());
+        let close = footer
+            .iter()
+            .find(|line| line.contains("n/Esc"))
+            .cloned()
+            .unwrap_or_else(|| "n/Esc close without cancelling".to_owned());
+        vec![feedback, status, close]
+    } else {
+        footer
     };
     frame.render_widget(Paragraph::new(string_lines(&footer)), geometry.footer);
 }
@@ -1015,8 +1073,8 @@ mod tests {
     use unicode_segmentation::UnicodeSegmentation;
 
     use super::{
-        MAX_TAIL_RENDER_UNITS, bound_tail_lines, render_composer, render_tail_panel,
-        render_workspace,
+        DIRTY_DRAFT_QUIT_SHORT_WARNING, MAX_TAIL_RENDER_UNITS, bound_tail_lines, render_composer,
+        render_tail_panel, render_workspace,
     };
     use crate::chat::{
         ActionFeedback, AttentionItem, AttentionSeverity, DaemonConnectivity, FocusPane,
@@ -1107,6 +1165,48 @@ mod tests {
         let mut terminal = Terminal::new(backend)?;
         terminal.draw(|frame| render_workspace(frame, snapshot, state))?;
         terminal.get_cursor_position()
+    }
+
+    #[test]
+    fn command_palette_shows_every_live_command_and_no_unavailable_control() -> Result<(), io::Error>
+    {
+        let snapshot = snapshot();
+        let mut state = WorkspaceState::default();
+        state.set_focus(FocusPane::Tasks);
+        state.handle_key(
+            KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
+            &snapshot,
+            Rect::new(0, 0, 80, 24),
+        );
+
+        for width in [60, 80, 110] {
+            let rendered = rendered_text(width, 24, &snapshot, &state)?;
+            for command in [
+                "/tasks",
+                "/plan",
+                "/integrate",
+                "/approve",
+                "/resolve",
+                "/pause",
+                "/resume",
+                "/cancel",
+                "/handover",
+                "/provider",
+                "/admin",
+            ] {
+                assert!(
+                    rendered.contains(command),
+                    "{command} is not visible at width {width}: {rendered}"
+                );
+            }
+            for unavailable in ["/retry", "/checkpoint"] {
+                assert!(
+                    !rendered.contains(unavailable),
+                    "{unavailable} was advertised at width {width}: {rendered}"
+                );
+            }
+        }
+        Ok(())
     }
 
     fn cursor_after_render_from(
@@ -2615,6 +2715,69 @@ mod tests {
             assert!(roomy.contains(task_id));
             assert!(roomy.contains("[READY] y cancel exact task"));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn compact_cancel_keeps_dirty_draft_quit_warning_visible() -> Result<(), io::Error> {
+        let snapshot = snapshot();
+        for (width, height) in [(38, 3), (59, 7), (60, 7)] {
+            let area = Rect::new(0, 0, width, height);
+            let mut state = WorkspaceState::default();
+            state.select_task(Some("task-03".to_owned()));
+            state.set_composer("/cancel");
+            state.handle_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &snapshot,
+                Rect::new(0, 0, 80, 24),
+            );
+            let UiEffect::Feedback(feedback) = state.handle_key(
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &snapshot,
+                area,
+            ) else {
+                return Err(io::Error::other(format!(
+                    "first Ctrl+C did not arm confirmation at {width}x{height}"
+                )));
+            };
+            state.set_feedback(feedback);
+
+            let rendered = rendered_text(width, height, &snapshot, &state)?;
+            assert!(
+                rendered.contains(DIRTY_DRAFT_QUIT_SHORT_WARNING),
+                "quit warning was hidden at {width}x{height}: {rendered}"
+            );
+            if height >= 7 {
+                assert!(rendered.contains("[LOCKED]"));
+                assert!(rendered.contains("n/Esc close without cancelling"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn read_only_footer_keeps_the_dirty_draft_quit_instruction_visible() -> Result<(), io::Error> {
+        let mut snapshot = snapshot();
+        snapshot.read_only_reason =
+            Some("refresh failed after the repository daemon pipe closed unexpectedly".to_owned());
+        let area = Rect::new(0, 0, 60, 20);
+        let mut state = WorkspaceState::default();
+        state.set_composer("preserve this read-only draft");
+        let UiEffect::Feedback(feedback) = state.handle_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &snapshot,
+            area,
+        ) else {
+            return Err(io::Error::other(
+                "first Ctrl+C did not arm read-only draft confirmation",
+            ));
+        };
+        state.set_feedback(feedback);
+
+        let rendered = rendered_text(60, 20, &snapshot, &state)?;
+        assert!(rendered.contains("[READ ONLY]"));
+        assert!(rendered.contains("Ctrl+C again"));
+        assert!(rendered.contains("discard draft"));
         Ok(())
     }
 

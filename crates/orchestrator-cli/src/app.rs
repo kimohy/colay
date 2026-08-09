@@ -348,6 +348,15 @@ fn load_config_runtime(
     })
 }
 
+#[allow(clippy::needless_pass_by_value)]
+fn load_tui_administration_runtime(
+    repository: &Path,
+    cli_config: Option<&Path>,
+    environment: ConfigEnvironment,
+) -> Result<ConfigRuntime> {
+    load_config_runtime(repository, cli_config, environment)
+}
+
 fn config_edit_path(
     repository: &Path,
     cli_config: Option<&Path>,
@@ -5824,7 +5833,6 @@ async fn tui(
                     repository,
                     cli_config,
                     environment.clone(),
-                    runtime,
                     task_id.as_deref(),
                     intent,
                     json_output,
@@ -5867,11 +5875,11 @@ async fn legacy_tui(
     repository: &Path,
     cli_config: Option<&Path>,
     environment: ConfigEnvironment,
-    runtime: &ConfigRuntime,
     selected_task_id: Option<&str>,
     intent: orchestrator_tui::chat::AdministrationIntent,
     json_output: bool,
 ) -> Result<orchestrator_tui::LegacyTuiExit> {
+    let runtime = load_tui_administration_runtime(repository, cli_config, environment.clone())?;
     let config = runtime.effective.config();
     if !config.features.orchestrator_tui {
         bail!("orchestrator TUI is disabled by configuration");
@@ -6072,7 +6080,7 @@ async fn legacy_tui(
                 repository,
                 cli_config,
                 environment,
-                runtime,
+                &runtime,
                 parse_provider_id(&provider)?,
                 enabled,
                 json_output,
@@ -6158,7 +6166,7 @@ async fn legacy_tui(
                 repository,
                 cli_config,
                 environment,
-                runtime,
+                &runtime,
                 parse_provider_name(&provider)?,
                 parse_profile_name(&profile)?,
                 &model,
@@ -6172,7 +6180,7 @@ async fn legacy_tui(
                 repository,
                 cli_config,
                 environment,
-                runtime,
+                &runtime,
                 parse_provider_name(&provider)?,
                 parse_profile_name(&profile)?,
                 json_output,
@@ -7532,11 +7540,11 @@ mod tests {
         CheckStatus, LegacyImportProjection, ReviewOutcome, RollbackManifestStep, StatePaths,
         acceptance_evidence, acquire_maintenance_with_legacy_inspection, acquire_task_coordinator,
         acquire_worker_lease, append_live_doctor_checks, audit_worker_event,
-        block_for_unconfirmed_termination, initialize, legacy_dashboard_request,
-        live_legacy_import_check, load_config_runtime, mixed_git_checkout_warning,
-        next_run_command_poll_interval, provider_command_spec, reset_model_profile,
-        rollback_resolution_context, run_with_coordinator_renewal, select_legacy_task,
-        set_model_profile, set_provider_enabled, task_scoped_dashboard_value,
+        block_for_unconfirmed_termination, initialize, legacy_dashboard_request, legacy_tui,
+        live_legacy_import_check, load_config_runtime, load_tui_administration_runtime,
+        mixed_git_checkout_warning, next_run_command_poll_interval, provider_command_spec,
+        reset_model_profile, rollback_resolution_context, run_with_coordinator_renewal,
+        select_legacy_task, set_model_profile, set_provider_enabled, task_scoped_dashboard_value,
         trusted_rollback_steps, worker_started_payload,
     };
     #[cfg(feature = "test-fixtures")]
@@ -8183,6 +8191,105 @@ mod tests {
             runtime.effective.config().orchestrator.max_parallel_workers,
             5
         );
+        Ok(())
+    }
+
+    #[test]
+    fn tui_administration_runtime_reloads_config_before_each_entry() -> Result<()> {
+        let (_temporary, root) = canonical_tempdir()?;
+        let environment = ConfigEnvironment::isolated();
+        let startup = load_config_runtime(&root, None, environment.clone())?;
+        let edit_path = startup.explicit_edit_path.clone();
+        fs::create_dir_all(
+            edit_path
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("TUI config path has no parent"))?,
+        )?;
+        fs::write(
+            &edit_path,
+            "config_version = 4\n\
+             [orchestrator]\n\
+             automatic_routing = false\n\
+             [orchestrator.providers.codex]\n\
+             enabled = false\n\
+             [orchestrator.model_profiles.codex.standard]\n\
+             model = \"review-fresh-model\"\n",
+        )?;
+
+        let administration = load_tui_administration_runtime(&root, None, environment.clone())?;
+        let current = administration.effective.config();
+        assert!(!current.orchestrator.automatic_routing);
+        assert_eq!(
+            current
+                .orchestrator
+                .providers
+                .codex
+                .as_ref()
+                .map(|value| value.enabled),
+            Some(false)
+        );
+        assert_eq!(
+            current.orchestrator.model_profiles["codex"]["standard"].model,
+            "review-fresh-model"
+        );
+
+        let stale = startup.effective.config();
+        assert!(stale.orchestrator.automatic_routing);
+        assert_eq!(
+            stale
+                .orchestrator
+                .providers
+                .codex
+                .as_ref()
+                .map(|value| value.enabled),
+            Some(true)
+        );
+        assert_ne!(
+            stale.orchestrator.model_profiles["codex"]["standard"].model,
+            "review-fresh-model"
+        );
+
+        fs::write(
+            &edit_path,
+            "config_version = 4\n\
+             [orchestrator]\n\
+             automatic_routing = true\n\
+             [orchestrator.providers.codex]\n\
+             enabled = true\n\
+             [orchestrator.model_profiles.codex.standard]\n\
+             model = \"second-entry-model\"\n",
+        )?;
+        let second_entry = load_tui_administration_runtime(&root, None, environment)?;
+        let second = second_entry.effective.config();
+        assert!(second.orchestrator.automatic_routing);
+        assert_eq!(
+            second
+                .orchestrator
+                .providers
+                .codex
+                .as_ref()
+                .map(|value| value.enabled),
+            Some(true)
+        );
+        assert_eq!(
+            second.orchestrator.model_profiles["codex"]["standard"].model,
+            "second-entry-model"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_tui_entry_cannot_accept_a_startup_config_snapshot() -> Result<()> {
+        let (_temporary, root) = canonical_tempdir()?;
+        let entry = legacy_tui(
+            &root,
+            None,
+            ConfigEnvironment::isolated(),
+            None,
+            orchestrator_tui::chat::AdministrationIntent::Dashboard,
+            true,
+        );
+        drop(entry);
         Ok(())
     }
 

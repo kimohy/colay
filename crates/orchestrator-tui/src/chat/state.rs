@@ -14,6 +14,9 @@ use crate::terminal_text::escape_terminal_text;
 
 const DIRTY_DRAFT_QUIT_WARNING: &str =
     "draft is not empty; press Ctrl+C again to quit without sending";
+pub(crate) const DIRTY_DRAFT_QUIT_SHORT_WARNING: &str = "[WARN] Ctrl+C again: discard draft";
+const DIRTY_DRAFT_QUIT_COMPACT_MIN_WIDTH: u16 = 38;
+const DIRTY_DRAFT_QUIT_COMPACT_MIN_HEIGHT: u16 = 3;
 
 impl FeedbackLevel {
     #[must_use]
@@ -99,6 +102,7 @@ pub struct WorkspaceState {
     conversation_scroll: usize,
     feedback: Option<ActionFeedback>,
     quit_armed: bool,
+    task_switcher_clear_composer_on_commit: bool,
     review_fingerprints: ReviewFingerprints,
 }
 
@@ -107,6 +111,7 @@ pub(crate) struct SelectionCheckpoint {
     task_id: Option<String>,
     task_index: Option<usize>,
     composer_target: ComposerTarget,
+    composer: ComposerBuffer,
 }
 
 impl Default for WorkspaceState {
@@ -122,6 +127,7 @@ impl Default for WorkspaceState {
             conversation_scroll: 0,
             feedback: None,
             quit_armed: false,
+            task_switcher_clear_composer_on_commit: false,
             review_fingerprints: ReviewFingerprints::default(),
         }
     }
@@ -162,6 +168,7 @@ impl WorkspaceState {
             task_id: self.selected_task.clone(),
             task_index: self.selected_task_index,
             composer_target: self.composer_target.clone(),
+            composer: self.composer.clone(),
         }
     }
 
@@ -169,6 +176,7 @@ impl WorkspaceState {
         self.selected_task = checkpoint.task_id;
         self.selected_task_index = checkpoint.task_index;
         self.composer_target = checkpoint.composer_target;
+        self.composer = checkpoint.composer;
     }
 
     #[must_use]
@@ -210,6 +218,22 @@ impl WorkspaceState {
         self.feedback.as_ref()
     }
 
+    #[must_use]
+    pub(crate) fn dirty_draft_quit_confirmation_armed(&self) -> bool {
+        self.quit_armed
+            && self
+                .feedback
+                .as_ref()
+                .is_some_and(is_dirty_draft_quit_warning)
+    }
+
+    #[must_use]
+    pub(crate) fn dirty_draft_quit_confirmation_available(&self, area: Rect) -> bool {
+        compute_layout(area, self.primary_view()).mode != LayoutMode::TooSmall
+            || (area.width >= DIRTY_DRAFT_QUIT_COMPACT_MIN_WIDTH
+                && area.height >= DIRTY_DRAFT_QUIT_COMPACT_MIN_HEIGHT)
+    }
+
     pub fn set_feedback(&mut self, feedback: ActionFeedback) {
         self.set_feedback_changed(feedback);
     }
@@ -218,6 +242,9 @@ impl WorkspaceState {
         if let std::borrow::Cow::Owned(message) = escape_terminal_text(&feedback.message) {
             feedback.message = message;
         }
+        if !is_dirty_draft_quit_warning(&feedback) {
+            self.quit_armed = false;
+        }
         let changed = self.feedback.as_ref() != Some(&feedback);
         self.feedback = Some(feedback);
         changed
@@ -225,6 +252,7 @@ impl WorkspaceState {
 
     pub(crate) fn clear_feedback_if(&mut self, feedback: &ActionFeedback) -> bool {
         if self.feedback.as_ref() == Some(feedback) {
+            self.quit_armed = false;
             self.feedback = None;
             true
         } else {
@@ -316,7 +344,7 @@ impl WorkspaceState {
             })
         {
             self.overlay = None;
-            self.feedback = Some(ActionFeedback::warning(
+            self.set_feedback(ActionFeedback::warning(
                 "plan changed; reopen /approve to review the current revision",
             ));
         }
@@ -330,7 +358,7 @@ impl WorkspaceState {
             })
         {
             self.overlay = None;
-            self.feedback = Some(ActionFeedback::warning(
+            self.set_feedback(ActionFeedback::warning(
                 "integration preview changed; reopen /approve to review the current preview",
             ));
         }
@@ -391,7 +419,7 @@ impl WorkspaceState {
             _ => {}
         }
         if let Some(task_id) = missing_preview {
-            self.feedback = Some(ActionFeedback::warning(format!(
+            self.set_feedback(ActionFeedback::warning(format!(
                 "previewed task {task_id} is no longer available; selection was reset"
             )));
         }
@@ -411,6 +439,7 @@ impl WorkspaceState {
     }
 
     pub fn reconcile_layout(&mut self, area: Rect) {
+        self.disarm_quit_confirmation();
         if let Some((scroll, _, reviewed_key, observed_area)) = review_state_mut(&mut self.overlay)
             && *observed_area != area
         {
@@ -422,9 +451,10 @@ impl WorkspaceState {
         if mode == LayoutMode::Medium && self.focus == FocusPane::Inspector {
             self.set_focus(FocusPane::Tasks);
             if let Some(task_id) = self.selected_task.clone() {
+                self.task_switcher_clear_composer_on_commit = false;
                 self.overlay = Some(Overlay::Inspector { task_id });
             } else {
-                self.feedback = Some(ActionFeedback::info("select a task first"));
+                self.set_feedback(ActionFeedback::info("select a task first"));
             }
         } else if mode == LayoutMode::Narrow {
             self.primary_view = primary_view_for_focus(self.focus);
@@ -447,7 +477,14 @@ impl WorkspaceState {
             if key.kind != KeyEventKind::Press {
                 return UiEffect::None;
             }
-            if self.composer.is_empty() || self.quit_armed {
+            if self.composer.is_empty() {
+                return dispatch(WorkspaceAction::Quit, false);
+            }
+            if !self.dirty_draft_quit_confirmation_available(area) {
+                self.disarm_quit_confirmation();
+                return compact_dimension_feedback(area);
+            }
+            if self.quit_armed {
                 return dispatch(WorkspaceAction::Quit, false);
             }
             self.quit_armed = true;
@@ -463,6 +500,7 @@ impl WorkspaceState {
             return Self::handle_too_small_key(key, area);
         }
         if key.code == KeyCode::F(1) && key.modifiers.is_empty() {
+            self.task_switcher_clear_composer_on_commit = false;
             self.overlay = Some(Overlay::Help);
             return UiEffect::Redraw;
         }
@@ -612,10 +650,11 @@ impl WorkspaceState {
 
     fn disarm_quit_confirmation(&mut self) {
         self.quit_armed = false;
-        if self.feedback.as_ref().is_some_and(|feedback| {
-            feedback.level == FeedbackLevel::Warning
-                && feedback.message.as_str() == DIRTY_DRAFT_QUIT_WARNING
-        }) {
+        if self
+            .feedback
+            .as_ref()
+            .is_some_and(is_dirty_draft_quit_warning)
+        {
             self.feedback = None;
         }
     }
@@ -726,7 +765,7 @@ impl WorkspaceState {
     fn handle_control_key(&mut self, code: KeyCode, snapshot: &WorkspaceSnapshot) -> UiEffect {
         match code {
             KeyCode::Char('p' | 'P') => {
-                self.open_task_switcher(snapshot);
+                self.open_task_switcher(snapshot, false);
                 UiEffect::Redraw
             }
             KeyCode::Char('o' | 'O') => {
@@ -754,6 +793,7 @@ impl WorkspaceState {
         area: Rect,
     ) -> UiEffect {
         if key.code == KeyCode::Esc {
+            self.task_switcher_clear_composer_on_commit = false;
             self.overlay = None;
             return UiEffect::Redraw;
         }
@@ -837,23 +877,32 @@ impl WorkspaceState {
                     UiEffect::Redraw
                 }
                 KeyCode::Enter if is_unmodified_press(key) => {
-                    if let Some(Overlay::TaskSwitcher {
-                        selected_task_id: Some(task_id),
-                        ..
-                    }) = self.overlay.as_ref()
-                    {
-                        let Some(index) = snapshot
-                            .tasks
-                            .iter()
-                            .position(|task| task.task_id == *task_id)
-                        else {
-                            return UiEffect::Feedback(ActionFeedback::warning(format!(
-                                "previewed task {task_id} is no longer available"
-                            )));
-                        };
-                        self.selected_task_index = Some(index);
-                        self.selected_task = Some(task_id.clone());
+                    let selected_task_id = match self.overlay.as_ref() {
+                        Some(Overlay::TaskSwitcher {
+                            selected_task_id, ..
+                        }) => selected_task_id.clone(),
+                        _ => return UiEffect::None,
+                    };
+                    let Some(task_id) = selected_task_id else {
+                        return UiEffect::Feedback(ActionFeedback::info(
+                            "no task is selected; close and reopen the task switcher after the task list refreshes",
+                        ));
+                    };
+                    let Some(index) = snapshot
+                        .tasks
+                        .iter()
+                        .position(|task| task.task_id == task_id)
+                    else {
+                        return UiEffect::Feedback(ActionFeedback::warning(format!(
+                            "previewed task {task_id} is no longer available"
+                        )));
+                    };
+                    self.selected_task_index = Some(index);
+                    self.selected_task = Some(task_id);
+                    if self.task_switcher_clear_composer_on_commit {
+                        self.composer.clear();
                     }
+                    self.task_switcher_clear_composer_on_commit = false;
                     self.overlay = None;
                     UiEffect::Redraw
                 }
@@ -1064,7 +1113,7 @@ impl WorkspaceState {
     ) -> UiEffect {
         match command {
             PaletteCommand::Tasks => {
-                self.open_task_switcher(snapshot);
+                self.open_task_switcher(snapshot, true);
                 UiEffect::Redraw
             }
             PaletteCommand::Plan => Self::request_plan(snapshot),
@@ -1082,10 +1131,6 @@ impl WorkspaceState {
             }
             PaletteCommand::Admin => {
                 self.open_administration(snapshot, AdministrationIntent::Dashboard)
-            }
-            PaletteCommand::Retry => self.task_control(snapshot, TaskControlIntent::Retry),
-            PaletteCommand::Checkpoint => {
-                self.task_control(snapshot, TaskControlIntent::Checkpoint)
             }
         }
     }
@@ -1289,7 +1334,7 @@ impl WorkspaceState {
         UiEffect::Redraw
     }
 
-    fn open_task_switcher(&mut self, snapshot: &WorkspaceSnapshot) {
+    fn open_task_switcher(&mut self, snapshot: &WorkspaceSnapshot, clear_composer_on_commit: bool) {
         let selected_index = self.selected_task.as_deref().and_then(|selected| {
             snapshot
                 .tasks
@@ -1299,6 +1344,7 @@ impl WorkspaceState {
         let selected_index = selected_index.or_else(|| (!snapshot.tasks.is_empty()).then_some(0));
         let selected_task_id = selected_index
             .and_then(|index| snapshot.tasks.get(index).map(|task| task.task_id.clone()));
+        self.task_switcher_clear_composer_on_commit = clear_composer_on_commit;
         self.overlay = Some(Overlay::TaskSwitcher {
             selected_index,
             selected_task_id,
@@ -1473,6 +1519,11 @@ fn mark_clear_on_success(effect: UiEffect) -> UiEffect {
         }
         effect => effect,
     }
+}
+
+fn is_dirty_draft_quit_warning(feedback: &ActionFeedback) -> bool {
+    feedback.level == FeedbackLevel::Warning
+        && feedback.message.as_str() == DIRTY_DRAFT_QUIT_WARNING
 }
 
 fn next_focus(focus: FocusPane, forward: bool, mode: LayoutMode) -> FocusPane {
@@ -2160,6 +2211,39 @@ mod tests {
         assert_eq!(state.composer(), "keep me");
         assert_eq!(
             state.handle_key(ctrl_c, &snapshot, area(110, 30)),
+            expected_dispatch(WorkspaceAction::Quit)
+        );
+    }
+
+    #[test]
+    fn ctrl_c_never_arms_when_the_confirmation_cannot_be_rendered() {
+        let snapshot = snapshot();
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        for blocked_area in [area(0, 0), area(37, 3), area(38, 2)] {
+            let mut state = WorkspaceState::default();
+            state.set_composer("keep this invisible draft");
+            for _ in 0..2 {
+                let effect = state.handle_key(ctrl_c, &snapshot, blocked_area);
+                assert!(
+                    !matches!(effect, UiEffect::Dispatch(_)),
+                    "Ctrl+C discarded a draft without a visible confirmation at {blocked_area:?}"
+                );
+                if let UiEffect::Feedback(feedback) = effect {
+                    state.set_feedback(feedback);
+                }
+                assert!(!state.quit_armed);
+            }
+        }
+
+        let visible_area = area(38, 3);
+        let mut state = WorkspaceState::default();
+        state.set_composer("visible compact draft");
+        let effect = state.handle_key(ctrl_c, &snapshot, visible_area);
+        let feedback = apply_feedback_effect(&mut state, effect);
+        assert!(feedback.message.contains("Ctrl+C again"));
+        assert!(state.quit_armed);
+        assert_eq!(
+            state.handle_key(ctrl_c, &snapshot, visible_area),
             expected_dispatch(WorkspaceAction::Quit)
         );
     }
@@ -3419,6 +3503,140 @@ mod tests {
         state.handle_key(key(KeyCode::Down), &snapshot, area(110, 30));
         state.handle_key(key(KeyCode::Enter), &snapshot, area(110, 30));
         assert_eq!(state.selected_task(), Some("task-02"));
+    }
+
+    #[test]
+    fn tasks_command_clears_only_after_switcher_commit() {
+        let snapshot = snapshot();
+        let mut state = WorkspaceState::default();
+        state.select_task(Some("task-01".to_owned()));
+        state.reconcile_snapshot(&snapshot);
+        state.set_composer("/tasks");
+
+        assert_eq!(
+            state.handle_key(key(KeyCode::Enter), &snapshot, area(110, 30)),
+            UiEffect::Redraw
+        );
+        assert_eq!(state.composer(), "/tasks");
+
+        state.handle_key(key(KeyCode::Down), &snapshot, area(110, 30));
+        state.handle_key(key(KeyCode::Esc), &snapshot, area(110, 30));
+        assert_eq!(state.composer(), "/tasks");
+        assert_eq!(state.selected_task(), Some("task-01"));
+
+        state.handle_key(key(KeyCode::Enter), &snapshot, area(110, 30));
+        state.handle_key(key(KeyCode::Down), &snapshot, area(110, 30));
+        state.handle_key(key(KeyCode::Enter), &snapshot, area(110, 30));
+        assert_eq!(state.selected_task(), Some("task-02"));
+        assert_eq!(state.composer(), "");
+    }
+
+    #[test]
+    fn shortcut_task_switcher_commit_preserves_an_unrelated_draft() {
+        let snapshot = snapshot();
+        let mut state = WorkspaceState::default();
+        state.select_task(Some("task-01".to_owned()));
+        state.reconcile_snapshot(&snapshot);
+        state.set_composer("unsent user draft");
+
+        state.handle_key(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+            &snapshot,
+            area(110, 30),
+        );
+        state.handle_key(key(KeyCode::Down), &snapshot, area(110, 30));
+        state.handle_key(key(KeyCode::Enter), &snapshot, area(110, 30));
+
+        assert_eq!(state.selected_task(), Some("task-02"));
+        assert_eq!(state.composer(), "unsent user draft");
+    }
+
+    #[test]
+    fn tasks_command_without_a_resolvable_selection_preserves_the_draft() {
+        let mut empty = snapshot();
+        empty.tasks.clear();
+        empty.inspector = None;
+        let mut state = WorkspaceState::default();
+        state.set_composer("/tasks");
+
+        state.handle_key(key(KeyCode::Enter), &empty, area(110, 30));
+        assert!(matches!(
+            state.overlay(),
+            Some(Overlay::TaskSwitcher { .. })
+        ));
+        assert!(matches!(
+            state.handle_key(key(KeyCode::Enter), &empty, area(110, 30)),
+            UiEffect::Feedback(_)
+        ));
+        assert_eq!(state.composer(), "/tasks");
+        assert!(matches!(
+            state.overlay(),
+            Some(Overlay::TaskSwitcher { .. })
+        ));
+
+        state.handle_key(key(KeyCode::Esc), &empty, area(110, 30));
+        assert_eq!(state.composer(), "/tasks");
+        assert_eq!(state.overlay(), None);
+    }
+
+    #[test]
+    fn tasks_command_preserves_the_draft_when_its_preview_disappears() {
+        let snapshot = snapshot();
+        let mut state = WorkspaceState::default();
+        state.select_task(Some("task-02".to_owned()));
+        state.reconcile_snapshot(&snapshot);
+        state.set_composer("/tasks");
+        state.handle_key(key(KeyCode::Enter), &snapshot, area(110, 30));
+        state.handle_key(key(KeyCode::Up), &snapshot, area(110, 30));
+
+        let mut without_preview = snapshot.clone();
+        without_preview.tasks.remove(0);
+        state.reconcile_snapshot(&without_preview);
+        assert!(matches!(
+            state.handle_key(key(KeyCode::Enter), &without_preview, area(110, 30)),
+            UiEffect::Feedback(_)
+        ));
+        assert_eq!(state.selected_task(), Some("task-02"));
+        assert_eq!(state.composer(), "/tasks");
+        assert!(matches!(
+            state.overlay(),
+            Some(Overlay::TaskSwitcher { .. })
+        ));
+    }
+
+    #[test]
+    fn reconciliation_feedback_disarms_a_hidden_dirty_draft_quit_latch() {
+        let snapshot = snapshot();
+        let mut state = WorkspaceState::default();
+        state.select_task(Some("task-02".to_owned()));
+        state.reconcile_snapshot(&snapshot);
+        state.set_composer("/tasks");
+        state.handle_key(key(KeyCode::Enter), &snapshot, area(110, 30));
+        state.handle_key(key(KeyCode::Up), &snapshot, area(110, 30));
+        let first_warning = arm_dirty_draft_quit(&mut state, &snapshot, area(110, 30));
+
+        let mut without_preview = snapshot.clone();
+        without_preview.tasks.remove(0);
+        state.reconcile_snapshot(&without_preview);
+        assert_ne!(state.feedback(), Some(&first_warning));
+
+        assert_eq!(
+            state.handle_key(
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &without_preview,
+                area(110, 30),
+            ),
+            UiEffect::Feedback(first_warning.clone())
+        );
+        state.set_feedback(first_warning);
+        assert_eq!(
+            state.handle_key(
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &without_preview,
+                area(110, 30),
+            ),
+            expected_dispatch(WorkspaceAction::Quit)
+        );
     }
 
     #[test]
