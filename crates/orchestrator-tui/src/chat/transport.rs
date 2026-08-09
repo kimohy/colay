@@ -16,6 +16,42 @@ impl WorkspaceOperationId {
     }
 }
 
+/// A checked, monotonically increasing source of workspace operation IDs.
+///
+/// ```compile_fail
+/// use orchestrator_tui::chat::WorkspaceOperationIdAllocator;
+///
+/// let allocator = WorkspaceOperationIdAllocator::default();
+/// let duplicate_source = allocator.clone();
+/// ```
+#[derive(Debug)]
+pub struct WorkspaceOperationIdAllocator {
+    next: Option<u64>,
+}
+
+impl WorkspaceOperationIdAllocator {
+    #[must_use]
+    pub const fn new(first: u64) -> Self {
+        Self { next: Some(first) }
+    }
+
+    /// Allocates one unique operation ID without wrapping or reusing an ID.
+    ///
+    /// Returns `None` once the `u64` ID space is exhausted.
+    #[must_use]
+    pub fn allocate(&mut self) -> Option<WorkspaceOperationId> {
+        let value = self.next?;
+        self.next = value.checked_add(1);
+        Some(WorkspaceOperationId::new(value))
+    }
+}
+
+impl Default for WorkspaceOperationIdAllocator {
+    fn default() -> Self {
+        Self::new(1)
+    }
+}
+
 /// A workspace operation that owns all data needed by the worker.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkspaceRequest {
@@ -24,8 +60,10 @@ pub enum WorkspaceRequest {
     SelectionChanged(Option<String>),
 }
 
-/// The typed result of one workspace operation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The typed, single-use result of one workspace operation.
+///
+/// A transport returns each completion at most once.
+#[derive(Debug, PartialEq, Eq)]
 pub enum WorkspaceCompletion {
     Refresh {
         operation_id: WorkspaceOperationId,
@@ -71,6 +109,8 @@ pub trait WorkspaceTransport {
     /// Attempts to admit `request` without waiting or retrying.
     ///
     /// Returns an operation ID only after the request enters the worker mailbox.
+    /// Each successful admission must receive a unique ID that is never reused
+    /// by this transport.
     ///
     /// # Errors
     ///
@@ -79,7 +119,9 @@ pub trait WorkspaceTransport {
 
     /// Attempts to retrieve one completed operation without waiting or retrying.
     ///
-    /// Returns `Ok(None)` when no completion is currently available.
+    /// Returns `Ok(None)` when no completion is currently available. Each
+    /// completion must be returned at most once; implementations must remove it
+    /// from their completion source before returning it.
     ///
     /// # Errors
     ///
@@ -134,7 +176,7 @@ mod tests {
     use super::{WorkspaceCompletion, WorkspaceOperationId, WorkspaceRequest};
     use crate::chat::{
         ActionFeedback, ComposerTarget, DispatchOutcome, WorkspaceAction, WorkspaceCursor,
-        WorkspaceSnapshot,
+        WorkspaceOperationIdAllocator, WorkspaceSnapshot,
     };
 
     #[test]
@@ -163,6 +205,28 @@ mod tests {
             selection,
             WorkspaceRequest::SelectionChanged(Some("task-b".to_owned()))
         );
+    }
+
+    #[test]
+    fn operation_id_allocator_issues_unique_ids_without_wrapping_or_reuse() {
+        let mut allocator = WorkspaceOperationIdAllocator::new(19);
+        let first = allocator.allocate();
+        let second = allocator.allocate();
+        let third = allocator.allocate();
+
+        assert_eq!(first, Some(WorkspaceOperationId::new(19)));
+        assert_eq!(second, Some(WorkspaceOperationId::new(20)));
+        assert_eq!(third, Some(WorkspaceOperationId::new(21)));
+        assert_ne!(first, second);
+        assert_ne!(second, third);
+
+        let mut final_id = WorkspaceOperationIdAllocator::new(u64::MAX);
+        assert_eq!(
+            final_id.allocate(),
+            Some(WorkspaceOperationId::new(u64::MAX))
+        );
+        assert_eq!(final_id.allocate(), None);
+        assert_eq!(final_id.allocate(), None);
     }
 
     #[test]

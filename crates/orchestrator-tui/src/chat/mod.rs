@@ -22,6 +22,6 @@ pub use overlay::*;
 pub use runtime::{WorkspaceExit, run_workspace, run_workspace_session};
 pub use state::*;
 pub use transport::{
-    DriverError, WorkspaceCompletion, WorkspaceDriver, WorkspaceOperationId, WorkspaceRequest,
-    WorkspaceTransport,
+    DriverError, WorkspaceCompletion, WorkspaceDriver, WorkspaceOperationId,
+    WorkspaceOperationIdAllocator, WorkspaceRequest, WorkspaceTransport,
 };
