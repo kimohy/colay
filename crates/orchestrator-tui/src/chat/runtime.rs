@@ -1,61 +1,18 @@
 use std::{io, time::Duration, time::Instant};
 
-use crossterm::event::{self, Event, KeyEventKind};
-use ratatui::{Terminal, backend::Backend, backend::CrosstermBackend, layout::Rect};
-use thiserror::Error;
-
 use super::render::render_workspace;
+use super::transport::WorkspaceDriver;
 use crate::chat::{
     ActionFeedback, AdministrationIntent, DispatchOutcome, PreparedAction, UiEffect,
     WorkspaceAction, WorkspaceCursor, WorkspaceModelError, WorkspaceSnapshot, WorkspaceState,
 };
 use crate::terminal_text::escape_terminal_text;
 use crate::{CrosstermTerminalControl, TerminalGuard, TuiError, finish_with_terminal_restore};
+use crossterm::event::{self, Event, KeyEventKind};
+use ratatui::{Terminal, backend::Backend, backend::CrosstermBackend, layout::Rect};
 
 const INPUT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const SNAPSHOT_REFRESH_INTERVAL: Duration = Duration::from_millis(200);
-
-#[derive(Clone, Debug, Error, PartialEq, Eq)]
-#[error("{message}")]
-pub struct DriverError {
-    message: String,
-}
-
-impl DriverError {
-    #[must_use]
-    pub fn new(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-        }
-    }
-}
-
-pub trait WorkspaceDriver {
-    /// Reads a presentation-safe durable projection after the supplied cursor.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DriverError`] when the backing projection cannot be read safely.
-    fn refresh(&mut self, cursor: &WorkspaceCursor) -> Result<WorkspaceSnapshot, DriverError>;
-
-    /// Applies one typed workspace action.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DriverError`] when transport, storage, or other infrastructure prevents the
-    /// dispatch attempt from completing. Validation, policy, unavailable, and no-op outcomes are
-    /// returned as [`DispatchOutcome::Rejected`].
-    fn dispatch(&mut self, action: WorkspaceAction) -> Result<DispatchOutcome, DriverError>;
-
-    /// Persists navigation state without changing the composer target.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DriverError`] when the selected task cannot be stored safely.
-    fn selection_changed(&mut self, _task_id: Option<&str>) -> Result<(), DriverError> {
-        Ok(())
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkspaceExit {
@@ -499,15 +456,17 @@ mod tests {
     };
 
     use super::{
-        DriverError, EventSource, INPUT_POLL_INTERVAL, LocalDegradation, RuntimeSafety,
-        WorkspaceDriver, WorkspaceExit, apply_local_effect, presentation_workspace_snapshot,
-        refresh_snapshot_with_completion, run_loop, run_loop_with_state,
+        EventSource, INPUT_POLL_INTERVAL, LocalDegradation, RuntimeSafety, WorkspaceExit,
+        apply_local_effect, presentation_workspace_snapshot, refresh_snapshot_with_completion,
+        run_loop, run_loop_with_state,
     };
+    use crate::chat::DriverError;
     use crate::chat::{
         ActionFeedback, AdministrationIntent, ComposerTarget, DaemonConnectivity, DispatchOutcome,
         FeedbackLevel, FocusPane, IntegrationApprovalCard, IntegrationSourceSummary,
         PlanApprovalCard, PlanNodeSummary, TaskPrimaryControl, TaskSummary, TimelineEntry,
-        UiEffect, WorkspaceAction, WorkspaceCursor, WorkspaceSnapshot, WorkspaceState,
+        UiEffect, WorkspaceAction, WorkspaceCursor, WorkspaceDriver, WorkspaceSnapshot,
+        WorkspaceState,
     };
 
     const HOSTILE_DRIVER_TEXT: &str = "driver \u{1b}]52;c;secret\u{7}\u{9b}\u{202e}\u{2066}\u{206a}\u{206b}\u{206c}\u{206d}\u{206e}\u{206f}";
