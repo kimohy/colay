@@ -88,17 +88,25 @@ The wide layout has three panes; medium terminals hide the inspector, narrow
 terminals show one selected primary view, and terminals smaller than `60x8` show
 read-only compact status with the actual missing dimension. Focus starts in the
 Composer, so normal text, `/`, `?`, and `q` can be typed immediately. Use
-Left/Right/Home/End plus Backspace/Delete to edit by Unicode grapheme. Paste-event
-routing and bracketed-paste terminal lifecycle are deferred; this slice makes no
-paste-safety guarantee. Outside the Composer, `/` opens commands, `?` or `F1`
-opens help, and `q` exits. `Ctrl+C` exits immediately only with an empty draft;
-a non-empty draft requires a second consecutive `Ctrl+C`.
+Left/Right/Home/End plus Backspace/Delete to edit by Unicode grapheme. Bracketed
+paste is accepted only by the active Composer or command editor, normalizes
+newlines and tabs to spaces, never submits, and warns if the safe 4,096-byte
+limit truncates it; other panes and overlays ignore paste. Compact `TooSmall`
+mode also ignores paste, preserves any hidden draft, and reports the missing
+dimensions instead of dispatching. Every paste event, including an ignored or
+no-op paste, cancels a pending dirty-draft `Ctrl+C` quit confirmation and clears
+only that confirmation's warning. Outside the Composer,
+`/` opens commands, `?` or `F1` opens help, and `q` exits. `Ctrl+C` exits
+immediately only with an empty draft; a non-empty draft requires a second
+consecutive `Ctrl+C`.
 
 Use `Tab`/`Shift+Tab` to traverse panes, `Ctrl+P` or `/tasks` to switch tasks,
 `Ctrl+O` for the overview, `Ctrl+L` for the Loaded Log, and `Ctrl+T` to change the
 Composer target. Arrow keys plus `j`/`k` navigate task and picker selection;
 exact review documents use arrow keys, PageUp/PageDown, Home, and End. Selecting
-a task never silently retargets the Composer. `/cancel` opens a confirmation for
+a task never silently retargets the Composer. Picker authority changes only on
+an unmodified commit key; modified Enter, digit, `o`, or `a` input cannot commit
+a preview. `/cancel` opens a confirmation for
 the exact selected task; only a subsequent unmodified `y` cancels, while `n` or
 Esc closes it. `/admin` opens the preserved five-panel administration dashboard
 and returns to chat without losing the explicit target. The Loaded Log renders
@@ -116,6 +124,11 @@ the timeline readable but disables messages and task controls until
 redacted before durable command submission and again before conversation
 projection.
 
+Refresh uncertainty is fail-closed. Inline Inspector content is rendered only
+for the current selection. After a valid writable refresh, the TUI restores the
+authoritative Inspector selection (including an authoritative absence), clears
+any stale list index, and does not persist a local preview as authority.
+
 For compatibility, `/plan` can explicitly revalidate the newest session-level goal,
 but it cannot bypass the provider interview or create approval authority without a
 complete latest requirement revision. Normally the conversation adapter requests
@@ -128,7 +141,11 @@ providers/profiles, risks, and proposed parallelism. Only `y` submits typed
 approval for that exact authority;
 `n`/`Esc`, an offline daemon, an invalid plan, or a changed hash fails closed.
 Chat text such as "yes" has no approval authority. A newer user message or a
-changed Git `HEAD` invalidates the pending approval.
+changed Git `HEAD` invalidates the pending approval. Review readiness is bound to
+a private digest of the raw authority and document computed before presentation
+sanitation. Raw terminal controls are never retained in the presentation
+snapshot, but a raw-control/literal-text display collision still invalidates the
+review latch.
 
 No writable task before approval is a hard boundary. Exact approval atomically
 materializes the graph as queued session tasks. The daemon then claims only

@@ -56,7 +56,7 @@
 - Consumes: no new project interfaces.
 - Produces: `ComposerBuffer`, `ComposerViewport`, `InsertOutcome`, `MAX_COMPOSER_BYTES`, `escape_terminal_text`, and `normalize_paste`.
 
-- [ ] **Step 1: Add failing Composer and sanitizer unit tests**
+- [x] **Step 1: Add failing Composer and sanitizer unit tests**
 
 Add tests that assert grapheme cursor boundaries, combining-mark/emoji deletion, insertion in the middle, exact 4,096-byte truncation, CR/LF/tab normalization, visible ESC/C1/bidi escaping, and a display window whose cursor column is strictly inside the requested width.
 
@@ -83,13 +83,13 @@ fn escapes_terminal_controls_and_bidi_formatting_visibly() {
 }
 ```
 
-- [ ] **Step 2: Run the focused tests and verify RED**
+- [x] **Step 2: Run the focused tests and verify RED**
 
 Run: `cargo test -p orchestrator-tui composer`
 
 Expected: compilation fails because the modules and types do not exist.
 
-- [ ] **Step 3: Add direct Unicode dependencies and minimal implementations**
+- [x] **Step 3: Add direct Unicode dependencies and minimal implementations**
 
 Add to workspace dependencies:
 
@@ -135,7 +135,7 @@ pub(crate) fn escape_terminal_text_preserving_newlines(value: &str) -> String;
 
 Map CR/LF/tab runs to one ASCII space in paste. Render every C0/C1 control, DEL, `U+202A..U+202E`, `U+2066..U+2069`, `U+061C`, `U+200E`, and `U+200F` as uppercase `[U+XXXX]`; only the newline-preserving function may keep `\n`.
 
-- [ ] **Step 4: Run focused tests and package lint**
+- [x] **Step 4: Run focused tests and package lint**
 
 Run: `cargo test -p orchestrator-tui --all-features`
 
@@ -149,7 +149,7 @@ Run: `cargo clippy -p orchestrator-tui --all-targets --all-features -- -D warnin
 
 Expected: exit 0.
 
-- [ ] **Step 5: Commit the primitive slice**
+- [x] **Step 5: Commit the primitive slice**
 
 ```powershell
 git add -- Cargo.toml Cargo.lock crates/orchestrator-tui/Cargo.toml crates/orchestrator-tui/src/chat/composer.rs crates/orchestrator-tui/src/chat/mod.rs crates/orchestrator-tui/src/lib.rs crates/orchestrator-tui/src/terminal_text.rs
@@ -168,7 +168,7 @@ git commit -m "feat(tui): add safe unicode composer primitives"
 - Consumes: `ComposerBuffer`, `InsertOutcome`, and `MAX_COMPOSER_BYTES` from Task 1.
 - Produces: `DispatchOutcome`, `PreparedAction`, `UiEffect::Dispatch(PreparedAction)`, `WorkspaceState::handle_paste`, and commit-on-accept runtime behavior.
 
-- [ ] **Step 1: Write failing reducer and runtime tests**
+- [x] **Step 1: Write failing reducer and runtime tests**
 
 Add reducer tests for default Composer focus; literal `/tmp/a?b`, URL, and `q`; F1 help; Control+Alt printable input; first/second `Ctrl+C` with a draft; unknown/read-only draft retention; cursor editing; and paste truncation feedback. Add a scripted runtime test whose first dispatch returns `Rejected`, second returns `Err`, and third returns `Accepted`, asserting the draft clears only on the third result.
 
@@ -187,13 +187,13 @@ fn ordinary_composer_text_is_not_a_global_shortcut() {
 }
 ```
 
-- [ ] **Step 2: Run focused tests and verify RED**
+- [x] **Step 2: Run focused tests and verify RED**
 
 Run: `cargo test -p orchestrator-tui --all-features`
 
 Expected: failures show Conversation is still the default, shortcuts intercept text, and dispatch clears early.
 
-- [ ] **Step 3: Introduce typed dispatch acceptance**
+- [x] **Step 3: Introduce typed dispatch acceptance**
 
 Add to `chat/model.rs`:
 
@@ -232,13 +232,13 @@ focus, overlay review, and resize use one geometry source.
 
 Do not clear in `submit_composer`. In runtime, clear only when the returned outcome is `Accepted` and `clear_composer_on_success` is true. `Rejected` and `Err` set feedback and preserve text/cursor.
 
-- [ ] **Step 4: Run reducer, runtime, and CLI bridge tests**
+- [x] **Step 4: Run reducer, runtime, and CLI bridge tests**
 
 Run: `cargo test -p orchestrator-tui --all-features`
 
 Expected: all focused TUI tests pass.
 
-Run: `cargo test -p colay --lib chat_tui::tests`
+Run: `cargo test -p colay --bin colay chat_tui::tests`
 
 Expected: all direct-database bridge tests pass with explicit Accepted/Rejected classification.
 
@@ -246,7 +246,7 @@ Run: `cargo clippy -p orchestrator-tui -p colay --all-targets --all-features -- 
 
 Expected: exit 0.
 
-- [ ] **Step 5: Commit the dispatch slice**
+- [x] **Step 5: Commit the dispatch slice**
 
 ```powershell
 git add -- crates/orchestrator-tui/src/chat/model.rs crates/orchestrator-tui/src/chat/state.rs crates/orchestrator-tui/src/chat/runtime.rs crates/orchestrator-cli/src/chat_tui.rs
@@ -266,7 +266,7 @@ git commit -m "fix(tui): preserve drafts until durable acceptance"
 - Consumes: draft-safe `WorkspaceState` and `PreparedAction` from Task 2.
 - Produces: `TaskPrimaryControl`, layout-aware `next_focus`, task-switcher preview/commit, arbitrary target selection, and actual Medium Inspector overlay.
 
-- [ ] **Step 1: Add failing focus, selection, and control tests**
+- [x] **Step 1: Add failing focus, selection, and control tests**
 
 Cover exact widths 59, 60, 79, 80, 109, and 110; ensure Medium skips Inspector; resizing Wide Inspector to Medium opens an Inspector overlay; Enter on a Medium task opens Inspector; Esc from task switcher leaves durable selection unchanged; Enter commits it; target task 100 is reachable with End+Enter; and Ctrl+Space maps a paused task to Resume and an active task to Pause.
 
@@ -280,13 +280,13 @@ fn medium_focus_ring_never_targets_a_hidden_inspector() {
 }
 ```
 
-- [ ] **Step 2: Run focused tests and verify RED**
+- [x] **Step 2: Run focused tests and verify RED**
 
 Run: `cargo test -p orchestrator-tui --all-features`
 
 Expected: Medium focus and >9 target tests fail against the current fixed focus/digit behavior.
 
-- [ ] **Step 3: Add typed task control and overlay selection state**
+- [x] **Step 3: Add typed task control and overlay selection state**
 
 Add:
 
@@ -305,7 +305,7 @@ Change focus navigation to accept `LayoutMode`. Wide includes Inspector, Medium 
 
 Represent TaskSwitcher and TargetPicker with `selected_index`. Their arrows, `j/k`, PageUp/PageDown, Home/End, and Enter update preview state; only TaskSwitcher Enter updates `selected_task`. Target indexes 0 and 1 mean Orchestrator and AllRunning; task indexes start at 2. Preserve one-digit shortcuts.
 
-- [ ] **Step 4: Render visible selection and run package gates**
+- [x] **Step 4: Render visible selection and run package gates**
 
 Use Ratatui `ListState` in task and picker renderers so the selected row stays visible. Empty panes render actionable text (`No tasks yet` and `Send a goal to start this conversation`). Render Medium Inspector from the real `Overlay::Inspector` path.
 
@@ -313,7 +313,7 @@ Run: `cargo test -p orchestrator-tui --all-features`
 
 Expected: all boundary, selection, and primary-control tests pass.
 
-Run: `cargo test -p colay --lib chat_tui::tests`
+Run: `cargo test -p colay --bin colay chat_tui::tests`
 
 Expected: primary-control projection tests pass.
 
@@ -321,7 +321,7 @@ Run: `cargo fmt --all -- --check`
 
 Expected: exit 0.
 
-- [ ] **Step 5: Commit the navigation slice**
+- [x] **Step 5: Commit the navigation slice**
 
 ```powershell
 git add -- crates/orchestrator-tui/src/chat/layout.rs crates/orchestrator-tui/src/chat/model.rs crates/orchestrator-tui/src/chat/render.rs crates/orchestrator-tui/src/chat/state.rs crates/orchestrator-cli/src/chat_tui.rs
@@ -340,7 +340,7 @@ git commit -m "fix(tui): keep focus and task controls visible"
 - Consumes: layout-aware state from Task 3.
 - Produces: `OverlayDocument`, `ReviewLayoutKey`, `modal_geometry`, `review_metrics`, `WorkspaceState::confirmation_ready`, plan/integration review state, and exact chat Cancel confirmation.
 
-- [ ] **Step 1: Add failing review-gate tests**
+- [x] **Step 1: Add failing review-gate tests**
 
 Create long multi-node plans and multi-source integrations at 60x20, 80x24, and 110x30. Assert `y` is rejected before the visual end, PageDown/End changes the position footer, End unlocks exact approval, narrowing the terminal relocks it, a changed hash closes it, blocked integration sources/blockers are visible without an approval action, and `/cancel` dispatches only after `y` for the captured task ID.
 
@@ -354,13 +354,13 @@ fn resize_relocks_a_previously_reviewed_plan() {
 }
 ```
 
-- [ ] **Step 2: Run the focused tests and verify RED**
+- [x] **Step 2: Run the focused tests and verify RED**
 
 Run: `cargo test -p orchestrator-tui --all-features`
 
 Expected: the new module is absent and current approval dispatches immediately.
 
-- [ ] **Step 3: Implement one shared modal document and review key**
+- [x] **Step 3: Implement one shared modal document and review key**
 
 Define:
 
@@ -395,7 +395,7 @@ Open blocked integration cards as read-only review documents with sources, block
 
 Add `Overlay::CancelConfirmation { task_id: String }`. `/cancel` opens it after read-only/selection checks. Only unmodified Press `y` emits the exact Cancel prepared action; `n`/Esc closes it.
 
-- [ ] **Step 4: Render fixed footer and verify all modal sizes**
+- [x] **Step 4: Render fixed footer and verify all modal sizes**
 
 Render `[LOCKED] review to end before y`, `[READY] y approve exact ...`, or `[BLOCKED] /resolve ...` in the fixed footer plus `line X/Y`. Use `Paragraph::scroll((scroll_u16, 0))` only for the body.
 
@@ -407,7 +407,7 @@ Run: `cargo clippy -p orchestrator-tui --all-targets --all-features -- -D warnin
 
 Expected: exit 0.
 
-- [ ] **Step 5: Commit the confirmation slice**
+- [x] **Step 5: Commit the confirmation slice**
 
 ```powershell
 git add -- crates/orchestrator-tui/src/chat/mod.rs crates/orchestrator-tui/src/chat/overlay.rs crates/orchestrator-tui/src/chat/render.rs crates/orchestrator-tui/src/chat/state.rs
@@ -428,7 +428,7 @@ git commit -m "fix(tui): gate exact actions on visible review"
 - Consumes: prepared actions and exact Cancel confirmation from Tasks 2 and 4.
 - Produces: `AdministrationIntent`, exact `WorkspaceExit::Administration`, `run_with_intent`, `LegacyTuiExit`, and two-step legacy Cancel.
 
-- [ ] **Step 1: Add failing exact-target and modifier tests**
+- [x] **Step 1: Add failing exact-target and modifier tests**
 
 Test `/admin`, `/handover`, and `/provider` with selected task B while the original CLI selector is A. Assert the exit and dashboard request use B and distinct intents. Test no selection produces an empty admin task panel instead of `tasks.first()`. Feed full `KeyEvent`s to legacy: Control+C returns client exit, modified `c` never cancels, bare `c` opens confirmation, and only subsequent unmodified `y` returns Cancel for the displayed task.
 
@@ -446,17 +446,17 @@ assert_eq!(
 );
 ```
 
-- [ ] **Step 2: Run focused tests and verify RED**
+- [x] **Step 2: Run focused tests and verify RED**
 
 Run: `cargo test -p orchestrator-tui --all-features`
 
 Expected: targetless action and code-only legacy input fail the new assertions.
 
-Run: `cargo test -p colay --lib`
+Run: `cargo test -p colay --bin colay`
 
 Expected: original-selector fallback fails the new task-B assertion.
 
-- [ ] **Step 3: Add typed admin exits and intent-aware legacy entry**
+- [x] **Step 3: Add typed admin exits and intent-aware legacy entry**
 
 Define:
 
@@ -510,13 +510,13 @@ let task = selected_task_id
 
 Never fall back to the first returned task. Propagate `LegacyTuiExit::ExitClient` out of the chat loop.
 
-- [ ] **Step 4: Run TUI and CLI bridge gates**
+- [x] **Step 4: Run TUI and CLI bridge gates**
 
 Run: `cargo test -p orchestrator-tui --all-features`
 
 Expected: modifier and two-step confirmation tests pass.
 
-Run: `cargo test -p colay --lib`
+Run: `cargo test -p colay --bin colay`
 
 Expected: exact selection/intent tests pass without a provider process.
 
@@ -524,7 +524,7 @@ Run: `cargo fmt --all -- --check`
 
 Expected: exit 0.
 
-- [ ] **Step 5: Commit the administration slice**
+- [x] **Step 5: Commit the administration slice**
 
 ```powershell
 git add -- crates/orchestrator-tui/src/chat/model.rs crates/orchestrator-tui/src/chat/runtime.rs crates/orchestrator-tui/src/chat/state.rs crates/orchestrator-tui/src/lib.rs crates/orchestrator-cli/src/app.rs crates/orchestrator-cli/src/chat_tui.rs
@@ -543,17 +543,17 @@ git commit -m "fix(tui): preserve exact task across administration"
 - Consumes: Composer viewport, selection state, primary control, and modal document from Tasks 1-4.
 - Produces: visible caret, severity labels, accurate compact/history copy, empty-state guidance, and stable boundary snapshots.
 
-- [ ] **Step 1: Add failing TestBackend snapshots**
+- [x] **Step 1: Add failing TestBackend snapshots**
 
 At 60x20, 80x24, 110x30, and 160x50 assert exact cursor position for ASCII, Hangul, emoji, and long input. At 80x7 assert height guidance; at 59x30 assert width guidance. Assert offline compact text does not say execution continues. Assert `[ERROR]` and `READ ONLY` are both visible, selected task 100 is in the list window, Medium Inspector shows the selected task, empty panes guide the user, and history uses `LOADED LOG` plus `older durable messages are outside this loaded window`.
 
-- [ ] **Step 2: Run renderer tests and verify RED**
+- [x] **Step 2: Run renderer tests and verify RED**
 
 Run: `cargo test -p orchestrator-tui chat::render::tests -- --nocapture`
 
 Expected: cursor, compact, severity, selection, empty-state, and history assertions fail.
 
-- [ ] **Step 3: Implement bounded rendering and cursor placement**
+- [x] **Step 3: Implement bounded rendering and cursor placement**
 
 In `render_composer`, call `state.composer_viewport(area.width)` and render only its text. When Composer is focused, call:
 
@@ -570,7 +570,7 @@ Render task/picker lists with selected markers and `ListState`. Render empty Tas
 
 Update README/operations bindings for default Composer focus, F1, contextual `/`/`?`, cursor keys, safe paste, review navigation, two-step Cancel, and honest Loaded Log limits.
 
-- [ ] **Step 4: Run focused rendering and documentation checks**
+- [x] **Step 4: Run focused rendering and documentation checks**
 
 Run: `cargo test -p orchestrator-tui chat::render::tests`
 
@@ -584,7 +584,7 @@ Run: `git diff --check`
 
 Expected: exit 0.
 
-- [ ] **Step 5: Commit the rendering slice**
+- [x] **Step 5: Commit the rendering slice**
 
 ```powershell
 git add -- README.md docs/operations.md crates/orchestrator-tui/src/chat/render.rs crates/orchestrator-tui/src/chat/state.rs
@@ -603,7 +603,7 @@ git commit -m "fix(tui): render truthful responsive workspace state"
 - Consumes: typed DispatchOutcome, Composer paste, responsive reconciliation, and admin exits.
 - Produces: `WorkspaceSnapshot::degrade_local`, event-aware runtime loop, selection rollback, bracketed-paste lifecycle, and dirty render scheduling.
 
-- [ ] **Step 1: Add failing scripted runtime and terminal-control tests**
+- [x] **Step 1: Add failing scripted runtime and terminal-control tests**
 
 Use a queued fake driver to assert online -> refresh error -> Offline/read-only before a queued mutation, then valid refresh -> Online recovery. Assert dispatch `Err` preserves draft and degrades. Assert failed `selection_changed` restores the previous selection and does not change Composer target. Feed Resize and Paste events. Count backend draws over several identical refresh cycles and assert only initial/changed frames draw.
 
@@ -625,13 +625,13 @@ assert_eq!(
 
 Also inject failure at each setup operation and assert completed operations unwind in reverse order.
 
-- [ ] **Step 2: Run runtime/lifecycle tests and verify RED**
+- [x] **Step 2: Run runtime/lifecycle tests and verify RED**
 
 Run: `cargo test -p orchestrator-tui --all-features`
 
 Expected: stale online state, continuous drawing, ignored events, and missing paste calls fail.
 
-- [ ] **Step 3: Implement fail-closed snapshot degradation and event handling**
+- [x] **Step 3: Implement fail-closed snapshot degradation and event handling**
 
 Add:
 
@@ -654,7 +654,7 @@ Handle `Event::Resize(width, height)` by reconciling layout/review keys and mark
 
 Draw only when `dirty`. Mark dirty on state/effect/feedback/snapshot/connectivity/resize changes. Poll for at most the smaller of 50 ms and the remaining 200 ms refresh deadline. Compare a successful snapshot with the current snapshot before marking dirty.
 
-- [ ] **Step 4: Extend terminal RAII and pass focused gates**
+- [x] **Step 4: Extend terminal RAII and pass focused gates**
 
 Add `enable_bracketed_paste` and `disable_bracketed_paste` to `TerminalControl`; implement them with Crossterm `EnableBracketedPaste` and `DisableBracketedPaste`. Enter raw -> alternate -> paste; restore paste -> alternate -> raw. Add `fn restore(&mut self) -> Result<(), io::Error>` as an explicit idempotent normal-return path, with Drop as fallback.
 
@@ -666,7 +666,7 @@ Run: `cargo clippy -p orchestrator-tui --all-targets --all-features -- -D warnin
 
 Expected: exit 0.
 
-- [ ] **Step 5: Commit the runtime slice**
+- [x] **Step 5: Commit the runtime slice**
 
 ```powershell
 git add -- crates/orchestrator-tui/src/chat/model.rs crates/orchestrator-tui/src/chat/runtime.rs crates/orchestrator-tui/src/chat/state.rs crates/orchestrator-tui/src/lib.rs
@@ -686,7 +686,7 @@ git commit -m "fix(tui): fail closed and redraw only on change"
 - Consumes: escape helpers from Task 1 and snapshot acceptance flow from Task 7.
 - Produces: `WorkspaceSnapshot::sanitize_terminal_text`, `DashboardSnapshot::sanitize_terminal_text`, and backend-byte integrity tests.
 
-- [ ] **Step 1: Add failing complete-snapshot and backend-byte tests**
+- [x] **Step 1: Add failing complete-snapshot and backend-byte tests**
 
 Populate repository/session/task/message/plan/integration/inspector/feedback and legacy dashboard fields with normal Unicode plus ESC, OSC 52, BEL, C1 CSI, RLO/LRO, and isolates. Assert TestBackend contains visible `[U+XXXX]` tokens and no attacker control cell. Render through `CrosstermBackend<Vec<u8>>` and assert output contains neither `]52;` preceded by ESC nor the original C0/C1/bidi bytes.
 
@@ -695,13 +695,13 @@ assert!(rendered.contains("[U+001B]]52;c;secret[U+0007]"));
 assert!(!backend_bytes.windows(5).any(|window| window == b"\x1b]52;"));
 ```
 
-- [ ] **Step 2: Run integrity tests and verify RED**
+- [x] **Step 2: Run integrity tests and verify RED**
 
 Run: `cargo test -p orchestrator-tui --all-features`
 
 Expected: dynamic fields are filtered inconsistently or lack visible tokens.
 
-- [ ] **Step 3: Sanitize every presentation field exactly once**
+- [x] **Step 3: Sanitize every presentation field exactly once**
 
 Implement `WorkspaceSnapshot::sanitize_terminal_text(&mut self)` and recursively sanitize repository/session/task titles/states/dependencies, plan fields/nodes, integration fields/sources/blockers, timeline content/labels, attention, inspector fields, and read-only reason. Preserve newline only for message body and instruction text. Validate first, sanitize second, then store/render the presentation copy.
 
@@ -709,7 +709,7 @@ Implement `DashboardSnapshot::sanitize_terminal_text(&mut self)` over TaskPanel,
 
 Do not alter or persist source records. Exact validated hex hashes and IDs remain byte-identical.
 
-- [ ] **Step 4: Run TUI integrity and full package tests**
+- [x] **Step 4: Run TUI integrity and full package tests**
 
 Run: `cargo test -p orchestrator-tui --all-features`
 
@@ -723,7 +723,7 @@ Run: `cargo fmt --all -- --check`
 
 Expected: exit 0.
 
-- [ ] **Step 5: Commit the presentation boundary**
+- [x] **Step 5: Commit the presentation boundary**
 
 ```powershell
 git add -- crates/orchestrator-tui/src/terminal_text.rs crates/orchestrator-tui/src/chat/model.rs crates/orchestrator-tui/src/chat/render.rs crates/orchestrator-tui/src/chat/runtime.rs crates/orchestrator-tui/src/lib.rs
@@ -731,6 +731,13 @@ git commit -m "fix(tui): escape terminal control text visibly"
 ```
 
 ### Task 9: Tracker Closure, Cross-Platform QA, and Full Gates
+
+Tasks 1-8 and their review-driven corrections are complete in committed code.
+Task 9 source qualification is complete for current commit `141a68b`: final
+Windows gates, WSL delta qualification, repository verification, and durable
+evidence passed. TUI-032 is `verified`, and two independent final reviewers
+reported no findings. This commit records the evidence; deployed-nightly QA is
+a separate campaign.
 
 **Files:**
 - Modify: `docs/qa/tui-error-tracker.md`
@@ -740,33 +747,33 @@ git commit -m "fix(tui): escape terminal control text visibly"
 - Consumes: all prior implementation slices.
 - Produces: traceable defect statuses, command evidence, Windows/WSL scenario results, and a review-ready branch.
 
-- [ ] **Step 1: Run focused Windows user scenarios without real providers**
+- [x] **Step 1: Run focused Windows user scenarios without real providers**
 
 Run:
 
 ```powershell
-cargo test -p orchestrator-tui --all-features
-cargo test -p colay --lib chat_tui::tests
-cargo test -p colay --features test-fixtures --test chat_tui_reconnect
+cargo test --locked -p orchestrator-tui --all-features
+cargo test --locked -p colay --bin colay
+cargo test --locked -p colay --features test-fixtures --test chat_tui_reconnect -- --test-threads=1
 ```
 
 Expected: every command exits 0 and invokes no real provider.
 
-Use TestBackend/scripted event evidence to record startup typing, path/question input, Unicode cursor, paste, 100-task selection, Medium Inspector, multi-page approval+resize relock, Cancel, selector A/selection B admin entry, refresh failure/recovery, compact 80x7/59x30, and idle draw count.
+Use TestBackend/scripted event evidence to record startup typing, path/question input, Unicode cursor, paste, 100-task selection, Medium Inspector, multi-page approval+resize relock, Cancel, selector A/selection B admin entry, refresh failure/recovery, compact 80x7/59x30, idle draw count, `TooSmall` hidden paste, ignored/no-op paste quit-latch disarm, raw-control review collisions, authoritative Inspector `Some`/`None` recovery, modified picker commits, and doctor-fixture capacity/pair fairness.
 
-- [ ] **Step 2: Run WSL build and deterministic TUI scenarios**
+- [x] **Step 2: Run WSL build and deterministic TUI scenarios**
 
 From WSL, resolve the worktree path with `wslpath`, set `COLAY_TEST_FAKE_PROVIDERS_ONLY=1`, and run:
 
 ```bash
-cargo test -p orchestrator-tui --all-features
-cargo test -p colay --lib chat_tui::tests
-cargo test -p colay --features test-fixtures --test chat_tui_reconnect
+cargo test --locked -p orchestrator-tui --all-features
+cargo test --locked -p colay --bin colay
+cargo test --locked -p colay --features test-fixtures --test chat_tui_reconnect -- --test-threads=1
 ```
 
 Expected: every command exits 0. Record WSL distribution, kernel, terminal dimensions used by deterministic tests, Rust/Cargo versions, command duration, and test counts. Do not invoke actual provider inference or modify the user's globally installed nightly package.
 
-- [ ] **Step 3: Run repository-required verification**
+- [x] **Step 3: Run repository-required verification**
 
 Run: `cargo fmt --all -- --check`
 
@@ -784,17 +791,17 @@ Run: `git diff --check origin/main...HEAD`
 
 Expected: exit 0.
 
-- [ ] **Step 4: Update durable QA evidence**
+- [x] **Step 4: Update durable QA evidence**
 
-Set TUI-001..012, TUI-013, TUI-015..016, TUI-018, and TUI-021..024 to `verified` only when their named evidence passes. Keep TUI-014, TUI-017, TUI-019, TUI-020, and TUI-025 `deferred` with their named follow-up. Add exact commit SHA, commands, test counts, durations, OS/runtime versions, and any remaining external/environmental limitation to both QA documents.
+Set TUI-001..013, TUI-015..016, TUI-018, TUI-021..024, and TUI-026..032 to `verified` only when their named evidence and final platform/gate evidence pass. Keep TUI-014, TUI-017, TUI-019, TUI-020, and TUI-025 `deferred` with their named follow-up. Add exact commit SHA, commands, test counts, durations, OS/runtime versions, and any remaining external/environmental limitation to both QA documents.
 
-- [ ] **Step 5: Commit the QA evidence**
+- [x] **Step 5: Commit the QA evidence**
 
 ```powershell
-git add -- docs/qa/tui-error-tracker.md docs/qa/tui-windows-wsl-verification-2026-08-08.md
+git add -- README.md docs/operations.md docs/qa/tui-error-tracker.md docs/qa/tui-windows-wsl-verification-2026-08-08.md docs/superpowers/plans/2026-08-08-tui-interaction-safety.md
 git commit -m "docs(qa): record TUI safety verification"
 ```
 
-- [ ] **Step 6: Perform independent final review**
+- [x] **Step 6: Perform independent final review**
 
 Dispatch one read-only specification-compliance reviewer and one read-only code-quality reviewer. Resolve every blocker with a new failing regression test before code changes. Re-run the focused test and the three repository gates after the last correction. Confirm `git status --short` is empty and `git diff --check origin/main...HEAD` exits 0.

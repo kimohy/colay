@@ -23,31 +23,38 @@ Design: `docs/superpowers/specs/2026-08-08-tui-interaction-safety-design.md`
 
 | ID | Severity | Status | Defect | Planned evidence |
 | --- | --- | --- | --- | --- |
-| TUI-001 | high | scoped | Default focus prevents immediate typing | reducer startup scenario |
-| TUI-002 | high | scoped | `/` and `?` intercept Composer text and can replace a draft | literal path/URL/question tests |
-| TUI-003 | medium | scoped | No caret, navigation, grapheme editing, or safe paste | buffer and cursor snapshots |
-| TUI-004 | high | scoped | Draft clears before durable dispatch and on unknown command | fail-then-retry runtime test |
-| TUI-005 | high | scoped | Medium layout permits invisible Inspector focus | width-boundary focus tests |
-| TUI-006 | critical | scoped | Clipped approval content can still be approved | multi-page review-to-end tests |
-| TUI-007 | high | scoped | Chat and legacy Cancel dispatch without confirmation | exact-task confirmation tests |
-| TUI-008 | critical | scoped | Administration can control a task other than the chat selection | selector A / selection B bridge test |
-| TUI-009 | critical | scoped | Refresh failure leaves an online writable-looking snapshot | online/offline/recovery runtime test |
-| TUI-010 | medium | scoped | Compact copy confuses height/width and overclaims daemon execution | compact boundary snapshots |
-| TUI-011 | medium | scoped | Large task/target lists lack usable selection and viewport | 100-task selection test |
-| TUI-012 | medium | scoped | `Ctrl+Space` advertises Pause/Resume but always pauses | typed primary-control test |
-| TUI-013 | medium | scoped | History and Full Log labels promise data that is not loaded | truthful loaded-window copy snapshots |
+| TUI-001 | high | verified | Default focus prevents immediate typing | reducer startup scenario |
+| TUI-002 | high | verified | `/` and `?` intercept Composer text and can replace a draft | literal path/URL/question tests |
+| TUI-003 | medium | verified | No caret, navigation, grapheme editing, or safe paste | buffer and cursor snapshots |
+| TUI-004 | high | verified | Draft clears before durable dispatch and on unknown command | fail-then-retry runtime test |
+| TUI-005 | high | verified | Medium layout permits invisible Inspector focus | width-boundary focus tests |
+| TUI-006 | critical | verified | Clipped approval content can still be approved | multi-page review-to-end tests |
+| TUI-007 | high | verified | Chat and legacy Cancel dispatch without confirmation | exact-task confirmation tests |
+| TUI-008 | critical | verified | Administration can control a task other than the chat selection | selector A / selection B bridge test |
+| TUI-009 | critical | verified | Refresh failure leaves an online writable-looking snapshot | online/offline/recovery runtime test |
+| TUI-010 | medium | verified | Compact copy confuses height/width and overclaims daemon execution | compact boundary snapshots |
+| TUI-011 | medium | verified | Large task/target lists lack usable selection and viewport | 100-task selection test |
+| TUI-012 | medium | verified | `Ctrl+Space` advertises Pause/Resume but always pauses | typed primary-control test |
+| TUI-013 | medium | verified | History and Full Log labels promise data that is not loaded | truthful loaded-window copy snapshots |
 | TUI-014 | high | deferred | Synchronous IPC can freeze input/render for up to 10 seconds | persistent transport follow-up |
-| TUI-015 | medium | scoped | Idle runtime redraws at 20 FPS and ignores Resize/Paste | counting backend and scripted events |
-| TUI-016 | medium | scoped | Terminal control/bidi handling lacks an explicit visible application contract | OSC/CSI/C0/C1/bidi snapshots |
+| TUI-015 | medium | verified | Idle runtime redraws at 20 FPS and ignores Resize/Paste | counting backend and scripted events |
+| TUI-016 | medium | verified | Terminal control/bidi handling lacks an explicit visible application contract | OSC/CSI/C0/C1/bidi snapshots |
 | TUI-017 | medium | deferred | Cold TUI startup can outrun command-consumer readiness | daemon readiness follow-up |
-| TUI-018 | high | scoped | Raw-mode `Ctrl+C` is inconsistent and legacy drops modifiers | full-key modifier tests |
+| TUI-018 | high | verified | Raw-mode `Ctrl+C` is inconsistent and legacy drops modifiers | full-key modifier tests |
 | TUI-019 | medium | deferred | Legacy admin remains actionable in severely clipped layouts | legacy component/responsive follow-up |
 | TUI-020 | medium | deferred | Provider turns lack pending/running progress | projection follow-up |
-| TUI-021 | high | scoped | Blocked integration details are unreachable from the review surface | non-approvable card snapshot |
-| TUI-022 | medium | scoped | Feedback severity is discarded and can hide read-only state | non-color feedback snapshot |
-| TUI-023 | medium | scoped | Task-switcher movement persists before Enter and Esc cannot revert | preview/commit/rollback tests |
-| TUI-024 | medium | scoped | Selection persistence error leaves UI and durable selection divergent | runtime rollback test |
+| TUI-021 | high | verified | Blocked integration details are unreachable from the review surface | non-approvable card snapshot |
+| TUI-022 | medium | verified | Feedback severity is discarded and can hide read-only state | non-color feedback snapshot |
+| TUI-023 | medium | verified | Task-switcher movement persists before Enter and Esc cannot revert | preview/commit/rollback tests |
+| TUI-024 | medium | verified | Selection persistence error leaves UI and durable selection divergent | runtime rollback test |
 | TUI-025 | high | deferred | Durable messages before the loaded cursor cannot be paged into the TUI | indexed pagination follow-up |
+| TUI-026 | high | verified | `TooSmall` mode can accept paste into a hidden draft | state/runtime hidden-paste tests |
+| TUI-027 | critical | verified | Raw-control and literal-text review documents can sanitize to the same approval fingerprint | plan/integration raw-fingerprint collision tests |
+| TUI-028 | high | verified | Inline Inspector and writable recovery can retain stale local selection authority | wide/narrow rendering and authoritative `Some`/`None` recovery tests |
+| TUI-029 | high | verified | Modified picker commit keys can turn a preview into selection/target authority | modified target/task picker tests |
+| TUI-030 | high | verified | Concurrent `global_doctor` fixtures can exhaust capacity or let singleton work starve an atomic pair | bounded-capacity and pair-priority harness tests |
+| TUI-031 | high | verified | Ignored or no-op paste can leave dirty-draft quit confirmation armed | paste/quit-latch state, runtime, and final WSL PTY tests |
+| TUI-032 | high | verified | Quit confirmation can be disarmed while its imperative warning remains visible | stored-feedback, redraw, task-pane PTY, and final Windows workspace tests |
 
 ## Design decisions
 
@@ -58,8 +65,24 @@ Design: `docs/superpowers/specs/2026-08-08-tui-interaction-safety-design.md`
 - Capture task IDs in every destructive or administration transition.
 - Treat any unclassified refresh/dispatch transport failure as local offline and
   read-only until a valid refresh succeeds.
+- Ignore paste while the layout is `TooSmall`; preserve the hidden draft and
+  dispatch nothing.
+- Compute a private review digest over raw authority and document bytes before
+  presentation sanitation. Do not retain raw controls in the presentation
+  snapshot; the digest only invalidates visually colliding review readiness.
+- On writable recovery, restore selection from the authoritative Inspector,
+  including `None`, clear the local index, and never persist a stale preview.
+- Require unmodified picker commit presses before changing selection or target
+  authority.
+- Treat every paste event as intervening input for dirty-draft quit confirmation,
+  even when layout, focus, overlay, or the byte limit makes the paste a no-op.
+- Keep the dirty-draft quit latch and its warning in sync: accepted intervening
+  keys and paste clear only that exact warning and preserve unrelated feedback.
+- Bound `global_doctor` fake fixtures and prioritize a waiting
+  atomic pair over later singleton admissions.
 - Keep provider behavior identical; no provider-specific TUI policy is introduced.
-- Use deterministic fake/test transports only in automated tests.
+- Use deterministic fake/test transports only in automated tests, with the
+  fake-only boundary covering every configured provider.
 - Split asynchronous IPC, real pagination, atomic broadcast, and legacy consolidation
   into follow-up changes rather than weakening this milestone's reviewability.
 
@@ -71,13 +94,84 @@ Design: `docs/superpowers/specs/2026-08-08-tui-interaction-safety-design.md`
 - The production driver ignores the refresh cursor and performs blocking IPC on the
   render thread; these are recorded as TUI-025 and TUI-014 rather than misrepresented
   as fixed here.
-- Ratatui 0.29 currently filters terminal control characters before Crossterm output,
-  but the application has no visible-escape contract; TUI-016 records that remaining
-  integrity/usability gap without claiming confirmed OSC execution.
+- The baseline relied on Ratatui filtering without an application-visible escape
+  contract. TUI-016 is now verified by application-boundary control/bidi snapshots
+  and TestBackend/Crossterm byte checks without claiming confirmed OSC execution.
 - No real Codex, Claude, Gemini, or Agy inference was invoked during this audit.
+- The fake-only guard applies to every configured provider, not only the provider
+  named by a scenario; automated evidence must never fall through to a real CLI.
+- Historical Windows gates at exact HEAD `8a146ab` passed: fmt, warning-denied full
+  workspace Clippy, and the required full-workspace test retry (60 top-level
+  sections, 1,154 passed, 0 failed, 1 intentional ignored). The first full-test
+  attempt is retained as non-authoritative diagnostics: Windows OS error 5
+  occurred before executable startup, while direct listing, the focused 1-of-1
+  test, and the uncontended full retry all passed.
+- Historical WSL source qualification at exact commit
+  `8a146ab9f7d345339063e9d324f405e05c07f934` and tree
+  `8fd59f5ac83c7aeb63ed56d743f055b8168a35ab`
+  passed the focused TUI/CLI/reconnect suites, warning-denied workspace Clippy,
+  uncontended 36-test `global_doctor`, isolated install, real bracketed-paste PTY,
+  database/process cleanup, and the 75-of-75 final verifier. Commit `3b03067`
+  superseded that source candidate with the TUI-031 correction.
+- Historical full WSL parent qualification at exact commit
+  `3b030675044331bc62d8c34b8bd83cbfe3a43755` and tree
+  `2488c373707245f8129cfa6b3a248f1bda38b662` passed 229 TUI tests plus 2
+  doctests, the CLI/reconnect suites, warning-denied workspace Clippy,
+  uncontended 36-test `global_doctor`, isolated install, the TUI-031 real-paste
+  PTY scenario, database/process cleanup, and the 95-of-95 verifier.
+- Current 141a WSL delta qualification at exact commit
+  `141a68b4a891370b0ad879bd26b6b781e8af0ec1` and tree
+  `65f9e4ed2c14a2c179333b4a1858d143a1ea1872` passed 234 TUI tests plus 2
+  doctests, the CLI/reconnect suites, warning-denied workspace Clippy, isolated
+  install, the Tasks-pane TUI-032 paste/warning PTY, cleanup, and the 214-of-214
+  verifier. The exact delta touches only TUI runtime/state; the unchanged 3b
+  `global_doctor` result is inherited scope evidence and was not rerun or
+  relabeled as a WSL 141a execution. Final 141a Windows gates then passed fmt,
+  warning-denied workspace Clippy, 67 npm tests, and the authoritative full Cargo
+  retry with 1,160 top-level passes, 0 failures, and 1 intentional ignore. That
+  Windows retry executed `global_doctor` at 36 of 36 and `global_plan_first` at
+  10 of 10. No result makes a deployed-nightly claim.
 
 ## Update log
 
 - 2026-08-08: Created the focused TUI tracker from architecture, terminal-resilience,
   and user-scenario audits. Selected the safety-first interaction design and separated
   transport/pagination/legacy follow-ups.
+- 2026-08-08 UTC / 2026-08-09 KST: Focused Windows verification at final code
+  candidate `bb75ee1f9d8789b3bbe9430a64ef5b9bb3adb5fe` passed 327 tests with 0
+  failures and one explicitly manual benchmark ignored. The earlier `fb4a50c`
+  evidence is retained but superseded after WSL exposed Linux-only fixture-helper
+  warnings. This entire candidate is now historical and superseded by `8a146ab`.
+- 2026-08-09: Review corrections at `654b48a` added TUI-026..029. The
+  `global_doctor` harness was bounded at `5498754` and then superseded by
+  pair-priority fairness at `8a146ab`. The now-historical Windows evidence at `8a146ab`
+  includes TUI 228+2, CLI bridge 107, `global_doctor` 36 in 96.75 seconds,
+  both focused fairness tests, focused Clippy, and all three required Cargo gates.
+  The authoritative full-workspace retry passed 1,154 tests with no failures.
+  WSL source verification passed at that same historical commit with manifest
+  SHA-256 `c782b91d289787d80bcfd803bb3307695f630d2ca987ab39bbd5ad7216e5aa99`.
+  The then-named non-deferred items were `verified` at that exact candidate;
+  deferred items remain assigned to their named follow-ups. See
+  `docs/qa/tui-windows-wsl-verification-2026-08-08.md`.
+- 2026-08-09: Independent final review found TUI-031: an ignored or no-op paste
+  did not break the advertised consecutive-`Ctrl+C` sequence. Four reducer
+  scenarios failed before the correction and five reducer/runtime scenarios
+  passed afterward at `3b03067`. Final WSL exact-source requalification then
+  passed the real `TooSmall` paste-disarm sequence: pre-paste quit warning,
+  ignored paste with the exact draft preserved, restored `INFO` without `WARN`,
+  and a newly required first/second `Ctrl+C` sequence. TUI-031 is now `verified`.
+  That historical 3b manifest SHA-256 is
+  `03d6f0ede67ae792304f405d6d76374a318ed118ad8b87851ffe7ff912ea625f`.
+- 2026-08-09: A fresh final review found TUI-032: the TUI correctly disarmed the
+  quit latch but could leave the imperative "press Ctrl+C again" warning visible.
+  Stored-feedback and ignored-key redraw tests failed before the correction and
+  the full TUI suite passed 234 tests afterward at `141a68b`. Exact-source WSL
+  delta qualification then passed the Tasks-pane paste scenario: the stale
+  warning cleared and redrew after ignored paste, and the next `Ctrl+C` armed a
+  new warning before the following press exited. Its manifest SHA-256 is
+  `dd4ef4bd83ecc48a37bf4f71bd6c08462eabb73bfe33ef3cf298803d77b1e938`.
+  Final 141a Windows/repository gates then passed. The authoritative full Cargo
+  retry SHA-256 is
+  `8d50f304a4daafda506d96389c5094bd07a2c7e2de3c285e21a1677a87b5aa93`;
+  the first attempt's pre-start Git OS error 5 is retained as non-authoritative
+  diagnostics. TUI-032 is now `verified`.

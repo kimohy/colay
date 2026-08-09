@@ -81,6 +81,14 @@ starts the daemon when needed. The header reports `online`, `stale`, or
 controls are rejected. Run `colay daemon restart` from another terminal, then
 the open workspace reconnects on its 200ms refresh cycle.
 
+Refresh transport or validation uncertainty remains fail-closed until a valid
+writable snapshot arrives. Persistence or post-accept dispatch uncertainty is
+sticky for the current TUI session: inspect the durable state, then exit and
+re-enter to reconcile authority. Inline Inspector details are shown only for the
+current selection. Writable refresh recovery restores the authoritative
+Inspector selection, including authoritative `None`, clears any stale list
+index, and never persists a local preview as authority.
+
 A session-level message automatically queues a read-only official-CLI
 conversation turn. A normal answer ends with only the durable timeline; an
 incomplete implementation request records an immutable requirement revision and
@@ -120,8 +128,17 @@ q                      exit outside Composer; text inside Composer
 /admin                 five-panel administration compatibility view
 ```
 
-Paste-event routing and bracketed-paste terminal lifecycle are deferred; this
-slice makes no paste-safety guarantee.
+Bracketed paste is enabled only while the alternate-screen TUI is active and is
+restored in reverse terminal-setup order. Paste reaches only the active Composer
+or command editor, maps newline and tab runs to spaces, never submits, and warns
+when the safe 4,096-byte limit truncates it; other panes and overlays ignore it.
+Compact `TooSmall` mode ignores paste, preserves the hidden draft, reports the
+actual missing dimensions, and dispatches nothing. Picker commits likewise
+require an unmodified press; modified Enter, digit, `o`, or `a` input cannot
+turn a preview into authority. Any paste event, including an ignored or no-op
+paste, cancels a pending dirty-draft `Ctrl+C` quit confirmation; quitting still
+requires two consecutive `Ctrl+C` presses. Accepted intervening keys and paste
+also remove that now-stale quit warning while preserving unrelated feedback.
 
 Exact plan and integration reviews use Up/Down, PageUp/PageDown, Home, and End.
 When content does not fit, approval remains locked until the visible end has been
@@ -129,6 +146,11 @@ reached; resize or authoritative-content changes relock the review. Cancel is
 also two-step: `/cancel` captures and displays the exact task identity, an
 unmodified `y` confirms only while that identity and the complete action remain
 visible and writable, and `n` or Esc closes without cancelling.
+
+Plan and integration review latches use a private digest of the raw authority
+and raw document before terminal-text sanitation. Raw controls are not retained
+in the presentation snapshot. This keeps output safe while ensuring raw control
+text and visibly similar literal text cannot share approval readiness.
 
 Conversation renders a newest suffix of at most 100 loaded messages.
 `earlier loaded messages are omitted from this conversation tail` identifies
@@ -149,7 +171,7 @@ load-on-scroll operation.
 Task selection never changes the composer target. `@task-<id>` is a one-message
 override that atomically records an ordered instruction for that graph task.
 `@all` fans the same redacted instruction out into separate durable rows for
-every current non-terminal graph task, preserving per-task audit identity.
+every currently running graph task, preserving per-task audit identity.
 `/plan` is an explicit compatibility trigger for the newest final session-level
 user message, but it cannot bypass the provider interview or manufacture approval
 authority. It succeeds only when the latest immutable requirement revision is complete;
