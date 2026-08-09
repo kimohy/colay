@@ -173,11 +173,54 @@ pub trait WorkspaceDriver {
 
 #[cfg(test)]
 mod tests {
-    use super::{WorkspaceCompletion, WorkspaceOperationId, WorkspaceRequest};
+    use std::collections::VecDeque;
+
+    use super::{
+        DriverError, WorkspaceCompletion, WorkspaceOperationId, WorkspaceRequest,
+        WorkspaceTransport,
+    };
     use crate::chat::{
         ActionFeedback, ComposerTarget, DispatchOutcome, WorkspaceAction, WorkspaceCursor,
         WorkspaceOperationIdAllocator, WorkspaceSnapshot,
     };
+
+    #[derive(Default)]
+    struct ImmediateTransport {
+        operation_ids: WorkspaceOperationIdAllocator,
+        completions: VecDeque<WorkspaceCompletion>,
+    }
+
+    impl WorkspaceTransport for ImmediateTransport {
+        fn submit(
+            &mut self,
+            request: WorkspaceRequest,
+        ) -> Result<WorkspaceOperationId, DriverError> {
+            let operation_id = self
+                .operation_ids
+                .allocate()
+                .ok_or_else(|| DriverError::new("workspace operation ID space exhausted"))?;
+            let completion = match request {
+                WorkspaceRequest::Refresh(_) => WorkspaceCompletion::Refresh {
+                    operation_id,
+                    result: Ok(Box::new(WorkspaceSnapshot::default())),
+                },
+                WorkspaceRequest::Dispatch(_) => WorkspaceCompletion::Dispatch {
+                    operation_id,
+                    result: Ok(DispatchOutcome::Accepted(ActionFeedback::info("accepted"))),
+                },
+                WorkspaceRequest::SelectionChanged(_) => WorkspaceCompletion::SelectionChanged {
+                    operation_id,
+                    result: Ok(()),
+                },
+            };
+            self.completions.push_back(completion);
+            Ok(operation_id)
+        }
+
+        fn try_completion(&mut self) -> Result<Option<WorkspaceCompletion>, DriverError> {
+            Ok(self.completions.pop_front())
+        }
+    }
 
     #[test]
     fn requests_preserve_owned_typed_payloads() {
@@ -227,6 +270,38 @@ mod tests {
         );
         assert_eq!(final_id.allocate(), None);
         assert_eq!(final_id.allocate(), None);
+    }
+
+    #[test]
+    fn transport_assigns_unique_admitted_ids_and_returns_each_completion_once() {
+        let mut transport = ImmediateTransport::default();
+        let refresh = WorkspaceRequest::Refresh(WorkspaceCursor::default());
+        let selection = WorkspaceRequest::SelectionChanged(Some("task-a".to_owned()));
+
+        let refresh_id = transport.submit(refresh.clone()).expect("refresh admitted");
+        let selection_id = transport
+            .submit(selection.clone())
+            .expect("selection admitted");
+        assert_ne!(refresh_id, selection_id);
+
+        let refresh_completion = transport
+            .try_completion()
+            .expect("completion poll succeeds")
+            .expect("refresh completion available");
+        assert!(refresh_completion.matches(refresh_id, &refresh));
+
+        let selection_completion = transport
+            .try_completion()
+            .expect("completion poll succeeds")
+            .expect("selection completion available");
+        assert!(selection_completion.matches(selection_id, &selection));
+
+        assert_eq!(
+            transport
+                .try_completion()
+                .expect("completion poll succeeds"),
+            None
+        );
     }
 
     #[test]
