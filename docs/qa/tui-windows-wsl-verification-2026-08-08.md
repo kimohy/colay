@@ -1,10 +1,17 @@
 # TUI Windows and WSL Verification - 2026-08-08
 
-Status: `verified` for the current source commit. Exact 34da Windows and WSL
-review-follow-up qualification is complete; TUI-035..039 are `verified`. This
-source-level evidence does not qualify a separately deployed nightly package.
+Status: `verified` for TUI code tree
+`b44280ac299849ee898eab0793e4f64f3e1446a1` and its fully qualified
+code-bearing nightly. Exact 34da Windows and WSL review-follow-up qualification
+is complete; TUI-035..039 are `verified`. PR #26 merged as
+`ccedd4629b0b2b9f3087d16f86afe926a3e9e9f8`, and its exact package
+`0.1.1-nightly.20260809.ccedd46` passed the isolated WSL qualification below.
+An evidence-only follow-up merge can move the npm `nightly` tag without changing
+that TUI code tree; its release delta must be smoke-tested in the PR hand-off
+rather than recursively editing this historical record and generating another
+nightly.
 
-Current committed code HEAD:
+Qualified TUI code HEAD:
 `34da123d56488bffa4b9872a2b014f49a27e1368` with tree
 `b44280ac299849ee898eab0793e4f64f3e1446a1`; parent
 `649ac36334d45d4269d43b1bbc71839550edfeb5`
@@ -43,6 +50,100 @@ The campaign date is 2026-08-08 UTC; the Windows host recorded the runs on
   provenance but are not current acceptance evidence and are not counted twice.
 - The historical 8a Windows run left no QA/provider process or temporary-fixture residue.
   The fake-only guard was active and provider credential variables were absent.
+
+## Deployed nightly qualification at ccedd46
+
+[PR #26](https://github.com/kimohy/colay/pull/26) merged reviewed head
+`de238d225b0c0b68be05ba5eb0cfc3d6b0c056df` as exact commit
+`ccedd4629b0b2b9f3087d16f86afe926a3e9e9f8` on 2026-08-09. Its duplicate push
+and pull-request CI runs `31307259862` and `31307262791` passed all six Ubuntu,
+macOS, and Windows jobs; both Windows jobs completed in under 14 minutes. The two
+review threads were resolved before merge.
+
+[Release run 31307865301](https://github.com/kimohy/colay/actions/runs/31307865301)
+then passed classification, all three native builds, immutable validation, the
+Linux/macOS/Windows smoke matrix, provenance attestation, and npm publication.
+The normal nightly policy skipped `publish-github`. Retained artifact
+`9036626512` is `release-0.1.1-nightly.20260809.ccedd46`, 42,175,296 bytes, with
+Actions artifact digest
+`sha256:f6ab4016038845d8fe01565f7bb1f48f5b0155e161a4dd0de30cff56395580be`.
+At release-run completion, the npm `nightly` tag and the root, Linux, Windows,
+and Darwin packages all resolved to that exact version.
+
+### Isolated WSL package and fake-provider baseline
+
+Ubuntu 24.04 under WSL clean-installed the exact npm package with Node 22.23.1
+and npm 10.9.8 into the retained root
+`/home/kimohy/.cache/colay-tui-nightly-31307865301`. The user's NVM-global Colay
+and `$HOME/.colay` were not modified. Both the wrapper and selected Linux native
+binary reported the exact nightly. Their SHA-256 values were respectively
+`c9d7731a1decfb4661a40a54b5ae4c4d2d32ee61a6f39f90c3c29c93f52cfed2`
+and `6e37793421708726778a7cc8398da0a15d97b926e728bfea64b6594e4d0a944f`.
+`npm audit signatures --include-attestations` reported no invalid or missing
+signatures.
+
+The exact merge source archive SHA-256 was
+`9a2d0a5f3ba9daa3c0d49a17a5bc1ab7bba6f43a2205d1151b31172cb72da8fa`.
+From that source, only `orchestrator-test-support`'s fake provider was built and
+used for the automated baseline. Migration, compatibility, doctor, daemon
+start/status/restart, and 32 concurrent daemon-status calls all succeeded with
+zero SQLite lock failures. Codex, Claude, Gemini, and Agy each completed one
+plan-only fake turn in a distinct empty non-Git workspace with exactly one fake
+invocation. The final database had schema 17, migrations 1 through 17,
+`integrity_check=ok`, zero foreign-key violations, and zero task, worktree,
+lease, or claim rows. All four workspace directories remained empty, and no
+live daemon, socket, or QA process remained.
+
+### Deployed TUI PTY scenarios
+
+Six real PTY sessions exercised the installed wrapper with provider executables
+hidden from `PATH` and the fake-only boundary active. All sessions entered raw
+mode, alternate screen, and bracketed paste, then restored terminal flags and
+cursor state on exit.
+
+- `110x30 -> 80x7 -> 59x30 -> 110x30` preserved the exact Unicode draft. The
+  first dirty-draft `Ctrl+C` rendered `[WARN] Ctrl+C again: discard draft`.
+  Ignored paste in Tasks cleared both the warning and quit latch without
+  inserting the sentinel; the next `Ctrl+C` re-armed instead of exiting.
+- At `37x3`, three `Ctrl+C` presses kept the process alive and never created an
+  unrenderable destructive warning; `q` remained the explicit exit. At `38x3`,
+  the complete warning was visible and the second press exited.
+- The command palette exposed `/admin` and omitted unavailable `/retry` and
+  `/checkpoint`. Empty `/tasks` Enter and Esc preserved the exact command draft.
+  A clean re-entry exited on the first `Ctrl+C`.
+
+The authoritative metadata is retained at
+`pty-run3/evidence/pty-meta.json` under the isolated QA root. Combined captures
+were 33,130 bytes and the six sessions completed in 15,027 ms. Post-PTY database,
+daemon, socket, process, and workspace audits were clean.
+
+### Bounded actual-provider canaries
+
+Actual-provider calls were manual deployed-nightly canaries only; no test or CI
+invoked a real provider. Each provider received a fresh `COLAY_HOME`, one enabled
+provider, an empty non-Git workspace, no inherited API-key variables, no
+fallback, one attempt, a 180-second bound, and no retry or writable operation.
+Compatibility and doctor ran first and made zero inference requests.
+
+| Provider | Native version | One-attempt result | Classification |
+| --- | --- | --- | --- |
+| Codex | 0.146.0 | exit 0; exact canonical token in 22,718 ms | product path passed |
+| Claude | 2.1.220 | exit 1; one durable terminal attempt in 5,588 ms | external quota/billing constraint |
+| Gemini | 0.53.1 | exit 1; one durable terminal attempt in 13,457 ms | external non-interactive authentication constraint |
+| Agy/Antigravity | 1.1.11 | exit 0; exact canonical token in 20,646 ms | product path passed |
+
+Every canary preserved the same schema, migration, integrity, foreign-key,
+workspace, writable-table, lease, daemon, socket, and process invariants. Claude
+and Gemini account readiness is not classified as a Colay defect. The recurring
+19-to-32-second WSL cold-start delay and `Failed to start the systemd user
+session` warning reproduced before trivial host commands and remains external
+`WSL-040`, not product latency.
+
+Earlier fake and PTY runner iterations are retained because fail-closed harness
+assertions rejected incomplete marker metadata and an incorrect 3-row rendering
+expectation. Final corrected runner scopes were fresh; no failed scope was
+reused, no real-provider request occurred before the fake baseline passed, and
+the runner defects are not reported as product passes or failures.
 
 ## Review follow-up at 34da123
 
