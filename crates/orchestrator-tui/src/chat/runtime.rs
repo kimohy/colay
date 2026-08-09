@@ -1,7 +1,10 @@
-use std::{io, time::Duration, time::Instant};
+use std::{collections::VecDeque, io, time::Duration, time::Instant};
 
 use super::render::render_workspace;
-use super::transport::WorkspaceDriver;
+use super::transport::{
+    DriverError, WorkspaceCompletion, WorkspaceDriver, WorkspaceOperationIdAllocator,
+    WorkspaceRequest, WorkspaceTransport,
+};
 use crate::chat::{
     ActionFeedback, AdministrationIntent, ComposerCheckpoint, DispatchOutcome, PreparedAction,
     PreparedSelection, SelectionCheckpoint, UiEffect, WorkspaceAction, WorkspaceCursor,
@@ -45,6 +48,59 @@ impl EventSource for CrosstermEvents {
     }
 }
 
+/// A synchronous adapter retained until the CLI-owned worker transport is wired.
+///
+/// The runtime only depends on [`WorkspaceTransport`]. This adapter deliberately
+/// preserves the current synchronous production behavior while allowing tests to
+/// inject deterministic transports.
+struct ImmediateTransport<'a, D> {
+    driver: &'a mut D,
+    operation_ids: WorkspaceOperationIdAllocator,
+    completions: VecDeque<WorkspaceCompletion>,
+}
+
+impl<'a, D> ImmediateTransport<'a, D> {
+    fn new(driver: &'a mut D) -> Self {
+        Self {
+            driver,
+            operation_ids: WorkspaceOperationIdAllocator::default(),
+            completions: VecDeque::new(),
+        }
+    }
+}
+
+impl<D: WorkspaceDriver> WorkspaceTransport for ImmediateTransport<'_, D> {
+    fn submit(
+        &mut self,
+        request: WorkspaceRequest,
+    ) -> Result<super::WorkspaceOperationId, DriverError> {
+        let operation_id = self
+            .operation_ids
+            .allocate()
+            .ok_or_else(|| DriverError::new("workspace operation ID space exhausted"))?;
+        let completion = match request {
+            WorkspaceRequest::Refresh(cursor) => WorkspaceCompletion::Refresh {
+                operation_id,
+                result: self.driver.refresh(&cursor).map(Box::new),
+            },
+            WorkspaceRequest::Dispatch(action) => WorkspaceCompletion::Dispatch {
+                operation_id,
+                result: self.driver.dispatch(action),
+            },
+            WorkspaceRequest::SelectionChanged(task_id) => WorkspaceCompletion::SelectionChanged {
+                operation_id,
+                result: self.driver.selection_changed(task_id.as_deref()),
+            },
+        };
+        self.completions.push_back(completion);
+        Ok(operation_id)
+    }
+
+    fn try_completion(&mut self) -> Result<Option<WorkspaceCompletion>, DriverError> {
+        Ok(self.completions.pop_front())
+    }
+}
+
 /// Runs the persistent chat workspace until the user requests quit.
 ///
 /// # Errors
@@ -52,7 +108,8 @@ impl EventSource for CrosstermEvents {
 /// Returns [`TuiError`] when terminal setup/input fails or the initial durable
 /// workspace snapshot cannot be loaded or validated.
 pub fn run_workspace<D: WorkspaceDriver>(driver: &mut D) -> Result<WorkspaceExit, TuiError> {
-    run_workspace_session(driver, &mut WorkspaceState::default())
+    let mut transport = ImmediateTransport::new(driver);
+    run_workspace_session_with_transport(&mut transport, &mut WorkspaceState::default())
 }
 
 /// Runs the chat workspace while retaining navigation and composer state across
@@ -65,12 +122,20 @@ pub fn run_workspace_session<D: WorkspaceDriver>(
     driver: &mut D,
     state: &mut WorkspaceState,
 ) -> Result<WorkspaceExit, TuiError> {
+    let mut transport = ImmediateTransport::new(driver);
+    run_workspace_session_with_transport(&mut transport, state)
+}
+
+fn run_workspace_session_with_transport<T: WorkspaceTransport>(
+    transport: &mut T,
+    state: &mut WorkspaceState,
+) -> Result<WorkspaceExit, TuiError> {
     let mut guard = TerminalGuard::enter(CrosstermTerminalControl)?;
     let result = (|| {
         let backend = CrosstermBackend::new(io::stdout());
         let mut terminal = Terminal::new(backend)?;
         terminal.clear()?;
-        run_loop_with_state(driver, &mut terminal, &mut CrosstermEvents, state)
+        run_loop_with_transport(transport, &mut terminal, &mut CrosstermEvents, state)
     })();
     finish_with_terminal_restore(result, &mut guard)
 }
@@ -89,6 +154,7 @@ where
     run_loop_with_state(driver, terminal, events, &mut WorkspaceState::default())
 }
 
+#[cfg(test)]
 fn run_loop_with_state<D, B, E>(
     driver: &mut D,
     terminal: &mut Terminal<B>,
@@ -100,9 +166,23 @@ where
     B: Backend,
     E: EventSource,
 {
-    let source_snapshot = driver
-        .refresh(&WorkspaceCursor::default())
-        .map_err(|error| {
+    let mut transport = ImmediateTransport::new(driver);
+    run_loop_with_transport(&mut transport, terminal, events, state)
+}
+
+fn run_loop_with_transport<T, B, E>(
+    transport: &mut T,
+    terminal: &mut Terminal<B>,
+    events: &mut E,
+    state: &mut WorkspaceState,
+) -> Result<WorkspaceExit, TuiError>
+where
+    T: WorkspaceTransport,
+    B: Backend,
+    E: EventSource,
+{
+    let source_snapshot =
+        refresh_from_transport(transport, WorkspaceCursor::default()).map_err(|error| {
             let mut message = error.to_string();
             if let std::borrow::Cow::Owned(escaped) = escape_terminal_text(&message) {
                 message = escaped;
@@ -122,7 +202,7 @@ where
     loop {
         if events.now().saturating_duration_since(last_refresh) >= SNAPSHOT_REFRESH_INTERVAL {
             dirty |= refresh_snapshot_with_completion(
-                driver,
+                transport,
                 &mut snapshot,
                 state,
                 &mut last_refresh,
@@ -139,7 +219,7 @@ where
         let event_ready = events.poll(INPUT_POLL_INTERVAL.min(remaining_refresh))?;
         if events.now().saturating_duration_since(last_refresh) >= SNAPSHOT_REFRESH_INTERVAL {
             dirty |= refresh_snapshot_with_completion(
-                driver,
+                transport,
                 &mut snapshot,
                 state,
                 &mut last_refresh,
@@ -171,7 +251,7 @@ where
                     UiEffect::PersistSelection(prepared) => {
                         RuntimeEffect::Continue(persist_selection(
                             prepared,
-                            driver,
+                            transport,
                             &mut snapshot,
                             state,
                             selection_checkpoint,
@@ -181,7 +261,7 @@ where
                     }
                     effect => apply_runtime_effect(
                         effect,
-                        driver,
+                        transport,
                         &mut snapshot,
                         state,
                         &mut last_refresh,
@@ -206,9 +286,62 @@ enum RuntimeEffect {
     Exit(WorkspaceExit),
 }
 
-fn persist_selection<D: WorkspaceDriver>(
+fn complete_request<T: WorkspaceTransport>(
+    transport: &mut T,
+    request: WorkspaceRequest,
+) -> Result<WorkspaceCompletion, DriverError> {
+    let operation_id = transport.submit(request.clone())?;
+    let completion = transport
+        .try_completion()?
+        .ok_or_else(|| DriverError::new("workspace transport did not complete admitted request"))?;
+    if completion.matches(operation_id, &request) {
+        Ok(completion)
+    } else {
+        Err(DriverError::new(
+            "workspace transport returned a mismatched completion",
+        ))
+    }
+}
+
+fn refresh_from_transport<T: WorkspaceTransport>(
+    transport: &mut T,
+    cursor: WorkspaceCursor,
+) -> Result<WorkspaceSnapshot, DriverError> {
+    match complete_request(transport, WorkspaceRequest::Refresh(cursor))? {
+        WorkspaceCompletion::Refresh { result, .. } => result.map(|snapshot| *snapshot),
+        _ => Err(DriverError::new(
+            "workspace transport returned a non-refresh completion",
+        )),
+    }
+}
+
+fn dispatch_from_transport<T: WorkspaceTransport>(
+    transport: &mut T,
+    action: WorkspaceAction,
+) -> Result<DispatchOutcome, DriverError> {
+    match complete_request(transport, WorkspaceRequest::Dispatch(action))? {
+        WorkspaceCompletion::Dispatch { result, .. } => result,
+        _ => Err(DriverError::new(
+            "workspace transport returned a non-dispatch completion",
+        )),
+    }
+}
+
+fn selection_changed_from_transport<T: WorkspaceTransport>(
+    transport: &mut T,
+    task_id: Option<String>,
+) -> Result<(), DriverError> {
+    match complete_request(transport, WorkspaceRequest::SelectionChanged(task_id))? {
+        WorkspaceCompletion::SelectionChanged { result, .. } => result,
+        _ => Err(DriverError::new(
+            "workspace transport returned a non-selection completion",
+        )),
+    }
+}
+
+fn persist_selection<T: WorkspaceTransport>(
     prepared: PreparedSelection,
-    driver: &mut D,
+    transport: &mut T,
     snapshot: &mut WorkspaceSnapshot,
     state: &mut WorkspaceState,
     selection_checkpoint: SelectionCheckpoint,
@@ -219,7 +352,7 @@ fn persist_selection<D: WorkspaceDriver>(
     if snapshot.read_only_reason.is_some() {
         return true;
     }
-    match driver.selection_changed(prepared.task_id.as_deref()) {
+    match selection_changed_from_transport(transport, prepared.task_id.clone()) {
         Ok(()) => {
             if prepared.clear_composer_on_success {
                 state.clear_composer_if_matches(&composer_checkpoint);
@@ -251,9 +384,9 @@ fn apply_local_effect(effect: UiEffect, state: &mut WorkspaceState) -> bool {
     }
 }
 
-fn apply_runtime_effect<D: WorkspaceDriver, E: EventSource>(
+fn apply_runtime_effect<T: WorkspaceTransport, E: EventSource>(
     effect: UiEffect,
-    driver: &mut D,
+    transport: &mut T,
     snapshot: &mut WorkspaceSnapshot,
     state: &mut WorkspaceState,
     last_refresh: &mut Instant,
@@ -286,14 +419,14 @@ fn apply_runtime_effect<D: WorkspaceDriver, E: EventSource>(
             }
             RuntimeEffect::Exit(WorkspaceExit::Administration { task_id, intent })
         }
-        UiEffect::Dispatch(prepared) => match driver.dispatch(prepared.action) {
+        UiEffect::Dispatch(prepared) => match dispatch_from_transport(transport, prepared.action) {
             Ok(DispatchOutcome::Accepted(feedback)) => {
                 if prepared.clear_composer_on_success {
                     state.clear_composer();
                 }
                 state.set_feedback(feedback);
                 let _ = refresh_snapshot_with_completion(
-                    driver,
+                    transport,
                     snapshot,
                     state,
                     last_refresh,
@@ -316,8 +449,8 @@ fn apply_runtime_effect<D: WorkspaceDriver, E: EventSource>(
     }
 }
 
-fn refresh_snapshot_with_completion<D, F>(
-    driver: &mut D,
+fn refresh_snapshot_with_completion<T, F>(
+    transport: &mut T,
     snapshot: &mut WorkspaceSnapshot,
     state: &mut WorkspaceState,
     last_refresh: &mut Instant,
@@ -325,10 +458,10 @@ fn refresh_snapshot_with_completion<D, F>(
     completion_time: F,
 ) -> bool
 where
-    D: WorkspaceDriver,
+    T: WorkspaceTransport,
     F: FnOnce(&WorkspaceSnapshot, &WorkspaceState) -> Instant,
 {
-    let result = driver.refresh(&snapshot.cursor);
+    let result = refresh_from_transport(transport, snapshot.cursor.clone());
     let dirty = match result {
         Ok(candidate) => match presentation_workspace_snapshot(candidate) {
             Ok(presentation) => {
@@ -495,17 +628,17 @@ mod tests {
     };
 
     use super::{
-        EventSource, INPUT_POLL_INTERVAL, LocalDegradation, RuntimeSafety, WorkspaceExit,
-        apply_local_effect, presentation_workspace_snapshot, refresh_snapshot_with_completion,
-        run_loop, run_loop_with_state,
+        EventSource, INPUT_POLL_INTERVAL, ImmediateTransport, LocalDegradation, RuntimeSafety,
+        WorkspaceExit, apply_local_effect, presentation_workspace_snapshot,
+        refresh_snapshot_with_completion, run_loop, run_loop_with_state,
     };
     use crate::chat::DriverError;
     use crate::chat::{
         ActionFeedback, AdministrationIntent, ComposerTarget, DaemonConnectivity, DispatchOutcome,
         FeedbackLevel, FocusPane, IntegrationApprovalCard, IntegrationSourceSummary,
         PlanApprovalCard, PlanNodeSummary, TaskPrimaryControl, TaskSummary, TimelineEntry,
-        UiEffect, WorkspaceAction, WorkspaceCursor, WorkspaceDriver, WorkspaceSnapshot,
-        WorkspaceState,
+        UiEffect, WorkspaceAction, WorkspaceCompletion, WorkspaceCursor, WorkspaceDriver,
+        WorkspaceRequest, WorkspaceSnapshot, WorkspaceState, WorkspaceTransport,
     };
 
     const HOSTILE_DRIVER_TEXT: &str = "driver \u{1b}]52;c;secret\u{7}\u{9b}\u{202e}\u{2066}\u{206a}\u{206b}\u{206c}\u{206d}\u{206e}\u{206f}";
@@ -590,18 +723,111 @@ mod tests {
         }
     }
 
+    #[derive(Clone)]
+    struct VirtualClock {
+        started_at: Instant,
+        elapsed: Arc<Mutex<Duration>>,
+    }
+
+    impl VirtualClock {
+        fn new() -> Self {
+            Self {
+                started_at: Instant::now(),
+                elapsed: Arc::new(Mutex::new(Duration::ZERO)),
+            }
+        }
+
+        fn advance(&self, elapsed: Duration) {
+            let mut clock_elapsed = self
+                .elapsed
+                .lock()
+                .expect("virtual clock must not be poisoned");
+            *clock_elapsed = clock_elapsed.saturating_add(elapsed);
+        }
+
+        fn elapsed(&self) -> Duration {
+            *self
+                .elapsed
+                .lock()
+                .expect("virtual clock must not be poisoned")
+        }
+
+        fn now(&self) -> Instant {
+            self.started_at + self.elapsed()
+        }
+    }
+
+    struct ManualTransport {
+        clock: VirtualClock,
+        operation_ids: crate::chat::WorkspaceOperationIdAllocator,
+        completions: VecDeque<(Duration, WorkspaceCompletion)>,
+    }
+
+    impl ManualTransport {
+        fn new(clock: VirtualClock) -> Self {
+            Self {
+                clock,
+                operation_ids: crate::chat::WorkspaceOperationIdAllocator::default(),
+                completions: VecDeque::new(),
+            }
+        }
+
+        fn schedule_at(&mut self, deadline: Duration, completion: WorkspaceCompletion) {
+            assert!(
+                self.completions
+                    .back()
+                    .is_none_or(|(previous_deadline, _)| *previous_deadline <= deadline),
+                "manual completions must be scheduled in deadline order"
+            );
+            self.completions.push_back((deadline, completion));
+        }
+    }
+
+    impl WorkspaceTransport for ManualTransport {
+        fn submit(
+            &mut self,
+            _request: WorkspaceRequest,
+        ) -> Result<crate::chat::WorkspaceOperationId, DriverError> {
+            self.operation_ids
+                .allocate()
+                .ok_or_else(|| DriverError::new("workspace operation ID space exhausted"))
+        }
+
+        fn try_completion(&mut self) -> Result<Option<WorkspaceCompletion>, DriverError> {
+            if self
+                .completions
+                .front()
+                .is_some_and(|(deadline, _)| *deadline <= self.clock.elapsed())
+            {
+                Ok(self
+                    .completions
+                    .pop_front()
+                    .map(|(_, completion)| completion))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
     struct ScheduledEvents {
         events: VecDeque<(Duration, Event)>,
         timeouts: Arc<Mutex<Vec<Duration>>>,
-        now: Instant,
+        clock: VirtualClock,
     }
 
     impl ScheduledEvents {
         fn new(events: impl IntoIterator<Item = (Duration, Event)>) -> Self {
+            Self::with_clock(VirtualClock::new(), events)
+        }
+
+        fn with_clock(
+            clock: VirtualClock,
+            events: impl IntoIterator<Item = (Duration, Event)>,
+        ) -> Self {
             Self {
                 events: events.into_iter().collect(),
                 timeouts: Arc::new(Mutex::new(Vec::new())),
-                now: Instant::now(),
+                clock,
             }
         }
     }
@@ -613,10 +839,11 @@ mod tests {
                 .map_err(|_| io::Error::other("scheduled timeout log was poisoned"))?
                 .push(timeout);
             let Some((remaining, _)) = self.events.front_mut() else {
+                self.clock.advance(timeout);
                 return Ok(false);
             };
             let elapsed = timeout.min(*remaining);
-            self.now += elapsed;
+            self.clock.advance(elapsed);
             *remaining = remaining.saturating_sub(elapsed);
             Ok(remaining.is_zero())
         }
@@ -629,7 +856,7 @@ mod tests {
         }
 
         fn now(&self) -> Instant {
-            self.now
+            self.clock.now()
         }
     }
 
@@ -755,8 +982,7 @@ mod tests {
 
     impl EventSource for ScriptedEvents {
         fn poll(&mut self, _timeout: Duration) -> io::Result<bool> {
-            if let Some(delay) = self.initial_delay.take() {
-                std::thread::sleep(delay);
+            if self.initial_delay.take().is_some() {
                 return Ok(false);
             }
             Ok(!self.events.is_empty())
@@ -968,6 +1194,78 @@ mod tests {
             Duration::from_millis(205)
         );
         assert!(matches!(events.read()?, Event::Key(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn manual_transport_withholds_completion_until_its_virtual_deadline()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let clock = VirtualClock::new();
+        let mut transport = ManualTransport::new(clock.clone());
+        let request = WorkspaceRequest::Dispatch(WorkspaceAction::RequestIntegration);
+        let operation_id = transport.submit(request)?;
+        let expected_result =
+            DispatchOutcome::Rejected(ActionFeedback::warning("integration is blocked"));
+        transport.schedule_at(
+            Duration::from_millis(200),
+            WorkspaceCompletion::Dispatch {
+                operation_id,
+                result: Ok(expected_result.clone()),
+            },
+        );
+
+        assert_eq!(transport.try_completion()?, None);
+        clock.advance(Duration::from_millis(199));
+        assert_eq!(transport.try_completion()?, None);
+        clock.advance(Duration::from_millis(1));
+        assert_eq!(
+            transport.try_completion()?,
+            Some(WorkspaceCompletion::Dispatch {
+                operation_id,
+                result: Ok(expected_result),
+            })
+        );
+        assert_eq!(transport.try_completion()?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn manual_transport_immediate_adapter_preserves_id_kind_and_result()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let expected = DispatchOutcome::Rejected(ActionFeedback::warning("policy blocked"));
+        let mut driver = ScriptedDispatchDriver {
+            snapshot: valid_snapshot(),
+            outcomes: [Ok(expected.clone())].into_iter().collect(),
+            actions: Vec::new(),
+        };
+        let mut transport = ImmediateTransport::new(&mut driver);
+        let request = WorkspaceRequest::Dispatch(WorkspaceAction::RequestIntegration);
+
+        let operation_id = transport.submit(request.clone())?;
+        let completion = transport
+            .try_completion()?
+            .ok_or("immediate completion is missing")?;
+
+        assert!(completion.matches(operation_id, &request));
+        assert_eq!(
+            completion,
+            WorkspaceCompletion::Dispatch {
+                operation_id,
+                result: Ok(expected),
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn manual_transport_scheduled_events_advance_virtual_time_without_input()
+    -> Result<(), io::Error> {
+        let clock = VirtualClock::new();
+        let mut events = ScheduledEvents::with_clock(clock.clone(), []);
+
+        assert!(!events.poll(INPUT_POLL_INTERVAL)?);
+        assert_eq!(clock.elapsed(), INPUT_POLL_INTERVAL);
+        assert_eq!(events.now(), clock.now());
         Ok(())
     }
 
@@ -1231,12 +1529,10 @@ mod tests {
             fail_dispatch: false,
         };
         let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
-        let mut events = ScriptedEvents {
-            events: [key(KeyCode::Char('c'), KeyModifiers::CONTROL)]
-                .into_iter()
-                .collect(),
-            initial_delay: Some(Duration::from_millis(210)),
-        };
+        let mut events = ScheduledEvents::new([(
+            Duration::from_millis(210),
+            key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        )]);
         assert_eq!(
             run_loop(&mut driver, &mut terminal, &mut events)?,
             WorkspaceExit::Quit
@@ -1315,8 +1611,9 @@ mod tests {
         let accepted_completion = Instant::now();
         let mut last_refresh = accepted_completion;
 
+        let mut accepted_transport = ImmediateTransport::new(&mut accepted_driver);
         refresh_snapshot_with_completion(
-            &mut accepted_driver,
+            &mut accepted_transport,
             &mut accepted_snapshot,
             &mut accepted_state,
             &mut last_refresh,
@@ -1337,8 +1634,9 @@ mod tests {
         let mut degraded_safety = RuntimeSafety::default();
         let degraded_completion = accepted_completion + Duration::from_secs(1);
 
+        let mut degraded_transport = ImmediateTransport::new(&mut degraded_driver);
         refresh_snapshot_with_completion(
-            &mut degraded_driver,
+            &mut degraded_transport,
             &mut degraded_snapshot,
             &mut degraded_state,
             &mut last_refresh,
@@ -2367,8 +2665,9 @@ mod tests {
         let mut safety = RuntimeSafety::default();
         let mut last_refresh = Instant::now();
 
+        let mut transport = ImmediateTransport::new(&mut driver);
         refresh_snapshot_with_completion(
-            &mut driver,
+            &mut transport,
             &mut snapshot,
             &mut state,
             &mut last_refresh,
@@ -2376,6 +2675,7 @@ mod tests {
             |_, _| Instant::now(),
         );
 
+        drop(transport);
         assert_eq!(state.selected_task(), None);
         assert!(driver.selection_calls.is_empty());
         state.set_focus(FocusPane::Tasks);
@@ -2487,8 +2787,9 @@ mod tests {
         let mut driver = QueuedDriver::new(refreshed_source);
         let mut safety = RuntimeSafety::default();
         let mut last_refresh = Instant::now();
+        let mut transport = ImmediateTransport::new(&mut driver);
         refresh_snapshot_with_completion(
-            &mut driver,
+            &mut transport,
             &mut snapshot,
             &mut state,
             &mut last_refresh,
