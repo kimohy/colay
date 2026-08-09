@@ -8,7 +8,7 @@ use std::{
     io::{Read as _, Seek as _, SeekFrom},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
-    sync::{Condvar, Mutex},
+    sync::{Condvar, Mutex, mpsc},
     time::Duration,
 };
 
@@ -69,8 +69,14 @@ const DOCTOR_FIXTURE_CAPACITY: usize = 2;
 static DOCTOR_FIXTURE_GATE: DoctorFixtureGate = DoctorFixtureGate::new();
 
 struct DoctorFixtureGate {
-    active: Mutex<usize>,
+    state: Mutex<DoctorFixtureGateState>,
     available: Condvar,
+}
+
+struct DoctorFixtureGateState {
+    active: usize,
+    waiting_pairs: usize,
+    waiting_singletons: usize,
 }
 
 struct DoctorFixturePermit<'a> {
@@ -80,52 +86,89 @@ struct DoctorFixturePermit<'a> {
 impl DoctorFixtureGate {
     const fn new() -> Self {
         Self {
-            active: Mutex::new(0),
+            state: Mutex::new(DoctorFixtureGateState {
+                active: 0,
+                waiting_pairs: 0,
+                waiting_singletons: 0,
+            }),
             available: Condvar::new(),
         }
     }
 
     fn acquire<const N: usize>(&self) -> [DoctorFixturePermit<'_>; N] {
         assert!(N > 0 && N <= DOCTOR_FIXTURE_CAPACITY);
-        let active = self
-            .active
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut active = self
+        if N == DOCTOR_FIXTURE_CAPACITY {
+            state.waiting_pairs += 1;
+        } else {
+            state.waiting_singletons += 1;
+        }
+        self.available.notify_all();
+        let mut state = self
             .available
-            .wait_while(active, |active| {
-                active.saturating_add(N) > DOCTOR_FIXTURE_CAPACITY
-            })
+            .wait_while(state, |state| !Self::can_admit::<N>(state))
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *active += N;
+        if N == DOCTOR_FIXTURE_CAPACITY {
+            assert!(state.waiting_pairs > 0, "pair waiter count underflowed");
+            state.waiting_pairs -= 1;
+        } else {
+            assert!(
+                state.waiting_singletons > 0,
+                "singleton waiter count underflowed"
+            );
+            state.waiting_singletons -= 1;
+        }
+        state.active += N;
         std::array::from_fn(|_| DoctorFixturePermit { gate: self })
     }
 
     fn try_acquire<const N: usize>(&self) -> Option<[DoctorFixturePermit<'_>; N]> {
         assert!(N > 0 && N <= DOCTOR_FIXTURE_CAPACITY);
-        let mut active = self
-            .active
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if active.saturating_add(N) > DOCTOR_FIXTURE_CAPACITY {
+        if !Self::can_admit::<N>(&state) {
             return None;
         }
-        *active += N;
+        state.active += N;
         Some(std::array::from_fn(|_| DoctorFixturePermit { gate: self }))
+    }
+
+    fn can_admit<const N: usize>(state: &DoctorFixtureGateState) -> bool {
+        state.active.saturating_add(N) <= DOCTOR_FIXTURE_CAPACITY
+            && (N == DOCTOR_FIXTURE_CAPACITY || state.waiting_pairs == 0)
+    }
+
+    fn wait_for_waiters(&self, pairs: usize, singletons: usize) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (state, _) = self
+            .available
+            .wait_timeout_while(state, Duration::from_secs(10), |state| {
+                state.waiting_pairs < pairs || state.waiting_singletons < singletons
+            })
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.waiting_pairs >= pairs && state.waiting_singletons >= singletons
     }
 }
 
 impl Drop for DoctorFixturePermit<'_> {
     fn drop(&mut self) {
-        let mut active = self
+        let mut state = self
             .gate
-            .active
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(remaining) = active.checked_sub(1) {
-            *active = remaining;
+        if let Some(remaining) = state.active.checked_sub(1) {
+            state.active = remaining;
         }
-        drop(active);
+        drop(state);
         // Waiters can request either one permit or an atomic pair, so every
         // release must let both request sizes re-check the available capacity.
         self.gate.available.notify_all();
@@ -749,6 +792,88 @@ fn doctor_fixture_gate_admits_two_lifecycles_and_reuses_released_capacity() -> R
     let pair = gate
         .try_acquire::<2>()
         .context("doctor fixture gate did not restore its full capacity")?;
+    drop(pair);
+    Ok(())
+}
+
+#[test]
+fn doctor_fixture_gate_reserves_capacity_for_a_waiting_pair() -> Result<()> {
+    let gate = DoctorFixtureGate::new();
+    let [held] = gate
+        .try_acquire::<1>()
+        .context("fresh doctor fixture gate did not admit one lifecycle")?;
+    let (acquired_sender, acquired_receiver) = mpsc::channel();
+    let (release_pair_sender, release_pair_receiver) = mpsc::channel();
+
+    std::thread::scope(|scope| {
+        let pair_gate = &gate;
+        let pair_acquired_sender = acquired_sender.clone();
+        let pair_waiter = scope.spawn(move || -> Result<()> {
+            let pair = pair_gate.acquire::<2>();
+            pair_acquired_sender
+                .send("pair")
+                .context("pair acquisition receiver disappeared")?;
+            release_pair_receiver
+                .recv()
+                .context("pair release sender disappeared")?;
+            drop(pair);
+            Ok(())
+        });
+
+        assert!(
+            gate.wait_for_waiters(1, 0),
+            "pair did not register as waiting before the watchdog elapsed"
+        );
+        let singleton_gate = &gate;
+        let singleton_acquired_sender = acquired_sender.clone();
+        let singleton_waiter = scope.spawn(move || -> Result<()> {
+            let singleton = singleton_gate.acquire::<1>();
+            singleton_acquired_sender
+                .send("singleton")
+                .context("singleton acquisition receiver disappeared")?;
+            drop(singleton);
+            Ok(())
+        });
+        assert!(
+            gate.wait_for_waiters(1, 1),
+            "blocking singleton did not remain queued behind the registered pair"
+        );
+
+        drop(held);
+        assert_eq!(
+            acquired_receiver
+                .recv_timeout(Duration::from_secs(10))
+                .context("neither waiter acquired the released capacity")?,
+            "pair",
+            "blocking singleton overtook the registered atomic pair"
+        );
+        assert!(matches!(
+            acquired_receiver.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        release_pair_sender
+            .send(())
+            .context("pair waiter disappeared before release")?;
+        assert_eq!(
+            acquired_receiver
+                .recv_timeout(Duration::from_secs(10))
+                .context("singleton did not acquire after the pair released")?,
+            "singleton"
+        );
+        match pair_waiter.join() {
+            Ok(result) => result?,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+        match singleton_waiter.join() {
+            Ok(result) => result?,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+        Ok::<(), anyhow::Error>(())
+    })?;
+
+    let pair = gate
+        .try_acquire::<2>()
+        .context("doctor fixture gate was not reusable after the pair released its permits")?;
     drop(pair);
     Ok(())
 }
