@@ -3,8 +3,9 @@ use std::{io, time::Duration, time::Instant};
 use super::render::render_workspace;
 use super::transport::WorkspaceDriver;
 use crate::chat::{
-    ActionFeedback, AdministrationIntent, DispatchOutcome, PreparedAction, UiEffect,
-    WorkspaceAction, WorkspaceCursor, WorkspaceModelError, WorkspaceSnapshot, WorkspaceState,
+    ActionFeedback, AdministrationIntent, ComposerCheckpoint, DispatchOutcome, PreparedAction,
+    PreparedSelection, SelectionCheckpoint, UiEffect, WorkspaceAction, WorkspaceCursor,
+    WorkspaceModelError, WorkspaceSnapshot, WorkspaceState,
 };
 use crate::terminal_text::escape_terminal_text;
 use crate::{CrosstermTerminalControl, TerminalGuard, TuiError, finish_with_terminal_restore};
@@ -162,35 +163,33 @@ where
                 dirty |= apply_local_effect(effect, state) || *state != previous_state;
             }
             Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
-                let previous_selection = state.selected_task().map(str::to_owned);
                 let previous_feedback = state.feedback().cloned();
                 let selection_checkpoint = state.selection_checkpoint();
-                let composer_target = state.composer_target().clone();
+                let composer_checkpoint = state.composer_checkpoint();
                 let effect = state.handle_key(key, &snapshot, area);
-                if previous_selection.as_deref() != state.selected_task() {
-                    debug_assert_eq!(state.composer_target(), &composer_target);
-                    if snapshot.read_only_reason.is_none()
-                        && let Err(error) = driver.selection_changed(state.selected_task())
-                    {
-                        state.restore_selection(selection_checkpoint);
-                        dirty |= latch_mutation_uncertainty(
+                let runtime_effect = match effect {
+                    UiEffect::PersistSelection(prepared) => {
+                        RuntimeEffect::Continue(persist_selection(
+                            prepared,
+                            driver,
                             &mut snapshot,
                             state,
+                            selection_checkpoint,
+                            composer_checkpoint,
                             &mut safety,
-                            "selection persistence is uncertain",
-                            &error.to_string(),
-                        );
+                        ))
                     }
-                }
-                match apply_runtime_effect(
-                    effect,
-                    driver,
-                    &mut snapshot,
-                    state,
-                    &mut last_refresh,
-                    &mut safety,
-                    events,
-                ) {
+                    effect => apply_runtime_effect(
+                        effect,
+                        driver,
+                        &mut snapshot,
+                        state,
+                        &mut last_refresh,
+                        &mut safety,
+                        events,
+                    ),
+                };
+                match runtime_effect {
                     RuntimeEffect::Continue(effect_dirty) => {
                         dirty |= effect_dirty || state.feedback() != previous_feedback.as_ref();
                     }
@@ -207,12 +206,45 @@ enum RuntimeEffect {
     Exit(WorkspaceExit),
 }
 
+fn persist_selection<D: WorkspaceDriver>(
+    prepared: PreparedSelection,
+    driver: &mut D,
+    snapshot: &mut WorkspaceSnapshot,
+    state: &mut WorkspaceState,
+    selection_checkpoint: SelectionCheckpoint,
+    composer_checkpoint: ComposerCheckpoint,
+    safety: &mut RuntimeSafety,
+) -> bool {
+    debug_assert_eq!(state.selected_task(), prepared.task_id.as_deref());
+    if snapshot.read_only_reason.is_some() {
+        return true;
+    }
+    match driver.selection_changed(prepared.task_id.as_deref()) {
+        Ok(()) => {
+            if prepared.clear_composer_on_success {
+                state.clear_composer_if_matches(&composer_checkpoint);
+            }
+            true
+        }
+        Err(error) => {
+            state.restore_selection(selection_checkpoint);
+            latch_mutation_uncertainty(
+                snapshot,
+                state,
+                safety,
+                "selection persistence is uncertain",
+                &error.to_string(),
+            )
+        }
+    }
+}
+
 fn apply_local_effect(effect: UiEffect, state: &mut WorkspaceState) -> bool {
     match effect {
         UiEffect::None => false,
         UiEffect::Redraw => true,
         UiEffect::Feedback(feedback) => state.set_feedback_changed(feedback),
-        UiEffect::Dispatch(_) => {
+        UiEffect::Dispatch(_) | UiEffect::PersistSelection(_) => {
             debug_assert!(false, "paste handling must never dispatch");
             false
         }
@@ -231,6 +263,13 @@ fn apply_runtime_effect<D: WorkspaceDriver, E: EventSource>(
     match effect {
         UiEffect::None => RuntimeEffect::Continue(false),
         UiEffect::Redraw => RuntimeEffect::Continue(true),
+        UiEffect::PersistSelection(_) => {
+            debug_assert!(
+                false,
+                "selection persistence must run from the key event path"
+            );
+            RuntimeEffect::Continue(false)
+        }
         UiEffect::Feedback(feedback) => {
             RuntimeEffect::Continue(state.set_feedback_changed(feedback))
         }
@@ -2060,14 +2099,14 @@ mod tests {
             run_loop_with_state(&mut driver, &mut terminal, &mut events, &mut state)?,
             WorkspaceExit::Quit
         );
-        assert!(driver.selection_calls.is_empty());
+        assert_eq!(driver.selection_calls, vec![Some("task-a".to_owned())]);
         assert_eq!(state.selected_task(), Some("task-a"));
         assert_eq!(state.composer(), "");
         Ok(())
     }
 
     #[test]
-    fn read_only_tasks_command_commits_local_navigation_without_persistence()
+    fn read_only_tasks_command_keeps_its_draft_without_selection_persistence()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut snapshot = snapshot_with_two_tasks();
         snapshot.read_only_reason = Some("offline projection".to_owned());
@@ -2095,7 +2134,7 @@ mod tests {
         );
         assert!(driver.selection_calls.is_empty());
         assert_eq!(state.selected_task(), Some("task-b"));
-        assert_eq!(state.composer(), "");
+        assert_eq!(state.composer(), "/tasks");
         Ok(())
     }
 
@@ -2346,7 +2385,10 @@ mod tests {
                 &snapshot,
                 Rect::new(0, 0, 110, 30),
             ),
-            UiEffect::Redraw
+            UiEffect::PersistSelection(crate::chat::PreparedSelection {
+                task_id: Some("task-b".to_owned()),
+                clear_composer_on_success: false,
+            })
         );
         assert_eq!(state.selected_task(), Some("task-b"));
     }
