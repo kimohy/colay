@@ -587,6 +587,7 @@ impl WorkspaceState {
     }
 
     pub fn handle_paste(&mut self, value: &str, area: Rect) -> UiEffect {
+        self.quit_armed = false;
         if compute_layout(area, self.primary_view()).mode == LayoutMode::TooSmall {
             return compact_dimension_feedback(area);
         }
@@ -598,11 +599,7 @@ impl WorkspaceState {
         {
             return UiEffect::None;
         }
-        let previous_composer = self.composer.clone();
         let outcome = self.composer.insert_paste(value);
-        if self.composer != previous_composer {
-            self.quit_armed = false;
-        }
         match outcome {
             InsertOutcome::Changed => UiEffect::Redraw,
             InsertOutcome::Unchanged => UiEffect::None,
@@ -1794,37 +1791,61 @@ mod tests {
     }
 
     #[test]
-    fn non_editor_paste_is_a_true_no_op_and_keeps_quit_confirmation_armed() {
+    fn task_pane_paste_disarms_quit_confirmation_without_editing_the_draft() {
         let snapshot = snapshot();
         let mut state = WorkspaceState::default();
         state.set_composer("unsent draft");
+        state.set_focus(FocusPane::Tasks);
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert!(matches!(
-            state.handle_key(
-                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
-                &snapshot,
-                area(110, 30),
-            ),
+            state.handle_key(ctrl_c, &snapshot, area(110, 30)),
             UiEffect::Feedback(_)
         ));
-        state.set_focus(FocusPane::Tasks);
 
         assert_eq!(
             state.handle_paste("must not edit", area(110, 30)),
             UiEffect::None
         );
         assert_eq!(state.composer(), "unsent draft");
-        assert_eq!(
-            state.handle_key(
-                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
-                &snapshot,
-                area(110, 30),
-            ),
-            expected_dispatch(WorkspaceAction::Quit)
-        );
+        assert!(matches!(
+            state.handle_key(ctrl_c, &snapshot, area(110, 30)),
+            UiEffect::Feedback(_)
+        ));
+        assert_eq!(state.composer(), "unsent draft");
     }
 
     #[test]
-    fn full_composer_paste_is_a_true_no_op_and_keeps_quit_confirmation_armed() {
+    fn help_overlay_paste_disarms_quit_confirmation_without_closing_or_editing() {
+        let snapshot = snapshot();
+        let mut state = WorkspaceState::default();
+        state.set_composer("overlay draft");
+        assert_eq!(
+            state.handle_key(key(KeyCode::F(1)), &snapshot, area(110, 30)),
+            UiEffect::Redraw
+        );
+        let overlay = state.overlay().cloned();
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(matches!(
+            state.handle_key(ctrl_c, &snapshot, area(110, 30)),
+            UiEffect::Feedback(_)
+        ));
+
+        assert_eq!(
+            state.handle_paste("must not edit", area(110, 30)),
+            UiEffect::None
+        );
+        assert_eq!(state.composer(), "overlay draft");
+        assert_eq!(state.overlay(), overlay.as_ref());
+        assert!(matches!(
+            state.handle_key(ctrl_c, &snapshot, area(110, 30)),
+            UiEffect::Feedback(_)
+        ));
+        assert_eq!(state.composer(), "overlay draft");
+        assert_eq!(state.overlay(), overlay.as_ref());
+    }
+
+    #[test]
+    fn full_composer_paste_disarms_quit_confirmation_without_editing_the_draft() {
         let snapshot = snapshot();
         let mut state = WorkspaceState::default();
         state.set_composer("x".repeat(MAX_COMPOSER_BYTES));
@@ -1839,18 +1860,26 @@ mod tests {
             UiEffect::Feedback(_)
         ));
         assert_eq!(state.composer(), "x".repeat(MAX_COMPOSER_BYTES));
-        assert_eq!(
+        assert!(matches!(
             state.handle_key(ctrl_c, &snapshot, area(110, 30)),
-            expected_dispatch(WorkspaceAction::Quit)
-        );
+            UiEffect::Feedback(_)
+        ));
+        assert_eq!(state.composer(), "x".repeat(MAX_COMPOSER_BYTES));
     }
 
     #[test]
-    fn too_small_paste_preserves_the_hidden_draft_and_reports_missing_dimensions() {
+    fn too_small_paste_disarms_quit_confirmation_without_editing_the_hidden_draft() {
+        let snapshot = snapshot();
         let mut state = WorkspaceState::default();
         state.set_composer("exact hidden draft");
+        let compact_area = area(59, 7);
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(matches!(
+            state.handle_key(ctrl_c, &snapshot, compact_area),
+            UiEffect::Feedback(_)
+        ));
 
-        let effect = state.handle_paste(" must not be inserted", area(59, 7));
+        let effect = state.handle_paste(" must not be inserted", compact_area);
 
         let UiEffect::Feedback(feedback) = effect else {
             assert!(
@@ -1863,6 +1892,11 @@ mod tests {
         assert!(feedback.message.contains("width and height"));
         assert!(feedback.message.contains("59x7"));
         assert!(feedback.message.contains("60x8"));
+        assert!(matches!(
+            state.handle_key(ctrl_c, &snapshot, compact_area),
+            UiEffect::Feedback(_)
+        ));
+        assert_eq!(state.composer(), "exact hidden draft");
     }
 
     #[test]

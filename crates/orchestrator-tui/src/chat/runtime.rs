@@ -2205,7 +2205,7 @@ mod tests {
     }
 
     #[test]
-    fn full_truncated_paste_with_unchanged_warning_schedules_no_draw()
+    fn full_truncated_paste_disarms_quit_confirmation_and_draws_latch_changes()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut driver = QueuedDriver::new(valid_snapshot());
         let frames = Arc::new(Mutex::new(0));
@@ -2243,7 +2243,7 @@ mod tests {
             *frames
                 .lock()
                 .map_err(|_| io::Error::other("frame counter was poisoned"))?,
-            1
+            3
         );
         Ok(())
     }
