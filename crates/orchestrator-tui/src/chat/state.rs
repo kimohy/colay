@@ -12,6 +12,9 @@ use crate::chat::{
 };
 use crate::terminal_text::escape_terminal_text;
 
+const DIRTY_DRAFT_QUIT_WARNING: &str =
+    "draft is not empty; press Ctrl+C again to quit without sending";
+
 impl FeedbackLevel {
     #[must_use]
     pub const fn label(self) -> &'static str {
@@ -448,11 +451,9 @@ impl WorkspaceState {
                 return dispatch(WorkspaceAction::Quit, false);
             }
             self.quit_armed = true;
-            return UiEffect::Feedback(ActionFeedback::warning(
-                "draft is not empty; press Ctrl+C again to quit without sending",
-            ));
+            return UiEffect::Feedback(ActionFeedback::warning(DIRTY_DRAFT_QUIT_WARNING));
         }
-        self.quit_armed = false;
+        self.disarm_quit_confirmation();
 
         let layout_mode = compute_layout(area, self.primary_view()).mode;
         if let Some(effect) = self.handle_too_small_cancel_close(key, layout_mode) {
@@ -587,7 +588,7 @@ impl WorkspaceState {
     }
 
     pub fn handle_paste(&mut self, value: &str, area: Rect) -> UiEffect {
-        self.quit_armed = false;
+        self.disarm_quit_confirmation();
         if compute_layout(area, self.primary_view()).mode == LayoutMode::TooSmall {
             return compact_dimension_feedback(area);
         }
@@ -606,6 +607,16 @@ impl WorkspaceState {
             InsertOutcome::Truncated => UiEffect::Feedback(ActionFeedback::warning(format!(
                 "composer input was truncated at the {MAX_COMPOSER_BYTES}-byte limit"
             ))),
+        }
+    }
+
+    fn disarm_quit_confirmation(&mut self) {
+        self.quit_armed = false;
+        if self.feedback.as_ref().is_some_and(|feedback| {
+            feedback.level == FeedbackLevel::Warning
+                && feedback.message.as_str() == DIRTY_DRAFT_QUIT_WARNING
+        }) {
+            self.feedback = None;
         }
     }
 
@@ -1574,6 +1585,38 @@ mod tests {
         Rect::new(0, 0, width, height)
     }
 
+    fn apply_feedback_effect(state: &mut WorkspaceState, effect: UiEffect) -> ActionFeedback {
+        let UiEffect::Feedback(feedback) = effect else {
+            assert!(
+                matches!(effect, UiEffect::Feedback(_)),
+                "expected feedback effect, got {effect:?}"
+            );
+            return ActionFeedback::error("feedback effect assertion failed");
+        };
+        state.set_feedback(feedback.clone());
+        feedback
+    }
+
+    fn arm_dirty_draft_quit(
+        state: &mut WorkspaceState,
+        snapshot: &WorkspaceSnapshot,
+        area: Rect,
+    ) -> ActionFeedback {
+        let effect = state.handle_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            snapshot,
+            area,
+        );
+        let feedback = apply_feedback_effect(state, effect);
+        assert_eq!(
+            feedback,
+            ActionFeedback::warning(
+                "draft is not empty; press Ctrl+C again to quit without sending"
+            )
+        );
+        feedback
+    }
+
     fn expected_dispatch(action: WorkspaceAction) -> UiEffect {
         let clear_composer_on_success = !matches!(&action, WorkspaceAction::Quit);
         super::dispatch(action, clear_composer_on_success)
@@ -1897,6 +1940,113 @@ mod tests {
             UiEffect::Feedback(_)
         ));
         assert_eq!(state.composer(), "exact hidden draft");
+    }
+
+    #[test]
+    fn task_pane_ignored_paste_clears_stored_quit_warning() {
+        let snapshot = snapshot();
+        let mut state = WorkspaceState::default();
+        state.set_composer("unsent draft");
+        state.set_focus(FocusPane::Tasks);
+        let quit_warning = arm_dirty_draft_quit(&mut state, &snapshot, area(110, 30));
+        assert_eq!(state.feedback(), Some(&quit_warning));
+
+        assert_eq!(
+            state.handle_paste("must not edit", area(110, 30)),
+            UiEffect::None
+        );
+
+        assert_eq!(state.feedback(), None);
+        assert_eq!(state.composer(), "unsent draft");
+        assert_eq!(
+            state.handle_key(
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &snapshot,
+                area(110, 30),
+            ),
+            UiEffect::Feedback(quit_warning)
+        );
+    }
+
+    #[test]
+    fn composer_key_clears_stored_quit_warning() {
+        let snapshot = snapshot();
+        let mut state = WorkspaceState::default();
+        state.set_composer("unsent draft");
+        let quit_warning = arm_dirty_draft_quit(&mut state, &snapshot, area(110, 30));
+        assert_eq!(state.feedback(), Some(&quit_warning));
+
+        assert_eq!(
+            state.handle_key(key(KeyCode::Char('!')), &snapshot, area(110, 30)),
+            UiEffect::Redraw
+        );
+
+        assert_eq!(state.feedback(), None);
+        assert_eq!(state.composer(), "unsent draft!");
+        assert_eq!(
+            state.handle_key(
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &snapshot,
+                area(110, 30),
+            ),
+            UiEffect::Feedback(quit_warning)
+        );
+    }
+
+    #[test]
+    fn quit_disarm_preserves_unrelated_warning_and_error_feedback() {
+        let snapshot = snapshot();
+        for feedback in [
+            ActionFeedback::warning("unrelated warning"),
+            ActionFeedback::error("unrelated error"),
+        ] {
+            let mut paste_state = WorkspaceState::default();
+            paste_state.set_composer("unsent draft");
+            paste_state.set_focus(FocusPane::Tasks);
+            let _ = arm_dirty_draft_quit(&mut paste_state, &snapshot, area(110, 30));
+            paste_state.set_feedback(feedback.clone());
+
+            assert_eq!(
+                paste_state.handle_paste("must not edit", area(110, 30)),
+                UiEffect::None
+            );
+            assert_eq!(paste_state.feedback(), Some(&feedback));
+
+            let mut key_state = WorkspaceState::default();
+            key_state.set_composer("unsent draft");
+            let _ = arm_dirty_draft_quit(&mut key_state, &snapshot, area(110, 30));
+            key_state.set_feedback(feedback.clone());
+
+            assert_eq!(
+                key_state.handle_key(key(KeyCode::Char('!')), &snapshot, area(110, 30)),
+                UiEffect::Redraw
+            );
+            assert_eq!(key_state.feedback(), Some(&feedback));
+        }
+    }
+
+    #[test]
+    fn paste_disarm_keeps_too_small_and_truncated_feedback_relevant() {
+        let snapshot = snapshot();
+
+        let mut too_small = WorkspaceState::default();
+        too_small.set_composer("hidden draft");
+        let _ = arm_dirty_draft_quit(&mut too_small, &snapshot, area(59, 7));
+        let effect = too_small.handle_paste("must not edit", area(59, 7));
+        let feedback = apply_feedback_effect(&mut too_small, effect);
+        assert!(feedback.message.contains("width and height"));
+        assert_eq!(too_small.feedback(), Some(&feedback));
+
+        let mut truncated = WorkspaceState::default();
+        truncated.set_composer("x".repeat(MAX_COMPOSER_BYTES));
+        let _ = arm_dirty_draft_quit(&mut truncated, &snapshot, area(110, 30));
+        let effect = truncated.handle_paste("y", area(110, 30));
+        let feedback = apply_feedback_effect(&mut truncated, effect);
+        assert_eq!(
+            feedback,
+            ActionFeedback::warning("composer input was truncated at the 4096-byte limit")
+        );
+        assert_eq!(truncated.feedback(), Some(&feedback));
     }
 
     #[test]

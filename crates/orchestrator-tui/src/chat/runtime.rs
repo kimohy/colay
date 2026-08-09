@@ -188,6 +188,7 @@ where
             }
             Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
                 let previous_selection = state.selected_task().map(str::to_owned);
+                let previous_feedback = state.feedback().cloned();
                 let selection_checkpoint = state.selection_checkpoint();
                 let composer_target = state.composer_target().clone();
                 let effect = state.handle_key(key, &snapshot, area);
@@ -214,7 +215,9 @@ where
                     &mut last_refresh,
                     &mut safety,
                 ) {
-                    RuntimeEffect::Continue(effect_dirty) => dirty |= effect_dirty,
+                    RuntimeEffect::Continue(effect_dirty) => {
+                        dirty |= effect_dirty || state.feedback() != previous_feedback.as_ref();
+                    }
                     RuntimeEffect::Exit(exit) => return Ok(exit),
                 }
             }
@@ -2355,6 +2358,49 @@ mod tests {
             1
         );
         assert_eq!(state.focus(), FocusPane::Tasks);
+        Ok(())
+    }
+
+    #[test]
+    fn ignored_key_that_disarms_quit_warning_schedules_clear_draw()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut driver = QueuedDriver::new(valid_snapshot());
+        let frames = Arc::new(Mutex::new(0));
+        let mut terminal = Terminal::new(CountingBackend::new(110, 30, Arc::clone(&frames)))?;
+        let mut state = WorkspaceState::default();
+        state.set_composer("unsent draft");
+        state.set_focus(FocusPane::Tasks);
+        let mut events = ScriptedEvents {
+            events: [
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                key(KeyCode::Char('x'), KeyModifiers::NONE),
+                key(KeyCode::Char('q'), KeyModifiers::NONE),
+            ]
+            .into_iter()
+            .collect(),
+            initial_delay: None,
+        };
+
+        assert_eq!(
+            run_loop_with_state(&mut driver, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+        assert_eq!(state.feedback(), None);
+        assert_eq!(
+            *frames
+                .lock()
+                .map_err(|_| io::Error::other("frame counter was poisoned"))?,
+            3
+        );
+        let output = terminal
+            .backend()
+            .inner
+            .buffer()
+            .content()
+            .iter()
+            .map(Cell::symbol)
+            .collect::<String>();
+        assert!(!output.contains("press Ctrl+C again"), "{output}");
         Ok(())
     }
 
