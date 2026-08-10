@@ -257,6 +257,16 @@ impl WorkspaceState {
                 .is_some_and(is_dirty_draft_quit_warning)
     }
 
+    pub(crate) fn restore_dirty_draft_quit_warning(&mut self, feedback: ActionFeedback) -> bool {
+        if !is_dirty_draft_quit_warning(&feedback) {
+            return false;
+        }
+        let changed = !self.quit_armed || self.feedback.as_ref() != Some(&feedback);
+        self.quit_armed = true;
+        self.feedback = Some(feedback);
+        changed
+    }
+
     #[must_use]
     pub(crate) fn dirty_draft_quit_confirmation_available(&self, area: Rect) -> bool {
         compute_layout(area, self.primary_view()).mode != LayoutMode::TooSmall

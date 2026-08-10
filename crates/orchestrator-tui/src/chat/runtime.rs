@@ -1013,7 +1013,7 @@ fn apply_refresh_result(
                     state.reconcile_presented_snapshot(snapshot, presentation.review_fingerprints);
                 }
                 if let Some(degradation) = safety.mutation_uncertain.as_ref() {
-                    apply_degradation(snapshot, state, degradation);
+                    reapply_mutation_degradation(snapshot, state, degradation);
                 } else if let Some(degradation) = safety.refresh_degradation.take() {
                     clear_recovered_feedback(state, &degradation);
                 }
@@ -1189,10 +1189,15 @@ fn degrade_for_refresh(
     context: &str,
     detail: &str,
 ) -> bool {
-    revoke_runtime_transient_feedback(safety);
-    if let Some(degradation) = safety.mutation_uncertain.as_ref() {
-        return apply_degradation(snapshot, state, degradation);
+    if safety.mutation_uncertain.is_some() {
+        // Mutation uncertainty is latched and already applied when it is
+        // created, then explicitly reapplied after every valid snapshot. An
+        // unavailable worker can make each scheduled refresh fail admission;
+        // rewriting the same degradation here would continuously disarm and
+        // replace the visible two-press dirty-draft quit warning.
+        return false;
     }
+    revoke_runtime_transient_feedback(safety);
     let degradation = LocalDegradation::recoverable_refresh(context, detail);
     let dirty = apply_degradation(snapshot, state, &degradation);
     safety.refresh_degradation = Some(degradation);
@@ -1209,6 +1214,27 @@ fn apply_degradation(
     snapshot.degrade_local(degradation.read_only_reason.clone());
     state.reconcile_snapshot(snapshot);
     state.set_feedback(degradation.feedback.clone());
+    *snapshot != previous_snapshot || *state != previous_state
+}
+
+fn reapply_mutation_degradation(
+    snapshot: &mut WorkspaceSnapshot,
+    state: &mut WorkspaceState,
+    degradation: &LocalDegradation,
+) -> bool {
+    let previous_snapshot = snapshot.clone();
+    let previous_state = state.clone();
+    let dirty_quit_warning = state
+        .dirty_draft_quit_confirmation_armed()
+        .then(|| state.feedback().cloned())
+        .flatten();
+    snapshot.degrade_local(degradation.read_only_reason.clone());
+    state.reconcile_snapshot(snapshot);
+    if let Some(warning) = dirty_quit_warning {
+        let _ = state.restore_dirty_draft_quit_warning(warning);
+    } else {
+        state.set_feedback(degradation.feedback.clone());
+    }
     *snapshot != previous_snapshot || *state != previous_state
 }
 
@@ -1244,10 +1270,10 @@ mod tests {
     use super::{
         EventSource, INITIAL_REFRESH_PENDING_REASON, INPUT_POLL_INTERVAL, ImmediateTransport,
         LocalDegradation, OPERATION_PENDING_RETRY, REFRESH_PENDING_RETRY, RuntimeSafety,
-        WorkspaceExit, apply_local_effect, clear_runtime_transient_feedback,
-        presentation_workspace_snapshot, refresh_snapshot_with_completion, run_loop,
-        run_loop_with_state, run_loop_with_transport, set_authoritative_feedback,
-        set_runtime_transient_feedback,
+        WorkspaceExit, apply_local_effect, apply_refresh_result, clear_runtime_transient_feedback,
+        degrade_for_refresh, latch_mutation_uncertainty, presentation_workspace_snapshot,
+        refresh_snapshot_with_completion, run_loop, run_loop_with_state, run_loop_with_transport,
+        set_authoritative_feedback, set_runtime_transient_feedback,
     };
     use crate::chat::DriverError;
     use crate::chat::{
@@ -3222,6 +3248,115 @@ mod tests {
             feedback.message.contains("completion channel disconnected")
         }));
         assert!(rendered(&terminal).contains("READ ONLY"));
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_sticky_refresh_failure_cannot_starve_dirty_draft_quit_warning()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut snapshot = valid_snapshot();
+        let mut state = WorkspaceState::default();
+        state.set_composer("preserve this uncertain draft");
+        let mut safety = RuntimeSafety::default();
+
+        assert!(latch_mutation_uncertainty(
+            &mut snapshot,
+            &mut state,
+            &mut safety,
+            "dispatch acceptance is uncertain",
+            "completion channel disconnected",
+        ));
+        let first_quit = state.handle_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &snapshot,
+            Rect::new(0, 0, 110, 30),
+        );
+        let UiEffect::Feedback(warning) = first_quit else {
+            return Err(
+                io::Error::other("first dirty-draft quit press did not produce a warning").into(),
+            );
+        };
+        assert!(set_authoritative_feedback(
+            &mut state,
+            &mut safety,
+            warning.clone()
+        ));
+        assert!(state.dirty_draft_quit_confirmation_armed());
+
+        assert!(!degrade_for_refresh(
+            &mut snapshot,
+            &mut state,
+            &mut safety,
+            "workspace refresh failed",
+            "workspace transport is unavailable",
+        ));
+        assert_eq!(state.feedback(), Some(&warning));
+        assert!(state.dirty_draft_quit_confirmation_armed());
+        assert!(matches!(
+            state.handle_key(
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &snapshot,
+                Rect::new(0, 0, 110, 30),
+            ),
+            UiEffect::Dispatch(super::PreparedAction {
+                action: WorkspaceAction::Quit,
+                ..
+            })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn successful_refresh_under_sticky_uncertainty_preserves_dirty_draft_quit_warning()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut snapshot = valid_snapshot();
+        let mut state = WorkspaceState::default();
+        state.set_composer("preserve this uncertain draft");
+        let mut safety = RuntimeSafety::default();
+
+        assert!(latch_mutation_uncertainty(
+            &mut snapshot,
+            &mut state,
+            &mut safety,
+            "dispatch acceptance is uncertain",
+            "completion channel disconnected",
+        ));
+        let first_quit = state.handle_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &snapshot,
+            Rect::new(0, 0, 110, 30),
+        );
+        let UiEffect::Feedback(warning) = first_quit else {
+            return Err(
+                io::Error::other("first dirty-draft quit press did not produce a warning").into(),
+            );
+        };
+        assert!(set_authoritative_feedback(
+            &mut state,
+            &mut safety,
+            warning.clone()
+        ));
+
+        assert!(!apply_refresh_result(
+            Ok(valid_snapshot()),
+            &mut snapshot,
+            &mut state,
+            &mut safety,
+        ));
+        assert_eq!(state.feedback(), Some(&warning));
+        assert!(state.dirty_draft_quit_confirmation_armed());
+        assert!(snapshot.read_only_reason.is_some());
+        assert!(matches!(
+            state.handle_key(
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &snapshot,
+                Rect::new(0, 0, 110, 30),
+            ),
+            UiEffect::Dispatch(super::PreparedAction {
+                action: WorkspaceAction::Quit,
+                ..
+            })
+        ));
         Ok(())
     }
 
