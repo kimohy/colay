@@ -47,6 +47,48 @@ function Assert-Equal {
     }
 }
 
+function Assert-NoSecretValue {
+    param(
+        [AllowNull()]$Value,
+        [Parameter(Mandatory = $true)][string[]]$Secrets,
+        [Parameter(Mandatory = $true)][string]$JsonPath
+    )
+
+    if ($null -eq $Value) {
+        return
+    }
+    if ($Value -is [string]) {
+        foreach ($secret in $Secrets) {
+            if (-not [string]::IsNullOrEmpty($secret) -and $Value.Contains($secret)) {
+                throw "evidence leaked a secret value at $JsonPath"
+            }
+        }
+        return
+    }
+    if ($Value -is [Collections.IDictionary]) {
+        foreach ($key in $Value.Keys) {
+            Assert-NoSecretValue -Value $Value[$key] -Secrets $Secrets -JsonPath ($JsonPath + '.' + [string]$key)
+        }
+        return
+    }
+    if ($Value -is [Collections.IEnumerable]) {
+        $itemIndex = 0
+        foreach ($item in $Value) {
+            Assert-NoSecretValue -Value $item -Secrets $Secrets -JsonPath ($JsonPath + '[' + $itemIndex + ']')
+            $itemIndex++
+        }
+        return
+    }
+    if ($Value -is [pscustomobject]) {
+        foreach ($property in $Value.PSObject.Properties) {
+            Assert-NoSecretValue `
+                -Value $property.Value `
+                -Secrets $Secrets `
+                -JsonPath ($JsonPath + '.' + $property.Name)
+        }
+    }
+}
+
 function Invoke-NativeBounded {
     param(
         [Parameter(Mandatory = $true)][string]$Executable,
@@ -213,12 +255,10 @@ try {
     Assert-Equal $evidence.capture_bytes $captureBytes.Length 'capture byte count'
     Assert-Equal $evidence.environment_override_names.Count 1 'environment override count'
     Assert-Equal $evidence.environment_override_names[0] 'COLAY_CONPTY_SELF_TEST' 'environment override name'
-    $evidenceJson = Get-Content -Raw -LiteralPath $evidencePath
-    foreach ($secret in @($environmentValue, $forbiddenEnvironmentValue, $inputText, $releaseBase64, $barrierPath, $releasePath)) {
-        if ($evidenceJson.Contains($secret)) {
-            throw 'evidence leaked an environment value, child argument, or payload'
-        }
-    }
+    Assert-NoSecretValue `
+        -Value $evidence `
+        -Secrets @($environmentValue, $forbiddenEnvironmentValue, $inputText, $releaseBase64, $barrierPath, $releasePath) `
+        -JsonPath '$'
     if ($null -eq $evidence.events[0].match_start -or $null -eq $evidence.events[0].match_end) {
         throw 'first WAIT_OUTPUT_UTF8 event is missing match offsets'
     }
@@ -249,6 +289,7 @@ try {
         'wait_exit'
     )
     Assert-Equal $evidence.events.Count $expectedKinds.Count 'event count'
+    $previousCaptureExit = 0
     for ($index = 0; $index -lt $expectedKinds.Count; $index++) {
         Assert-Equal $evidence.events[$index].index $index "event[$index] index"
         Assert-Equal $evidence.events[$index].kind $expectedKinds[$index] "event[$index] kind"
@@ -257,10 +298,71 @@ try {
             [string]::IsNullOrWhiteSpace([string]$evidence.events[$index].finished_at_utc)) {
             throw "event[$index] is missing timestamps"
         }
+        if ($null -eq $evidence.events[$index].capture_entry -or
+            $null -eq $evidence.events[$index].capture_exit -or
+            $evidence.events[$index].capture_entry -lt $previousCaptureExit -or
+            $evidence.events[$index].capture_exit -lt $evidence.events[$index].capture_entry) {
+            throw "event[$index] has missing or non-monotonic capture entry/exit offsets"
+        }
+        $previousCaptureExit = $evidence.events[$index].capture_exit
     }
 
     Assert-Equal $evidence.events[3].columns 100 'resize columns'
     Assert-Equal $evidence.events[3].rows 35 'resize rows'
+
+    $staleReleaseWork = Join-Path $temporaryRoot 'stale release work'
+    New-Item -ItemType Directory -Path $staleReleaseWork | Out-Null
+    $staleReleaseBarrier = Join-Path $staleReleaseWork 'stale-written.barrier'
+    $staleReleaseSignal = Join-Path $staleReleaseWork 'release.signal'
+    $staleReleaseScenario = Join-Path $temporaryRoot 'stale-release-scenario.tsv'
+    $staleReleaseCapture = Join-Path $temporaryRoot 'stale-release-capture.vt'
+    $staleReleaseEvidence = Join-Path $temporaryRoot 'stale-release-evidence.json'
+    $staleReleaseToken = 'STALE_RELEASE_TOKEN'
+    [IO.File]::WriteAllLines(
+        $staleReleaseScenario,
+        @(
+            'COLAY_CONPTY_SCENARIO_V1',
+            ('WAIT_PATH' + "`t2000`t" + (ConvertTo-Base64Utf8 $staleReleaseBarrier)),
+            ('CREATE_RELEASE_FILE' + "`t" + (ConvertTo-Base64Utf8 $staleReleaseSignal) + "`t" + (ConvertTo-Base64Utf8 'release')),
+            ('WAIT_OUTPUT_UTF8' + "`t2000`t" + (ConvertTo-Base64Utf8 $staleReleaseToken)),
+            ('WAIT_EXIT' + "`t2000`t0")
+        ),
+        [Text.UTF8Encoding]::new($false))
+    $staleReleaseArguments = @(
+        '--executable', $child,
+        '--working-directory', $staleReleaseWork,
+        '--scenario', $staleReleaseScenario,
+        '--capture', $staleReleaseCapture,
+        '--evidence', $staleReleaseEvidence,
+        '--environment', 'clear',
+        '--environment-file', $environmentPath,
+        '--allow-environment', 'COLAY_CONPTY_SELF_TEST'
+    )
+    foreach ($argument in @($staleReleaseBarrier, $staleReleaseSignal, 'unused', (ConvertTo-Base64Utf8 'release'), 'stale-release')) {
+        $staleReleaseArguments += @('--argument-base64', (ConvertTo-Base64Utf8 $argument))
+    }
+    & $harness @staleReleaseArguments
+    Assert-Equal $LASTEXITCODE 0 'stale-before-release scenario exit code'
+    $staleReleaseEvidenceObject = Get-Content -Raw -LiteralPath $staleReleaseEvidence | ConvertFrom-Json
+    $previousCaptureExit = 0
+    foreach ($actionEvent in $staleReleaseEvidenceObject.events) {
+        if ($null -eq $actionEvent.capture_entry -or $null -eq $actionEvent.capture_exit) {
+            throw "action $($actionEvent.index) is missing capture entry/exit offsets"
+        }
+        if ($actionEvent.capture_entry -lt $previousCaptureExit -or $actionEvent.capture_exit -lt $actionEvent.capture_entry) {
+            throw "action $($actionEvent.index) violates monotonic capture ordering"
+        }
+        $previousCaptureExit = $actionEvent.capture_exit
+    }
+    $releaseEvent = $staleReleaseEvidenceObject.events[1]
+    $freshWaitEvent = $staleReleaseEvidenceObject.events[2]
+    if ($null -eq $releaseEvent.trigger_capture_offset -or
+        $freshWaitEvent.search_start -lt $releaseEvent.trigger_capture_offset -or
+        $freshWaitEvent.match_start -lt $releaseEvent.trigger_capture_offset) {
+        throw 'WAIT_OUTPUT_UTF8 consumed output captured before CREATE_RELEASE_FILE'
+    }
+    $staleReleaseText = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($staleReleaseCapture))
+    Assert-Equal ([regex]::Matches($staleReleaseText, [regex]::Escape($staleReleaseToken)).Count) 2 'stale/fresh release token count'
 
     $failureWorkDirectory = Join-Path $temporaryRoot 'failure work'
     New-Item -ItemType Directory -Path $failureWorkDirectory | Out-Null
@@ -360,13 +462,92 @@ try {
         $ErrorActionPreference = $previousErrorActionPreference
     }
     Assert-Equal $eofExitCode 125 'EOF failure exit code'
-    if (($eofOutput -join "`n") -notmatch 'WAIT_OUTPUT_UTF8 reached EOF before token') {
-        throw 'EOF before a missing output token was misreported as a watchdog timeout'
+    if (($eofOutput -join "`n") -notmatch 'child exited before token while the output pipe remained open') {
+        throw 'root exit with an open output pipe was misreported as EOF or a generic timeout'
     }
     $eofEvidence = Get-Content -Raw -LiteralPath $eofEvidencePath | ConvertFrom-Json
-    Assert-Equal $eofEvidence.events[0].wait_outcome 'eof' 'EOF wait outcome'
+    Assert-Equal $eofEvidence.events[0].wait_outcome 'child_exit' 'root-exit wait outcome'
     if ($null -ne (Get-Process -Id ([int]$eofEvidence.process_id) -ErrorAction SilentlyContinue)) {
         throw "EOF cleanup left child process $($eofEvidence.process_id) alive"
+    }
+
+    $delayedOutputWork = Join-Path $temporaryRoot 'delayed descendant output work'
+    New-Item -ItemType Directory -Path $delayedOutputWork | Out-Null
+    $delayedOutputScenario = Join-Path $temporaryRoot 'delayed-descendant-output-scenario.tsv'
+    $delayedOutputCapture = Join-Path $temporaryRoot 'delayed-descendant-output-capture.vt'
+    $delayedOutputEvidence = Join-Path $temporaryRoot 'delayed-descendant-output-evidence.json'
+    [IO.File]::WriteAllLines(
+        $delayedOutputScenario,
+        @(
+            'COLAY_CONPTY_SCENARIO_V1',
+            ('WAIT_OUTPUT_UTF8' + "`t2500`t" + (ConvertTo-Base64Utf8 'DELAYED_FINAL_TOKEN')),
+            ('WAIT_EXIT' + "`t500`t0")
+        ),
+        [Text.UTF8Encoding]::new($false))
+    $delayedOutputArguments = @(
+        '--executable', $child,
+        '--working-directory', $delayedOutputWork,
+        '--scenario', $delayedOutputScenario,
+        '--capture', $delayedOutputCapture,
+        '--evidence', $delayedOutputEvidence,
+        '--environment', 'clear',
+        '--environment-file', $environmentPath,
+        '--allow-environment', 'COLAY_CONPTY_SELF_TEST'
+    )
+    foreach ($argument in @((Join-Path $delayedOutputWork 'unused.barrier'), (Join-Path $delayedOutputWork 'unused.signal'), 'unused', $releaseBase64, 'delayed-descendant-output')) {
+        $delayedOutputArguments += @('--argument-base64', (ConvertTo-Base64Utf8 $argument))
+    }
+    & $harness @delayedOutputArguments
+    Assert-Equal $LASTEXITCODE 0 'delayed descendant output exit code'
+    $delayedOutputEvidenceObject = Get-Content -Raw -LiteralPath $delayedOutputEvidence | ConvertFrom-Json
+    Assert-Equal $delayedOutputEvidenceObject.events[0].wait_outcome 'match' 'delayed descendant output wait outcome'
+    Assert-Equal $delayedOutputEvidenceObject.child_exit_code 0 'delayed descendant root exit code'
+
+    $launchFailureScenario = Join-Path $temporaryRoot 'launch-failure-scenario.tsv'
+    [IO.File]::WriteAllLines(
+        $launchFailureScenario,
+        @('COLAY_CONPTY_SCENARIO_V1', ('WAIT_EXIT' + "`t500`t0")),
+        [Text.UTF8Encoding]::new($false))
+    foreach ($launchFailureStage in @('post-create', 'detach-dispose', 'pre-assign', 'assign', 'resume')) {
+        $launchFailureCapture = Join-Path $temporaryRoot ("launch-$launchFailureStage-capture.vt")
+        $launchFailureEvidence = Join-Path $temporaryRoot ("launch-$launchFailureStage-evidence.json")
+        $launchFailureArguments = @(
+            '--executable', $child,
+            '--working-directory', $workDirectory,
+            '--scenario', $launchFailureScenario,
+            '--capture', $launchFailureCapture,
+            '--evidence', $launchFailureEvidence,
+            '--environment', 'clear',
+            '--environment-file', $environmentPath,
+            '--allow-environment', 'COLAY_CONPTY_SELF_TEST',
+            '--test-launch-failure-stage', $launchFailureStage
+        )
+        foreach ($argument in @($barrierPath, $releasePath, $inputText, $releaseBase64, 'normal')) {
+            $launchFailureArguments += @('--argument-base64', (ConvertTo-Base64Utf8 $argument))
+        }
+        $previousErrorActionPreference = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            $launchFailureOutput = & $harness @launchFailureArguments 2>&1
+            $launchFailureExitCode = $LASTEXITCODE
+        }
+        finally {
+            $ErrorActionPreference = $previousErrorActionPreference
+        }
+        Assert-Equal $launchFailureExitCode 125 "launch failure $launchFailureStage exit code"
+        if (($launchFailureOutput -join "`n") -notmatch "injected launch failure at $launchFailureStage") {
+            throw "launch failure stage $launchFailureStage was not injected at the requested boundary"
+        }
+        if (-not (Test-Path -LiteralPath $launchFailureEvidence -PathType Leaf)) {
+            throw "launch failure stage $launchFailureStage did not preserve evidence"
+        }
+        $launchFailureEvidenceObject = Get-Content -Raw -LiteralPath $launchFailureEvidence | ConvertFrom-Json
+        if ($null -eq $launchFailureEvidenceObject.process_id) {
+            throw "launch failure stage $launchFailureStage did not record child ownership"
+        }
+        if ($null -ne (Get-Process -Id ([int]$launchFailureEvidenceObject.process_id) -ErrorAction SilentlyContinue)) {
+            throw "launch failure stage $launchFailureStage leaked child process $($launchFailureEvidenceObject.process_id)"
+        }
     }
 
     $outsideDirectory = Join-Path $temporaryRoot 'outside-release-root'
@@ -449,6 +630,105 @@ try {
     Assert-Equal $junctionWaitExitCode 125 'junction WAIT_PATH rejection exit code'
     if (($junctionWaitOutput -join "`n") -notmatch 'reparse') {
         throw 'WAIT_PATH through a junction was not rejected as a reparse-point escape'
+    }
+
+    foreach ($raceScope in @('parent', 'ancestor')) {
+        $raceWork = Join-Path $temporaryRoot ("release-race-$raceScope-work")
+        $raceAncestor = Join-Path $raceWork 'guarded-ancestor'
+        $raceParent = Join-Path $raceAncestor 'guarded-parent'
+        $raceOutside = Join-Path $temporaryRoot ("release-race-$raceScope-outside")
+        New-Item -ItemType Directory -Path $raceParent | Out-Null
+        New-Item -ItemType Directory -Path $raceOutside | Out-Null
+
+        $raceRelease = Join-Path $raceParent 'release.signal'
+        $raceMarker = Join-Path $raceParent 'pin.marker'
+        $raceResult = Join-Path $temporaryRoot ("release-race-$raceScope-result.txt")
+        if ($raceScope -eq 'parent') {
+            $raceTarget = $raceParent
+            $raceBackup = Join-Path $raceAncestor 'guarded-parent-moved'
+        }
+        else {
+            $raceTarget = $raceAncestor
+            $raceBackup = Join-Path $raceWork 'guarded-ancestor-moved'
+        }
+
+        $raceScenario = Join-Path $temporaryRoot ("release-race-$raceScope-scenario.tsv")
+        $raceCapture = Join-Path $temporaryRoot ("release-race-$raceScope-capture.vt")
+        $raceEvidence = Join-Path $temporaryRoot ("release-race-$raceScope-evidence.json")
+        [IO.File]::WriteAllLines(
+            $raceScenario,
+            @(
+                'COLAY_CONPTY_SCENARIO_V1',
+                ('CREATE_RELEASE_FILE' + "`t" + (ConvertTo-Base64Utf8 $raceRelease) + "`t" + (ConvertTo-Base64Utf8 'race-safe')),
+                ('WAIT_EXIT' + "`t2000`t0")
+            ),
+            [Text.UTF8Encoding]::new($false))
+
+        $raceJob = Start-Job -ArgumentList $raceMarker, $raceTarget, $raceBackup, $raceOutside, $raceResult -ScriptBlock {
+            param($Marker, $Target, $Backup, $Outside, $Result)
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            while (-not [IO.File]::Exists($Marker) -and $watch.ElapsedMilliseconds -lt 5000) {
+                Start-Sleep -Milliseconds 10
+            }
+            if (-not [IO.File]::Exists($Marker)) {
+                [IO.File]::WriteAllText($Result, 'marker-timeout')
+                return
+            }
+
+            try {
+                Move-Item -LiteralPath $Target -Destination $Backup -ErrorAction Stop
+                New-Item -ItemType Junction -Path $Target -Target $Outside -ErrorAction Stop | Out-Null
+                [IO.File]::WriteAllText($Result, 'swapped')
+            }
+            catch {
+                [IO.File]::WriteAllText($Result, 'blocked')
+            }
+        }
+        try {
+            $raceArguments = @(
+                '--executable', $child,
+                '--working-directory', $raceWork,
+                '--scenario', $raceScenario,
+                '--capture', $raceCapture,
+                '--evidence', $raceEvidence,
+                '--environment', 'clear',
+                '--environment-file', $environmentPath,
+                '--allow-environment', 'COLAY_CONPTY_SELF_TEST',
+                '--test-release-pin-marker', $raceMarker,
+                '--test-release-hold-ms', '750'
+            )
+            foreach ($argument in @($raceMarker, $raceRelease, 'unused', (ConvertTo-Base64Utf8 'race-safe'), 'eof')) {
+                $raceArguments += @('--argument-base64', (ConvertTo-Base64Utf8 $argument))
+            }
+
+            $raceInvocation = Invoke-NativeBounded `
+                -Executable $harness `
+                -Arguments $raceArguments `
+                -WatchdogMs 8000 `
+                -CleanupChildExecutable $child
+            if ($null -eq (Wait-Job -Job $raceJob -Timeout 5)) {
+                throw "$raceScope release swap attacker did not finish"
+            }
+            Receive-Job -Job $raceJob | Out-Null
+        }
+        finally {
+            Stop-Job -Job $raceJob -ErrorAction SilentlyContinue
+            Remove-Job -Job $raceJob -Force -ErrorAction SilentlyContinue
+        }
+
+        if ($raceInvocation.ExitCode -ne 0) {
+            throw "$raceScope release swap harness failed: stdout=$($raceInvocation.StandardOutput) stderr=$($raceInvocation.StandardError)"
+        }
+        Assert-Equal ([IO.File]::ReadAllText($raceResult)) 'blocked' "$raceScope release swap result"
+        if (-not (Test-Path -LiteralPath $raceRelease -PathType Leaf)) {
+            throw "$raceScope release swap lost the release file"
+        }
+        if (Test-Path -LiteralPath (Join-Path $raceOutside 'release.signal')) {
+            throw "$raceScope release swap created a release file outside the working directory"
+        }
+        if (((Get-Item -LiteralPath $raceTarget -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "$raceScope release swap left a reparse point in the guarded path"
+        }
     }
 
     $existingReleasePath = Join-Path $workDirectory 'existing-release.signal'
@@ -692,6 +972,56 @@ try {
             ('WAIT_EXIT' + "`t250`t0")
         ),
         [Text.UTF8Encoding]::new($false))
+
+    $invalidUtf8Scenario = Join-Path $temporaryRoot 'invalid-utf8-scenario.tsv'
+    $invalidUtf8Prefix = [Text.Encoding]::UTF8.GetBytes("COLAY_CONPTY_SCENARIO_V1`nWAIT_EXIT`t250`t0`n")
+    $invalidUtf8Bytes = [byte[]]::new($invalidUtf8Prefix.Length + 1)
+    [Array]::Copy($invalidUtf8Prefix, $invalidUtf8Bytes, $invalidUtf8Prefix.Length)
+    $invalidUtf8Bytes[$invalidUtf8Bytes.Length - 1] = 0xff
+    [IO.File]::WriteAllBytes($invalidUtf8Scenario, $invalidUtf8Bytes)
+
+    $invalidHeaderScenario = Join-Path $temporaryRoot 'invalid-header-scenario.tsv'
+    [IO.File]::WriteAllLines(
+        $invalidHeaderScenario,
+        @('COLAY_CONPTY_SCENARIO_V0', ('WAIT_EXIT' + "`t250`t0")),
+        [Text.UTF8Encoding]::new($false))
+
+    $invalidFieldCountScenario = Join-Path $temporaryRoot 'invalid-field-count-scenario.tsv'
+    [IO.File]::WriteAllLines(
+        $invalidFieldCountScenario,
+        @('COLAY_CONPTY_SCENARIO_V1', ('WAIT_EXIT' + "`t250")),
+        [Text.UTF8Encoding]::new($false))
+
+    $nulScenario = Join-Path $temporaryRoot 'nul-scenario.tsv'
+    [IO.File]::WriteAllText(
+        $nulScenario,
+        "COLAY_CONPTY_SCENARIO_V1`nASSERT_ALIVE$([char]0)`nWAIT_EXIT`t250`t0`n",
+        [Text.UTF8Encoding]::new($false))
+
+    $bareCarriageReturnScenario = Join-Path $temporaryRoot 'bare-carriage-return-scenario.tsv'
+    [IO.File]::WriteAllText(
+        $bareCarriageReturnScenario,
+        "COLAY_CONPTY_SCENARIO_V1`rASSERT_ALIVE`nWAIT_EXIT`t250`t0`n",
+        [Text.UTF8Encoding]::new($false))
+
+    $missingWaitExitScenario = Join-Path $temporaryRoot 'missing-wait-exit-scenario.tsv'
+    [IO.File]::WriteAllLines(
+        $missingWaitExitScenario,
+        @('COLAY_CONPTY_SCENARIO_V1', 'ASSERT_ALIVE'),
+        [Text.UTF8Encoding]::new($false))
+
+    $duplicateWaitExitScenario = Join-Path $temporaryRoot 'duplicate-wait-exit-scenario.tsv'
+    [IO.File]::WriteAllLines(
+        $duplicateWaitExitScenario,
+        @('COLAY_CONPTY_SCENARIO_V1', ('WAIT_EXIT' + "`t250`t0"), ('WAIT_EXIT' + "`t250`t0")),
+        [Text.UTF8Encoding]::new($false))
+
+    $nonFinalWaitExitScenario = Join-Path $temporaryRoot 'non-final-wait-exit-scenario.tsv'
+    [IO.File]::WriteAllLines(
+        $nonFinalWaitExitScenario,
+        @('COLAY_CONPTY_SCENARIO_V1', ('WAIT_EXIT' + "`t250`t0"), 'ASSERT_ALIVE'),
+        [Text.UTF8Encoding]::new($false))
+
     $parserCases = @(
         [pscustomobject]@{
             Label = 'invalid scenario base64'
@@ -700,6 +1030,70 @@ try {
             Evidence = (Join-Path $temporaryRoot 'invalid-base64-evidence.json')
             Extra = @()
             Pattern = 'not valid base64'
+        },
+        [pscustomobject]@{
+            Label = 'invalid scenario UTF-8'
+            Scenario = $invalidUtf8Scenario
+            Capture = (Join-Path $temporaryRoot 'invalid-utf8-capture.vt')
+            Evidence = (Join-Path $temporaryRoot 'invalid-utf8-evidence.json')
+            Extra = @()
+            Pattern = 'not strict UTF-8'
+        },
+        [pscustomobject]@{
+            Label = 'invalid scenario header'
+            Scenario = $invalidHeaderScenario
+            Capture = (Join-Path $temporaryRoot 'invalid-header-capture.vt')
+            Evidence = (Join-Path $temporaryRoot 'invalid-header-evidence.json')
+            Extra = @()
+            Pattern = 'invalid header'
+        },
+        [pscustomobject]@{
+            Label = 'invalid scenario field count'
+            Scenario = $invalidFieldCountScenario
+            Capture = (Join-Path $temporaryRoot 'invalid-field-count-capture.vt')
+            Evidence = (Join-Path $temporaryRoot 'invalid-field-count-evidence.json')
+            Extra = @()
+            Pattern = 'exactly 3 tab-separated fields'
+        },
+        [pscustomobject]@{
+            Label = 'scenario NUL'
+            Scenario = $nulScenario
+            Capture = (Join-Path $temporaryRoot 'nul-capture.vt')
+            Evidence = (Join-Path $temporaryRoot 'nul-evidence.json')
+            Extra = @()
+            Pattern = 'NUL or bare carriage return'
+        },
+        [pscustomobject]@{
+            Label = 'scenario bare carriage return'
+            Scenario = $bareCarriageReturnScenario
+            Capture = (Join-Path $temporaryRoot 'bare-cr-capture.vt')
+            Evidence = (Join-Path $temporaryRoot 'bare-cr-evidence.json')
+            Extra = @()
+            Pattern = 'NUL or bare carriage return'
+        },
+        [pscustomobject]@{
+            Label = 'scenario missing WAIT_EXIT'
+            Scenario = $missingWaitExitScenario
+            Capture = (Join-Path $temporaryRoot 'missing-wait-exit-capture.vt')
+            Evidence = (Join-Path $temporaryRoot 'missing-wait-exit-evidence.json')
+            Extra = @()
+            Pattern = 'end with exactly one WAIT_EXIT action'
+        },
+        [pscustomobject]@{
+            Label = 'scenario duplicate WAIT_EXIT'
+            Scenario = $duplicateWaitExitScenario
+            Capture = (Join-Path $temporaryRoot 'duplicate-wait-exit-capture.vt')
+            Evidence = (Join-Path $temporaryRoot 'duplicate-wait-exit-evidence.json')
+            Extra = @()
+            Pattern = 'end with exactly one WAIT_EXIT action'
+        },
+        [pscustomobject]@{
+            Label = 'scenario non-final WAIT_EXIT'
+            Scenario = $nonFinalWaitExitScenario
+            Capture = (Join-Path $temporaryRoot 'non-final-wait-exit-capture.vt')
+            Evidence = (Join-Path $temporaryRoot 'non-final-wait-exit-evidence.json')
+            Extra = @()
+            Pattern = 'end with exactly one WAIT_EXIT action'
         },
         [pscustomobject]@{
             Label = 'duplicate environment allowlist'

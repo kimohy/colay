@@ -53,6 +53,14 @@ internal static class WindowsConptyScenarioTestChild
             return 0;
         }
 
+        if (args.Length == 1 && string.Equals(args[0], "--delayed-output", StringComparison.Ordinal))
+        {
+            Thread.Sleep(250);
+            Console.OutputEncoding = new UTF8Encoding(false);
+            Console.WriteLine("DELAYED_FINAL_TOKEN");
+            return 0;
+        }
+
         if (args.Length != 5)
         {
             Console.Error.WriteLine("expected barrier path, release path, input text, release base64, and mode");
@@ -110,10 +118,50 @@ internal static class WindowsConptyScenarioTestChild
 
                 Thread.Sleep(30000);
                 return 0;
+            case "delayed-descendant-output":
+                ProcessStartInfo delayedStart = new ProcessStartInfo();
+                delayedStart.FileName = Process.GetCurrentProcess().MainModule.FileName;
+                delayedStart.Arguments = "--delayed-output";
+                delayedStart.UseShellExecute = false;
+                delayedStart.CreateNoWindow = false;
+                using (Process delayed = Process.Start(delayedStart))
+                {
+                    // Job inheritance and the shared pseudoconsole keep the delayed writer contained.
+                }
+
+                return 0;
+            case "stale-release":
+                return RunStaleRelease(args);
             default:
                 Console.Error.WriteLine("unknown mode");
                 return 64;
         }
+    }
+
+    private static int RunStaleRelease(string[] args)
+    {
+        string barrierPath = Path.GetFullPath(args[0]);
+        string releasePath = Path.GetFullPath(args[1]);
+
+        Console.WriteLine("STALE_RELEASE_TOKEN");
+        Console.Out.Flush();
+        Thread.Sleep(250);
+        File.WriteAllText(barrierPath, "stale-written", new UTF8Encoding(false));
+
+        Stopwatch watchdog = Stopwatch.StartNew();
+        while (!File.Exists(releasePath))
+        {
+            if (watchdog.ElapsedMilliseconds > 10000)
+            {
+                Console.Error.WriteLine("stale release file watchdog expired");
+                return 72;
+            }
+
+            Thread.Sleep(10);
+        }
+
+        Console.WriteLine("STALE_RELEASE_TOKEN");
+        return 0;
     }
 
     private static int RunNormal(string[] args)

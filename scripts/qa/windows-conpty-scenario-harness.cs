@@ -78,6 +78,9 @@ internal static class WindowsConptyScenarioHarness
         internal int TestInputWriteDelayMs;
         internal int TestCaptureFailAfterBytes = -1;
         internal int TestCloseDelayMs;
+        internal string TestLaunchFailureStage;
+        internal string TestReleasePinMarker;
+        internal int TestReleaseHoldMs;
         internal readonly List<string> Arguments = new List<string>();
         internal readonly HashSet<string> AllowedEnvironment = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         internal readonly SortedDictionary<string, string> EnvironmentOverrides =
@@ -150,6 +153,15 @@ internal static class WindowsConptyScenarioHarness
                     case "--test-close-delay-ms":
                         options.TestCloseDelayMs = ParsePositiveInt(RequireValue(args, ref index, argument), argument);
                         break;
+                    case "--test-launch-failure-stage":
+                        options.TestLaunchFailureStage = RequireValue(args, ref index, argument);
+                        break;
+                    case "--test-release-pin-marker":
+                        options.TestReleasePinMarker = RequireValue(args, ref index, argument);
+                        break;
+                    case "--test-release-hold-ms":
+                        options.TestReleaseHoldMs = ParsePositiveInt(RequireValue(args, ref index, argument), argument);
+                        break;
                     default:
                         throw new ArgumentException("unknown option: " + argument);
                 }
@@ -165,6 +177,27 @@ internal static class WindowsConptyScenarioHarness
                 throw new ArgumentException("--environment must be inherit or clear");
             }
 
+            if (!string.IsNullOrEmpty(options.TestLaunchFailureStage) &&
+                options.TestLaunchFailureStage != "post-create" &&
+                options.TestLaunchFailureStage != "detach-dispose" &&
+                options.TestLaunchFailureStage != "pre-assign" &&
+                options.TestLaunchFailureStage != "assign" &&
+                options.TestLaunchFailureStage != "resume")
+            {
+                throw new ArgumentException("invalid --test-launch-failure-stage");
+            }
+
+            if (string.IsNullOrEmpty(options.TestReleasePinMarker) != (options.TestReleaseHoldMs == 0))
+            {
+                throw new ArgumentException(
+                    "--test-release-pin-marker and --test-release-hold-ms must be specified together");
+            }
+
+            if (!string.IsNullOrEmpty(options.TestReleasePinMarker) && !Path.IsPathRooted(options.TestReleasePinMarker))
+            {
+                throw new ArgumentException("--test-release-pin-marker must be an absolute path");
+            }
+
             if (!Path.IsPathRooted(options.Executable))
             {
                 throw new ArgumentException("--executable must be an absolute path");
@@ -175,6 +208,10 @@ internal static class WindowsConptyScenarioHarness
             options.ScenarioPath = Path.GetFullPath(options.ScenarioPath);
             options.CapturePath = Path.GetFullPath(options.CapturePath);
             options.EvidencePath = Path.GetFullPath(options.EvidencePath);
+            if (!string.IsNullOrEmpty(options.TestReleasePinMarker))
+            {
+                options.TestReleasePinMarker = Path.GetFullPath(options.TestReleasePinMarker);
+            }
             if (!File.Exists(options.Executable))
             {
                 throw new ArgumentException("executable does not exist: " + options.Executable);
@@ -452,10 +489,12 @@ internal static class WindowsConptyScenarioHarness
         private IntPtr pseudoConsole;
         private IntPtr process;
         private IntPtr job;
+        private bool processAssignedToJob;
         private CaptureReader capture;
         private PendingWrite activeWrite;
         private PseudoConsoleCloser pseudoConsoleCloser;
         private long outputCursor;
+        private long nextWaitSearchFloor;
 
         internal ScenarioRunner(Options options, Evidence evidence)
         {
@@ -567,7 +606,8 @@ internal static class WindowsConptyScenarioHarness
                         ref jobLimits,
                         (uint)Marshal.SizeOf(typeof(JobObjectExtendedLimitInformation))),
                     "SetInformationJobObject(KILL_ON_JOB_CLOSE)");
-                using (DetachedConsoleScope ignored = DetachedConsoleScope.Enter())
+                using (DetachedConsoleScope ignored = DetachedConsoleScope.Enter(
+                    options.TestLaunchFailureStage == "detach-dispose"))
                 {
                     CheckBool(
                         Native.CreateProcess(
@@ -582,12 +622,17 @@ internal static class WindowsConptyScenarioHarness
                             ref startup,
                             out processInformation),
                         "CreateProcessW");
+                    process = processInformation.Process;
+                    processInformation.Process = IntPtr.Zero;
+                    evidence.ProcessId = processInformation.ProcessId;
+                    InjectLaunchFailure("post-create");
                 }
 
-                process = processInformation.Process;
-                processInformation.Process = IntPtr.Zero;
-                evidence.ProcessId = processInformation.ProcessId;
+                InjectLaunchFailure("pre-assign");
+                InjectLaunchFailure("assign");
                 CheckBool(Native.AssignProcessToJobObject(job, process), "AssignProcessToJobObject");
+                processAssignedToJob = true;
+                InjectLaunchFailure("resume");
                 uint resumeResult = Native.ResumeThread(processInformation.Thread);
                 if (resumeResult == uint.MaxValue)
                 {
@@ -623,21 +668,38 @@ internal static class WindowsConptyScenarioHarness
             }
         }
 
+        private void InjectLaunchFailure(string stage)
+        {
+            if (options.TestLaunchFailureStage == stage)
+            {
+                throw new IOException("injected launch failure at " + stage);
+            }
+        }
+
         private void Execute(int index, ScenarioStep step)
         {
             EventRecord record = new EventRecord(index, StepName(step.Kind));
             evidence.Events.Add(record);
+            record.CaptureEntry = capture.Length;
+            if (IsOutputTrigger(step.Kind))
+            {
+                // Output produced while the trigger executes is eligible for the following wait,
+                // but bytes captured before the trigger began are not.
+                record.TriggerCaptureOffset = record.CaptureEntry;
+                nextWaitSearchFloor = Math.Max(nextWaitSearchFloor, record.TriggerCaptureOffset.Value);
+            }
+
             try
             {
                 switch (step.Kind)
                 {
                     case StepKind.WaitOutputUtf8:
-                        record.SearchStart = outputCursor;
+                        record.SearchStart = Math.Max(outputCursor, nextWaitSearchFloor);
                         record.CaptureBefore = capture.Length;
                         CaptureWaitResult waitOutput;
                         try
                         {
-                            waitOutput = capture.WaitForBytes(step.Bytes, outputCursor, step.WatchdogMs, process);
+                            waitOutput = capture.WaitForBytes(step.Bytes, record.SearchStart.Value, step.WatchdogMs, process);
                         }
                         catch (IOException)
                         {
@@ -660,9 +722,16 @@ internal static class WindowsConptyScenarioHarness
                             throw new EndOfStreamException("WAIT_OUTPUT_UTF8 reached EOF before token");
                         }
 
+                        if (waitOutput.Outcome == "child_exit")
+                        {
+                            throw new EndOfStreamException(
+                                "WAIT_OUTPUT_UTF8 child exited before token while the output pipe remained open");
+                        }
+
                         record.MatchStart = waitOutput.MatchStart;
                         record.MatchEnd = waitOutput.MatchEnd;
                         outputCursor = waitOutput.MatchEnd.Value;
+                        nextWaitSearchFloor = outputCursor;
 
                         break;
                     case StepKind.WaitPath:
@@ -681,7 +750,12 @@ internal static class WindowsConptyScenarioHarness
                         record.Rows = step.Rows;
                         break;
                     case StepKind.CreateReleaseFile:
-                        PathSafety.CreateReleaseFile(step.Path, options.WorkingDirectory, step.Bytes);
+                        PathSafety.CreateReleaseFile(
+                            step.Path,
+                            options.WorkingDirectory,
+                            step.Bytes,
+                            options.TestReleasePinMarker,
+                            options.TestReleaseHoldMs);
                         record.ByteCount = step.Bytes.Length;
                         break;
                     case StepKind.AssertAlive:
@@ -733,8 +807,17 @@ internal static class WindowsConptyScenarioHarness
             }
             finally
             {
+                record.CaptureExit = capture.Length;
                 record.FinishedAtUtc = Timestamp();
             }
+        }
+
+        private static bool IsOutputTrigger(StepKind kind)
+        {
+            return kind == StepKind.WriteUtf8 ||
+                kind == StepKind.WriteBase64 ||
+                kind == StepKind.Resize ||
+                kind == StepKind.CreateReleaseFile;
         }
 
         private void Write(byte[] bytes, int watchdogMs)
@@ -932,7 +1015,7 @@ internal static class WindowsConptyScenarioHarness
                 return;
             }
 
-            bool terminated = job != IntPtr.Zero
+            bool terminated = processAssignedToJob && job != IntPtr.Zero
                 ? Native.TerminateJobObject(job, ObserverFailureExitCode)
                 : Native.TerminateProcess(process, ObserverFailureExitCode);
             if (!terminated)
@@ -948,7 +1031,9 @@ internal static class WindowsConptyScenarioHarness
                 {
                     throw new Win32Exception(
                         terminationError,
-                        job != IntPtr.Zero ? "TerminateJobObject(cleanup) failed" : "TerminateProcess(cleanup) failed");
+                        processAssignedToJob && job != IntPtr.Zero
+                            ? "TerminateJobObject(cleanup) failed"
+                            : "TerminateProcess(cleanup) failed");
                 }
             }
 
@@ -1067,17 +1152,19 @@ internal static class WindowsConptyScenarioHarness
         private readonly IntPtr output;
         private readonly IntPtr error;
         private readonly bool detached;
+        private readonly bool testFailOnDispose;
         private bool disposed;
 
-        private DetachedConsoleScope(IntPtr input, IntPtr output, IntPtr error, bool detached)
+        private DetachedConsoleScope(IntPtr input, IntPtr output, IntPtr error, bool detached, bool testFailOnDispose)
         {
             this.input = input;
             this.output = output;
             this.error = error;
             this.detached = detached;
+            this.testFailOnDispose = testFailOnDispose;
         }
 
-        internal static DetachedConsoleScope Enter()
+        internal static DetachedConsoleScope Enter(bool testFailOnDispose)
         {
             IntPtr input = Native.GetStdHandle(Native.StdInputHandle);
             IntPtr output = Native.GetStdHandle(Native.StdOutputHandle);
@@ -1099,7 +1186,7 @@ internal static class WindowsConptyScenarioHarness
                 CheckBool(Native.SetStdHandle(Native.StdInputHandle, IntPtr.Zero), "SetStdHandle(stdin=null)");
                 CheckBool(Native.SetStdHandle(Native.StdOutputHandle, IntPtr.Zero), "SetStdHandle(stdout=null)");
                 CheckBool(Native.SetStdHandle(Native.StdErrorHandle, IntPtr.Zero), "SetStdHandle(stderr=null)");
-                return new DetachedConsoleScope(input, output, error, detached);
+                return new DetachedConsoleScope(input, output, error, detached, testFailOnDispose);
             }
             catch
             {
@@ -1134,6 +1221,11 @@ internal static class WindowsConptyScenarioHarness
             if (!restoredInput || !restoredOutput || !restoredError)
             {
                 throw new Win32Exception(Marshal.GetLastWin32Error(), "restoring standard handles failed");
+            }
+
+            if (testFailOnDispose)
+            {
+                throw new IOException("injected launch failure at detach-dispose");
             }
         }
     }
@@ -1371,8 +1463,7 @@ internal static class WindowsConptyScenarioHarness
         internal CaptureWaitResult WaitForBytes(byte[] token, long searchStart, int watchdogMs, IntPtr process)
         {
             Stopwatch watchdog = Stopwatch.StartNew();
-            Stopwatch exitedAndStable = null;
-            long lastObservedLength = -1;
+            bool childExited = false;
             lock (gate)
             {
                 while (true)
@@ -1405,21 +1496,15 @@ internal static class WindowsConptyScenarioHarness
 
                     if (processWait == Native.WaitObject0)
                     {
-                        if (lastObservedLength != bytes.Length)
-                        {
-                            lastObservedLength = bytes.Length;
-                            exitedAndStable = Stopwatch.StartNew();
-                        }
-                        else if (exitedAndStable != null && exitedAndStable.ElapsedMilliseconds >= 50)
-                        {
-                            return CaptureWaitResult.EndOfFile(bytes.Length);
-                        }
+                        childExited = true;
                     }
 
                     long remaining = watchdogMs - watchdog.ElapsedMilliseconds;
                     if (remaining <= 0)
                     {
-                        return CaptureWaitResult.Timeout(bytes.Length);
+                        return childExited
+                            ? CaptureWaitResult.ChildExit(bytes.Length)
+                            : CaptureWaitResult.Timeout(bytes.Length);
                     }
 
                     Monitor.Wait(gate, (int)Math.Min(remaining, 10));
@@ -1648,6 +1733,11 @@ internal static class WindowsConptyScenarioHarness
         {
             return new CaptureWaitResult("timeout", observedLength, null, null);
         }
+
+        internal static CaptureWaitResult ChildExit(long observedLength)
+        {
+            return new CaptureWaitResult("child_exit", observedLength, null, null);
+        }
     }
 
     private sealed class Evidence
@@ -1698,6 +1788,9 @@ internal static class WindowsConptyScenarioHarness
         internal int? Columns;
         internal int? Rows;
         internal int? ByteCount;
+        internal long? CaptureEntry;
+        internal long? CaptureExit;
+        internal long? TriggerCaptureOffset;
         internal long? SearchStart;
         internal long? CaptureBefore;
         internal long? CaptureAfter;
@@ -1771,6 +1864,9 @@ internal static class WindowsConptyScenarioHarness
                         NullableNumber(output, "columns", record.Columns, true);
                         NullableNumber(output, "rows", record.Rows, true);
                         NullableNumber(output, "byte_count", record.ByteCount, true);
+                        NullableNumber(output, "capture_entry", record.CaptureEntry, true);
+                        NullableNumber(output, "capture_exit", record.CaptureExit, true);
+                        NullableNumber(output, "trigger_capture_offset", record.TriggerCaptureOffset, true);
                         NullableNumber(output, "search_start", record.SearchStart, true);
                         NullableNumber(output, "capture_before", record.CaptureBefore, true);
                         NullableNumber(output, "capture_after", record.CaptureAfter, true);
@@ -2054,13 +2150,19 @@ internal static class WindowsConptyScenarioHarness
             }
         }
 
-        internal static void CreateReleaseFile(string path, string root, byte[] content)
+        internal static void CreateReleaseFile(
+            string path,
+            string root,
+            byte[] content,
+            string testPinMarker,
+            int testHoldMs)
         {
             string label = "CREATE_RELEASE_FILE";
             using (DirectoryPin pin = PinParent(path, root, label))
             {
                 pin.Verify();
                 EnsureTargetMissing(path, label);
+                HoldReleasePinForTest(pin, testPinMarker, testHoldMs, label);
                 string temporary = Path.Combine(
                     pin.ParentPath,
                     ".colay-release-" + Guid.NewGuid().ToString("N") + ".tmp");
@@ -2110,6 +2212,39 @@ internal static class WindowsConptyScenarioHarness
             }
         }
 
+        private static void HoldReleasePinForTest(
+            DirectoryPin pin,
+            string markerPath,
+            int holdMs,
+            string label)
+        {
+            if (string.IsNullOrEmpty(markerPath))
+            {
+                return;
+            }
+
+            string markerParent = Path.GetDirectoryName(markerPath);
+            if (!string.Equals(markerParent, pin.ParentPath, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new ArgumentException("--test-release-pin-marker must share the release target parent");
+            }
+
+            EnsureTargetMissing(markerPath, label + " test marker");
+            using (FileStream marker = new FileStream(
+                markerPath,
+                FileMode.CreateNew,
+                FileAccess.Write,
+                FileShare.Read | FileShare.Delete))
+            {
+                byte[] markerBytes = StrictUtf8.GetBytes("pinned");
+                marker.Write(markerBytes, 0, markerBytes.Length);
+                marker.Flush(true);
+            }
+
+            Thread.Sleep(holdMs);
+            pin.Verify();
+        }
+
         private static DirectoryPin PinParent(string path, string root, string label)
         {
             string fullRoot = Path.GetFullPath(root);
@@ -2133,42 +2268,62 @@ internal static class WindowsConptyScenarioHarness
                 throw new ArgumentException(label + " parent directory does not exist: " + parent);
             }
 
-            ValidateDirectoryChain(fullRoot, label + " working directory");
-            ValidateDirectoryChain(parent, label + " parent");
-            using (SafeFileHandle rootHandle = OpenDirectory(fullRoot, label + " working directory"))
+            List<SafeFileHandle> guardHandles = new List<SafeFileHandle>();
+            try
             {
+                SafeFileHandle rootHandle = null;
+                SafeFileHandle parentHandle = null;
+                Stack<string> components = DirectoryComponents(parent);
+                while (components.Count != 0)
+                {
+                    string component = components.Pop();
+                    SafeFileHandle componentHandle = OpenPinnedDirectory(
+                        component,
+                        label + " component " + component);
+                    guardHandles.Add(componentHandle);
+                    if (string.Equals(
+                        component.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                        fullRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                        StringComparison.OrdinalIgnoreCase))
+                    {
+                        rootHandle = componentHandle;
+                    }
+
+                    if (string.Equals(
+                        component.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                        parent.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                        StringComparison.OrdinalIgnoreCase))
+                    {
+                        parentHandle = componentHandle;
+                    }
+                }
+
+                if (rootHandle == null || parentHandle == null)
+                {
+                    throw new IOException(label + " could not pin the working-directory chain");
+                }
+
                 string rootCanonical = CanonicalPath(rootHandle, label + " working directory");
-                SafeFileHandle parentHandle = OpenDirectory(parent, label + " parent");
-                try
-                {
-                    string parentCanonical = CanonicalPath(parentHandle, label + " parent");
-                    RequireCanonicalContained(parentCanonical, rootCanonical, label);
-                    return new DirectoryPin(
-                        parent,
-                        parentHandle,
-                        Identity(parentHandle, label + " parent"),
-                        parentCanonical,
-                        rootCanonical,
-                        label);
-                }
-                catch
-                {
-                    parentHandle.Dispose();
-                    throw;
-                }
+                string parentCanonical = CanonicalPath(parentHandle, label + " parent");
+                RequireCanonicalContained(parentCanonical, rootCanonical, label);
+                return new DirectoryPin(
+                    parent,
+                    guardHandles,
+                    Identity(parentHandle, label + " parent"),
+                    parentCanonical,
+                    rootCanonical,
+                    label);
+            }
+            catch
+            {
+                DisposeHandles(guardHandles);
+                throw;
             }
         }
 
         private static void ValidateDirectoryChain(string directory, string label)
         {
-            Stack<string> components = new Stack<string>();
-            DirectoryInfo current = new DirectoryInfo(Path.GetFullPath(directory));
-            while (current != null)
-            {
-                components.Push(current.FullName);
-                current = current.Parent;
-            }
-
+            Stack<string> components = DirectoryComponents(directory);
             while (components.Count != 0)
             {
                 string component = components.Pop();
@@ -2184,12 +2339,59 @@ internal static class WindowsConptyScenarioHarness
             }
         }
 
+        private static Stack<string> DirectoryComponents(string directory)
+        {
+            Stack<string> components = new Stack<string>();
+            DirectoryInfo current = new DirectoryInfo(Path.GetFullPath(directory));
+            while (current != null)
+            {
+                components.Push(current.FullName);
+                current = current.Parent;
+            }
+
+            return components;
+        }
+
+        private static void DisposeHandles(List<SafeFileHandle> handles)
+        {
+            for (int index = handles.Count - 1; index >= 0; index--)
+            {
+                handles[index].Dispose();
+            }
+
+            handles.Clear();
+        }
+
         private static SafeFileHandle OpenDirectory(string path, string label)
         {
+            return OpenDirectory(path, label, true);
+        }
+
+        private static SafeFileHandle OpenPinnedDirectory(string path, string label)
+        {
+            return OpenDirectory(path, label, false);
+        }
+
+        private static SafeFileHandle OpenDirectory(string path, string label, bool shareDelete)
+        {
+            uint shareMode = Native.FileShareRead | Native.FileShareWrite;
+            uint desiredAccess = 0;
+            if (shareDelete)
+            {
+                shareMode |= Native.FileShareDelete;
+            }
+            else
+            {
+                // Attribute-only opens do not participate in Windows share-access
+                // accounting. FILE_LIST_DIRECTORY is enough to make the missing
+                // FILE_SHARE_DELETE bit protect this component from rename/delete.
+                desiredAccess = Native.FileListDirectory;
+            }
+
             SafeFileHandle handle = Native.CreateFile(
                 path,
-                0,
-                Native.FileShareRead | Native.FileShareWrite | Native.FileShareDelete,
+                desiredAccess,
+                shareMode,
                 IntPtr.Zero,
                 Native.OpenExisting,
                 Native.FileFlagBackupSemantics | Native.FileFlagOpenReparsePoint,
@@ -2324,21 +2526,21 @@ internal static class WindowsConptyScenarioHarness
         {
             internal readonly string ParentPath;
             internal readonly string RootCanonical;
-            private readonly SafeFileHandle handle;
+            private readonly List<SafeFileHandle> guardHandles;
             private readonly FileIdentity identity;
             private readonly string canonical;
             private readonly string label;
 
             internal DirectoryPin(
                 string parentPath,
-                SafeFileHandle handle,
+                List<SafeFileHandle> guardHandles,
                 FileIdentity identity,
                 string canonical,
                 string rootCanonical,
                 string label)
             {
                 ParentPath = parentPath;
-                this.handle = handle;
+                this.guardHandles = guardHandles;
                 this.identity = identity;
                 this.canonical = canonical;
                 RootCanonical = rootCanonical;
@@ -2373,7 +2575,7 @@ internal static class WindowsConptyScenarioHarness
 
             public void Dispose()
             {
-                handle.Dispose();
+                DisposeHandles(guardHandles);
             }
         }
 
@@ -2689,6 +2891,7 @@ internal static class WindowsConptyScenarioHarness
         internal const uint FileShareRead = 0x00000001;
         internal const uint FileShareWrite = 0x00000002;
         internal const uint FileShareDelete = 0x00000004;
+        internal const uint FileListDirectory = 0x00000001;
         internal const uint OpenExisting = 3;
         internal const uint FileAttributeDirectory = 0x00000010;
         internal const uint FileAttributeReparsePoint = 0x00000400;
