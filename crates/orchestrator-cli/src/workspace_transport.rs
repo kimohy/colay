@@ -1,4 +1,7 @@
 use std::{
+    cell::Cell,
+    panic,
+    sync::Once,
     sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
     thread,
 };
@@ -9,6 +12,43 @@ use orchestrator_tui::chat::{
 };
 
 const WORKSPACE_WORKER_NAME: &str = "colay-workspace-transport";
+
+thread_local! {
+    static WORKSPACE_WORKER_PANIC_CONTEXT: Cell<bool> = const { Cell::new(false) };
+}
+
+static INSTALL_WORKSPACE_WORKER_PANIC_HOOK: Once = Once::new();
+
+fn should_forward_panic_to_previous_hook() -> bool {
+    WORKSPACE_WORKER_PANIC_CONTEXT.with(|context| !context.get())
+}
+
+struct WorkspaceWorkerPanicContextGuard {
+    previous: bool,
+}
+
+impl Drop for WorkspaceWorkerPanicContextGuard {
+    fn drop(&mut self) {
+        WORKSPACE_WORKER_PANIC_CONTEXT.set(self.previous);
+    }
+}
+
+fn with_workspace_worker_panic_context<T>(operation: impl FnOnce() -> T) -> T {
+    let previous = WORKSPACE_WORKER_PANIC_CONTEXT.replace(true);
+    let _guard = WorkspaceWorkerPanicContextGuard { previous };
+    operation()
+}
+
+fn install_workspace_worker_panic_hook() {
+    INSTALL_WORKSPACE_WORKER_PANIC_HOOK.call_once(|| {
+        let previous_hook = panic::take_hook();
+        panic::set_hook(Box::new(move |panic_info| {
+            if should_forward_panic_to_previous_hook() {
+                previous_hook(panic_info);
+            }
+        }));
+    });
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WorkspaceOperationKind {
@@ -64,17 +104,20 @@ impl WorkspaceTransportActor {
     where
         D: WorkspaceDriver + Send + 'static,
     {
+        install_workspace_worker_panic_hook();
         let (request_sender, request_receiver) = mpsc::sync_channel(1);
         let (completion_sender, completion_receiver) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name(WORKSPACE_WORKER_NAME.to_owned())
             .spawn(move || {
-                while let Ok(envelope) = request_receiver.recv() {
-                    let completion = execute_request(&mut driver, envelope);
-                    if completion_sender.send(completion).is_err() {
-                        break;
+                with_workspace_worker_panic_context(|| {
+                    while let Ok(envelope) = request_receiver.recv() {
+                        let completion = execute_request(&mut driver, envelope);
+                        if completion_sender.send(completion).is_err() {
+                            break;
+                        }
                     }
-                }
+                });
             })
             .map_err(|error| {
                 DriverError::new(format!("cannot start workspace transport worker: {error}"))
@@ -487,5 +530,14 @@ mod tests {
             DriverError::new("workspace transport worker disconnected")
         );
         Ok(())
+    }
+
+    #[test]
+    fn panic_forwarding_is_suppressed_only_inside_workspace_worker_context() {
+        assert!(super::should_forward_panic_to_previous_hook());
+        super::with_workspace_worker_panic_context(|| {
+            assert!(!super::should_forward_panic_to_previous_hook());
+        });
+        assert!(super::should_forward_panic_to_previous_hook());
     }
 }

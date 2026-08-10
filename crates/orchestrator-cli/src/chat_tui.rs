@@ -1,4 +1,5 @@
 use std::{
+    cell::{RefCell, RefMut},
     path::{Path, PathBuf},
     str::FromStr as _,
     time::{Duration, Instant},
@@ -44,6 +45,7 @@ pub(crate) struct SqliteWorkspaceDriver {
     selected_task_id: Option<TaskId>,
     redactor: Redactor,
     client: Option<crate::ipc_client::DaemonClient>,
+    ipc_runtime: RefCell<Option<tokio::runtime::Runtime>>,
 }
 
 impl SqliteWorkspaceDriver {
@@ -84,6 +86,7 @@ impl SqliteWorkspaceDriver {
             selected_task_id,
             redactor,
             client: Some(client),
+            ipc_runtime: RefCell::new(None),
         })
     }
 
@@ -105,6 +108,7 @@ impl SqliteWorkspaceDriver {
             selected_task_id,
             redactor,
             client: None,
+            ipc_runtime: RefCell::new(None),
         })
     }
 
@@ -128,6 +132,20 @@ impl SqliteWorkspaceDriver {
             .ok_or_else(|| DriverError::new("workspace database is test-only"))
     }
 
+    fn ipc_runtime(&self) -> Result<RefMut<'_, tokio::runtime::Runtime>, DriverError> {
+        let mut runtime = self.ipc_runtime.borrow_mut();
+        if runtime.is_none() {
+            *runtime = Some(
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(driver_error)?,
+            );
+        }
+        RefMut::filter_map(runtime, Option::as_mut)
+            .map_err(|_| DriverError::new("workspace IPC runtime initialization failed"))
+    }
+
     fn request_ipc(
         &self,
         action: &'static str,
@@ -136,10 +154,7 @@ impl SqliteWorkspaceDriver {
         let Some(client) = self.client.clone() else {
             return Err(DriverError::new("test driver has no daemon IPC client"));
         };
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(driver_error)?
+        self.ipc_runtime()?
             .block_on(client.request(action, payload))
             .map(|response| response.outcome["data"].clone())
             .map_err(driver_error)
@@ -1391,6 +1406,35 @@ mod tests {
         database.submit_client_command(&command)?;
         process_next_client_command(database, redactor, chrono::Utc::now())?;
         Ok(session_id)
+    }
+
+    #[test]
+    fn ipc_runtime_is_lazy_and_reused_without_a_daemon_request() -> anyhow::Result<()> {
+        let database = database()?;
+        let workspace = database.legacy_workspace()?;
+        let redactor = Redactor::new(&RedactionConfig::default())?;
+        let session_id = create_session(&workspace, &Adapter(redactor.clone()))?;
+        let driver = SqliteWorkspaceDriver::from_database(
+            PathBuf::from("C:/repo"),
+            database,
+            session_id,
+            None,
+            redactor,
+        )?;
+
+        assert!(driver.ipc_runtime.borrow().is_none());
+        let first = {
+            let runtime = driver.ipc_runtime()?;
+            std::ptr::from_ref::<tokio::runtime::Runtime>(&*runtime)
+        };
+        let second = {
+            let runtime = driver.ipc_runtime()?;
+            std::ptr::from_ref::<tokio::runtime::Runtime>(&*runtime)
+        };
+
+        assert_eq!(first, second);
+        assert!(driver.ipc_runtime.borrow().is_some());
+        Ok(())
     }
 
     #[test]

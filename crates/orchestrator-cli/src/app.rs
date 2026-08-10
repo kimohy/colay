@@ -5827,10 +5827,7 @@ async fn tui(
     let mut transport = crate::workspace_transport::WorkspaceTransportActor::spawn(driver)?;
     let mut workspace_state = orchestrator_tui::chat::WorkspaceState::default();
     loop {
-        match orchestrator_tui::chat::run_workspace_session_with_transport(
-            &mut transport,
-            &mut workspace_state,
-        )? {
+        match orchestrator_tui::chat::run_workspace_session(&mut transport, &mut workspace_state)? {
             orchestrator_tui::chat::WorkspaceExit::Quit => return Ok(()),
             orchestrator_tui::chat::WorkspaceExit::Administration { task_id, intent } => {
                 let exit = Box::pin(legacy_tui(
