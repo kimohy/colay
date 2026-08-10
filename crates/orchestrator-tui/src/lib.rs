@@ -3,17 +3,18 @@
 pub mod chat;
 pub(crate) mod terminal_text;
 
-use std::io;
+use std::io::{self, Write};
 use std::time::Duration;
 
+use crossterm::cursor::{Hide, Show};
 use crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
     KeyModifiers,
 };
-use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
+use crossterm::{Command, execute};
 use ratatui::Frame;
 use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
@@ -266,9 +267,33 @@ trait TerminalControl {
     fn leave_alternate_screen(&mut self) -> Result<(), io::Error>;
     fn enable_bracketed_paste(&mut self) -> Result<(), io::Error>;
     fn disable_bracketed_paste(&mut self) -> Result<(), io::Error>;
+    fn hide_cursor_for_cleanup(&mut self) -> Result<(), io::Error>;
+    fn show_cursor_after_cleanup(&mut self) -> Result<(), io::Error>;
 }
 
-struct CrosstermTerminalControl;
+struct CrosstermTerminalControl {
+    stdout: io::Stdout,
+}
+
+impl CrosstermTerminalControl {
+    fn new() -> Self {
+        Self {
+            stdout: io::stdout(),
+        }
+    }
+}
+
+fn write_ansi_cursor_command(
+    output: &mut impl Write,
+    command: impl Command,
+) -> Result<(), io::Error> {
+    let mut ansi = String::new();
+    command
+        .write_ansi(&mut ansi)
+        .map_err(|_| io::Error::other("failed to render ANSI cursor command"))?;
+    output.write_all(ansi.as_bytes())?;
+    output.flush()
+}
 
 impl TerminalControl for CrosstermTerminalControl {
     fn enable_raw_mode(&mut self) -> Result<(), io::Error> {
@@ -280,20 +305,39 @@ impl TerminalControl for CrosstermTerminalControl {
     }
 
     fn enter_alternate_screen(&mut self) -> Result<(), io::Error> {
-        execute!(io::stdout(), EnterAlternateScreen)
+        execute!(self.stdout, EnterAlternateScreen)
     }
 
     fn leave_alternate_screen(&mut self) -> Result<(), io::Error> {
-        execute!(io::stdout(), LeaveAlternateScreen)
+        execute!(self.stdout, LeaveAlternateScreen)
     }
 
     fn enable_bracketed_paste(&mut self) -> Result<(), io::Error> {
-        execute!(io::stdout(), EnableBracketedPaste)
+        execute!(self.stdout, EnableBracketedPaste)
     }
 
     fn disable_bracketed_paste(&mut self) -> Result<(), io::Error> {
-        execute!(io::stdout(), DisableBracketedPaste)
+        execute!(self.stdout, DisableBracketedPaste)
     }
+
+    fn hide_cursor_for_cleanup(&mut self) -> Result<(), io::Error> {
+        // A session that enabled bracketed paste already proved that its
+        // terminal accepts ANSI control sequences. Writing the cursor command
+        // directly keeps it on the same flushed stream as the mode teardown;
+        // a cursor command sent through Ratatui's separately owned backend was
+        // observed reaching Windows ConPTY after the later mode command.
+        write_ansi_cursor_command(&mut self.stdout, Hide)
+    }
+
+    fn show_cursor_after_cleanup(&mut self) -> Result<(), io::Error> {
+        write_ansi_cursor_command(&mut self.stdout, Show)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CleanupCursorState {
+    NotHiddenByCleanup,
+    HideAttempted,
 }
 
 struct TerminalGuard<C: TerminalControl> {
@@ -301,6 +345,7 @@ struct TerminalGuard<C: TerminalControl> {
     raw_mode_enabled: bool,
     alternate_screen_entered: bool,
     bracketed_paste_enabled: bool,
+    cleanup_cursor_state: CleanupCursorState,
 }
 
 impl<C: TerminalControl> TerminalGuard<C> {
@@ -310,6 +355,7 @@ impl<C: TerminalControl> TerminalGuard<C> {
             raw_mode_enabled: false,
             alternate_screen_entered: false,
             bracketed_paste_enabled: false,
+            cleanup_cursor_state: CleanupCursorState::NotHiddenByCleanup,
         };
         guard.raw_mode_enabled = true;
         if let Err(error) = guard.control.enable_raw_mode() {
@@ -357,11 +403,30 @@ impl<C: TerminalControl> TerminalGuard<C> {
     fn is_restored(&self) -> bool {
         !self.raw_mode_enabled && !self.alternate_screen_entered && !self.bracketed_paste_enabled
     }
+
+    fn hide_cursor_for_cleanup(&mut self) -> Result<(), io::Error> {
+        // Treat an error as possibly apply-then-error so Drop will still make a
+        // conservative attempt to show the cursor after restoring all modes.
+        self.cleanup_cursor_state = CleanupCursorState::HideAttempted;
+        self.control.hide_cursor_for_cleanup()
+    }
+
+    fn show_cursor_after_cleanup(&mut self) -> Result<(), io::Error> {
+        if !self.is_restored()
+            || self.cleanup_cursor_state == CleanupCursorState::NotHiddenByCleanup
+        {
+            return Ok(());
+        }
+        self.control.show_cursor_after_cleanup()?;
+        self.cleanup_cursor_state = CleanupCursorState::NotHiddenByCleanup;
+        Ok(())
+    }
 }
 
 impl<C: TerminalControl> Drop for TerminalGuard<C> {
     fn drop(&mut self) {
         let _ = self.restore();
+        let _ = self.show_cursor_after_cleanup();
     }
 }
 
@@ -400,15 +465,13 @@ where
     let result = match operation_result {
         Ok(result) => result,
         Err(payload) => {
-            let _ = terminal.hide_cursor();
+            let _ = guard.hide_cursor_for_cleanup();
             let _ = guard.restore();
-            if guard.is_restored() {
-                let _ = terminal.show_cursor();
-            }
+            let _ = guard.show_cursor_after_cleanup();
             std::panic::resume_unwind(payload)
         }
     };
-    let result = match (result, terminal.hide_cursor()) {
+    let result = match (result, guard.hide_cursor_for_cleanup()) {
         (Err(error), _) => Err(error),
         (Ok(value), Ok(())) => Ok(value),
         (Ok(_), Err(error)) => Err(TuiError::Io(error)),
@@ -417,7 +480,7 @@ where
     if !guard.is_restored() {
         return result;
     }
-    match (result, terminal.show_cursor()) {
+    match (result, guard.show_cursor_after_cleanup()) {
         (Err(error), _) => Err(error),
         (Ok(value), Ok(())) => Ok(value),
         (Ok(_), Err(error)) => Err(TuiError::Io(error)),
@@ -454,7 +517,7 @@ pub fn run_with_intent(
     let presentation = presentation_dashboard_snapshot(snapshot)?;
     let backend = CrosstermBackend::new(io::stdout());
     let terminal = Terminal::new(backend)?;
-    run_terminal_session(terminal, CrosstermTerminalControl, |terminal| {
+    run_terminal_session(terminal, CrosstermTerminalControl::new(), |terminal| {
         run_with_intent_terminal(&presentation, intent, terminal)
     })
 }
@@ -2209,6 +2272,45 @@ mod tests {
         fn disable_bracketed_paste(&mut self) -> Result<(), io::Error> {
             self.operation("disable_bracketed_paste")
         }
+
+        fn hide_cursor_for_cleanup(&mut self) -> Result<(), io::Error> {
+            self.operation("control_hide_cursor")
+        }
+
+        fn show_cursor_after_cleanup(&mut self) -> Result<(), io::Error> {
+            self.operation("control_show_cursor")
+        }
+    }
+
+    #[derive(Default)]
+    struct FlushRecordingWriter {
+        bytes: Vec<u8>,
+        flushes: usize,
+    }
+
+    impl std::io::Write for FlushRecordingWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushes += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn cleanup_cursor_commands_emit_exact_flushed_ansi_in_order()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut writer = FlushRecordingWriter::default();
+
+        write_ansi_cursor_command(&mut writer, Hide)?;
+        write_ansi_cursor_command(&mut writer, Show)?;
+
+        assert_eq!(writer.bytes, b"\x1b[?25l\x1b[?25h");
+        assert_eq!(writer.flushes, 2);
+        Ok(())
     }
 
     struct RestoreOrderBackend {
@@ -2240,12 +2342,12 @@ mod tests {
         }
 
         fn hide_cursor(&mut self) -> io::Result<()> {
-            self.record("hide_cursor");
+            self.record("backend_hide_cursor");
             self.inner.hide_cursor()
         }
 
         fn show_cursor(&mut self) -> io::Result<()> {
-            self.record("show_cursor");
+            self.record("backend_show_cursor");
             self.inner.show_cursor()
         }
 
@@ -2275,7 +2377,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_session_restores_modes_before_terminal_drop_shows_cursor()
+    fn terminal_session_serializes_cleanup_cursor_around_mode_restore()
     -> Result<(), Box<dyn std::error::Error>> {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let terminal = Terminal::new(RestoreOrderBackend::new(Arc::clone(&calls)))?;
@@ -2303,13 +2405,206 @@ mod tests {
                 "enable_raw",
                 "enter_alternate",
                 "enable_bracketed_paste",
-                "hide_cursor",
-                "show_cursor",
-                "hide_cursor",
+                "backend_hide_cursor",
+                "backend_show_cursor",
+                "control_hide_cursor",
                 "disable_bracketed_paste",
                 "leave_alternate",
                 "disable_raw",
-                "show_cursor",
+                "control_show_cursor",
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_session_preserves_body_error_while_restoring_cleanup_cursor()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let terminal = Terminal::new(TestBackend::new(80, 24))?;
+
+        let Err(error) = run_terminal_session(
+            terminal,
+            FakeTerminalControl {
+                calls: Arc::clone(&calls),
+                fail_operations: Vec::new(),
+                apply_then_error_operations: Vec::new(),
+            },
+            |_| -> Result<(), TuiError> { Err(TuiError::Driver("body failed".to_owned())) },
+        ) else {
+            return Err(io::Error::other("terminal session unexpectedly succeeded").into());
+        };
+
+        assert_eq!(error.to_string(), "workspace driver failed: body failed");
+        assert_eq!(
+            calls
+                .lock()
+                .map_err(|_| io::Error::other("terminal restore call log was poisoned"))?
+                .as_slice(),
+            [
+                "enable_raw",
+                "enter_alternate",
+                "enable_bracketed_paste",
+                "control_hide_cursor",
+                "disable_bracketed_paste",
+                "leave_alternate",
+                "disable_raw",
+                "control_show_cursor",
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_session_restores_cleanup_cursor_before_resuming_panic()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let terminal = Terminal::new(TestBackend::new(80, 24))?;
+
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _: Result<(), TuiError> = run_terminal_session(
+                terminal,
+                FakeTerminalControl {
+                    calls: Arc::clone(&calls),
+                    fail_operations: Vec::new(),
+                    apply_then_error_operations: Vec::new(),
+                },
+                |_| -> Result<(), TuiError> {
+                    std::panic::resume_unwind(Box::new("injected terminal body panic"))
+                },
+            );
+        }));
+
+        assert!(panic.is_err());
+        assert_eq!(
+            calls
+                .lock()
+                .map_err(|_| io::Error::other("terminal restore call log was poisoned"))?
+                .as_slice(),
+            [
+                "enable_raw",
+                "enter_alternate",
+                "enable_bracketed_paste",
+                "control_hide_cursor",
+                "disable_bracketed_paste",
+                "leave_alternate",
+                "disable_raw",
+                "control_show_cursor",
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_hide_error_is_surfaced_after_modes_and_cursor_recovery()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let terminal = Terminal::new(TestBackend::new(80, 24))?;
+
+        let Err(error) = run_terminal_session(
+            terminal,
+            FakeTerminalControl {
+                calls: Arc::clone(&calls),
+                fail_operations: vec!["control_hide_cursor"],
+                apply_then_error_operations: Vec::new(),
+            },
+            |_| Ok(()),
+        ) else {
+            return Err(io::Error::other("terminal session unexpectedly succeeded").into());
+        };
+
+        assert!(error.to_string().contains("control_hide_cursor"));
+        assert_eq!(
+            calls
+                .lock()
+                .map_err(|_| io::Error::other("terminal restore call log was poisoned"))?
+                .as_slice(),
+            [
+                "enable_raw",
+                "enter_alternate",
+                "enable_bracketed_paste",
+                "control_hide_cursor",
+                "disable_bracketed_paste",
+                "leave_alternate",
+                "disable_raw",
+                "control_show_cursor",
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_show_error_is_surfaced_and_drop_retries_after_modes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let terminal = Terminal::new(TestBackend::new(80, 24))?;
+
+        let Err(error) = run_terminal_session(
+            terminal,
+            FakeTerminalControl {
+                calls: Arc::clone(&calls),
+                fail_operations: vec!["control_show_cursor"],
+                apply_then_error_operations: Vec::new(),
+            },
+            |_| Ok(()),
+        ) else {
+            return Err(io::Error::other("terminal session unexpectedly succeeded").into());
+        };
+
+        assert!(error.to_string().contains("control_show_cursor"));
+        assert_eq!(
+            calls
+                .lock()
+                .map_err(|_| io::Error::other("terminal restore call log was poisoned"))?
+                .as_slice(),
+            [
+                "enable_raw",
+                "enter_alternate",
+                "enable_bracketed_paste",
+                "control_hide_cursor",
+                "disable_bracketed_paste",
+                "leave_alternate",
+                "disable_raw",
+                "control_show_cursor",
+                "control_show_cursor",
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn failed_mode_restore_never_shows_cleanup_cursor_early()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let terminal = Terminal::new(TestBackend::new(80, 24))?;
+
+        let Err(error) = run_terminal_session(
+            terminal,
+            FakeTerminalControl {
+                calls: Arc::clone(&calls),
+                fail_operations: vec!["leave_alternate"],
+                apply_then_error_operations: Vec::new(),
+            },
+            |_| Ok(()),
+        ) else {
+            return Err(io::Error::other("terminal session unexpectedly succeeded").into());
+        };
+
+        assert!(error.to_string().contains("leave_alternate"));
+        assert_eq!(
+            calls
+                .lock()
+                .map_err(|_| io::Error::other("terminal restore call log was poisoned"))?
+                .as_slice(),
+            [
+                "enable_raw",
+                "enter_alternate",
+                "enable_bracketed_paste",
+                "control_hide_cursor",
+                "disable_bracketed_paste",
+                "leave_alternate",
+                "disable_raw",
+                "leave_alternate",
             ]
         );
         Ok(())

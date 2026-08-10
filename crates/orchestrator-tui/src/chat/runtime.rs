@@ -170,7 +170,7 @@ pub fn run_workspace_session_with_transport<T: WorkspaceTransport>(
 ) -> Result<WorkspaceExit, TuiError> {
     let backend = CrosstermBackend::new(io::stdout());
     let terminal = Terminal::new(backend)?;
-    crate::run_terminal_session(terminal, CrosstermTerminalControl, |terminal| {
+    crate::run_terminal_session(terminal, CrosstermTerminalControl::new(), |terminal| {
         terminal.clear()?;
         run_loop_with_transport(transport, terminal, &mut CrosstermEvents, state)
     })
