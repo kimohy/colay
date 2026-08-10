@@ -392,6 +392,10 @@ def load_scenario(path: Path) -> tuple[dict[str, Any], str]:
         raise ScenarioError("scenario JSON nesting is too deep") from error
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise ScenarioError(f"scenario is not valid UTF-8 JSON: {error}") from error
+    except ValueError as error:
+        raise ScenarioError(
+            "scenario JSON number is outside the supported integer range"
+        ) from error
     scenario = require_object(
         raw,
         allowed={

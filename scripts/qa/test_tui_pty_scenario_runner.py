@@ -222,6 +222,24 @@ class TuiPtyScenarioRunnerTests(unittest.TestCase):
             self.assertNotIn("Traceback", completed.stderr)
             self.assertFalse(evidence.exists())
 
+            oversized_integer = canonical.replace(
+                '"default_timeout_ms":1000',
+                '"default_timeout_ms":' + "9" * 5_000,
+                1,
+            ).encode()
+            completed, evidence = self.run_payload(
+                root,
+                oversized_integer,
+                evidence_name="evidence-integer-range",
+            )
+            self.assertEqual(completed.returncode, 1)
+            self.assertEqual(
+                completed.stderr.strip(),
+                "error: scenario JSON number is outside the supported integer range",
+            )
+            self.assertNotIn("Traceback", completed.stderr)
+            self.assertFalse(evidence.exists())
+
     def test_scenario_input_is_a_pinned_bounded_regular_file(self) -> None:
         spec = importlib.util.spec_from_file_location("tui_pty_input_under_test", RUNNER)
         self.assertIsNotNone(spec)
@@ -646,11 +664,73 @@ class TuiPtyScenarioRunnerTests(unittest.TestCase):
                 )
 
     def test_raw_observation_advances_from_partial_to_first_complete_raw(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "tui_pty_raw_observation_under_test", RUNNER
+        )
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+        control_characters: list[object] = [b"\0"] * 32
+        control_characters[module.termios.VMIN] = 1
+        control_characters[module.termios.VTIME] = 0
+        complete_raw = [
+            0,
+            0,
+            module.termios.CS8,
+            0,
+            0,
+            0,
+            list(control_characters),
+        ]
+        partial_raw = [*complete_raw[:6], list(control_characters)]
+        partial_raw[1] |= module.termios.OPOST
+        before = [*partial_raw[:6], list(control_characters)]
+        before[3] |= module.termios.ECHO | module.termios.ICANON
+        later_nonraw = [*complete_raw[:6], list(control_characters)]
+        later_nonraw[3] |= module.termios.ECHO
+
+        session = object.__new__(module.PtySession)
+        session.slave = 123
+        session.termios_before = before
+        session.termios_raw = None
+        with mock.patch.object(
+            module.termios,
+            "tcgetattr",
+            side_effect=[partial_raw, complete_raw, later_nonraw],
+        ):
+            session._observe_termios()
+            self.assertEqual(session.termios_raw, partial_raw)
+            self.assertFalse(
+                module.is_cfmakeraw_equivalent(
+                    module.raw_termios_flags(session.termios_raw)
+                )
+            )
+
+            session._observe_termios()
+            first_complete_raw = session.termios_raw
+            self.assertEqual(first_complete_raw, complete_raw)
+            self.assertTrue(
+                module.is_cfmakeraw_equivalent(
+                    module.raw_termios_flags(first_complete_raw)
+                )
+            )
+
+            session._observe_termios()
+            self.assertIs(session.termios_raw, first_complete_raw)
+            self.assertEqual(session.termios_raw, complete_raw)
+
+    def test_real_pty_supports_partial_to_full_raw_transition(self) -> None:
         with tempfile.TemporaryDirectory(prefix="colay-tui-pty-staged-raw-") as temporary:
             root = Path(temporary).resolve()
+            advance = root / "advance-to-full-raw.marker"
+            restore = root / "restore-terminal.marker"
             environment = {
                 "PATH": "/usr/bin:/bin",
                 "QA_MODE": "partial-then-raw",
+                "QA_PARTIAL_RAW_ADVANCE_PATH": str(advance),
+                "QA_PARTIAL_RAW_RESTORE_PATH": str(restore),
                 "TERM": "xterm-256color",
             }
             scenario = base_scenario(
@@ -660,7 +740,17 @@ class TuiPtyScenarioRunnerTests(unittest.TestCase):
                 environment=environment,
                 actions=[
                     {"type": "wait_screen", "contains": ["PARTIAL"], "fresh": True},
+                    {
+                        "type": "create_release",
+                        "path": str(advance),
+                        "content_utf8": "advance",
+                    },
                     {"type": "wait_screen", "contains": ["FULL_RAW"], "fresh": True},
+                    {
+                        "type": "create_release",
+                        "path": str(restore),
+                        "content_utf8": "restore",
+                    },
                     {"type": "wait_exit", "exit_code": 0},
                 ],
             )
@@ -672,6 +762,8 @@ class TuiPtyScenarioRunnerTests(unittest.TestCase):
             )["terminal_evidence"]
             self.assertTrue(terminal["raw_mode_observed"])
             self.assertEqual(terminal["raw_flags"]["control_chars"], {"vmin": 1, "vtime": 0})
+            self.assertFalse(advance.exists(), "child did not consume the advance marker")
+            self.assertFalse(restore.exists(), "child did not consume the restore marker")
 
     def test_rejects_terminal_reopen_or_rehide_after_restoration(self) -> None:
         with tempfile.TemporaryDirectory(prefix="colay-tui-pty-transitions-") as temporary:
@@ -1101,21 +1193,65 @@ class TuiPtyScenarioRunnerTests(unittest.TestCase):
             ):
                 with self.subTest(mode=mode):
                     observation = root / f"{mode}.json"
+                    leader_exit_release = root / f"{mode}.exit-release"
+                    environment = {
+                        "PATH": "/usr/bin:/bin",
+                        "QA_MODE": mode,
+                        "QA_OBSERVATION_PATH": str(observation),
+                        "TERM": "xterm-256color",
+                    }
+                    if mode == "leader-exits-descendant":
+                        environment["QA_LEADER_EXIT_RELEASE_PATH"] = str(
+                            leader_exit_release
+                        )
                     scenario = base_scenario(
                         root,
                         executable=str(Path(sys.executable).resolve()),
                         args=[str(CHILD)],
-                        environment={
-                            "PATH": "/usr/bin:/bin",
-                            "QA_MODE": mode,
-                            "QA_OBSERVATION_PATH": str(observation),
-                            "TERM": "xterm-256color",
-                        },
+                        environment=environment,
                     )
+                    observed_before_failure: dict[str, int] = {}
+                    leader_reaped_before_failure = False
+
+                    def read_complete_observation() -> bool:
+                        try:
+                            candidate = json.loads(
+                                observation.read_text(encoding="utf-8")
+                            )
+                        except (FileNotFoundError, json.JSONDecodeError):
+                            return False
+                        observed_before_failure.update(candidate)
+                        return True
+
                     def fail_after_child_is_observed(
                         descriptor: int, blocking: bool
                     ) -> None:
-                        self.assertTrue(wait_until(observation.is_file, timeout=2))
+                        nonlocal leader_reaped_before_failure
+                        self.assertTrue(wait_until(read_complete_observation, timeout=2))
+                        if mode == "leader-exits-descendant":
+                            leader_exit_release.write_text("exit", encoding="utf-8")
+                            self.assertTrue(
+                                wait_until(
+                                    lambda: not leader_exit_release.exists(), timeout=2
+                                ),
+                                "leader did not consume its exit release marker",
+                            )
+                            leader_pid = observed_before_failure["leader_pid"]
+
+                            def reap_exited_leader() -> bool:
+                                try:
+                                    reaped_pid, _ = os.waitpid(leader_pid, os.WNOHANG)
+                                except ChildProcessError:
+                                    return not Path(f"/proc/{leader_pid}").exists()
+                                return reaped_pid == leader_pid
+
+                            self.assertTrue(
+                                wait_until(reap_exited_leader, timeout=2),
+                                "leader did not exit and become reapable",
+                            )
+                            self.assertFalse(Path(f"/proc/{leader_pid}").exists())
+                            self.assertFalse(process_is_running(leader_pid))
+                            leader_reaped_before_failure = True
                         raise RuntimeError("injected post-launch setup failure")
 
                     patches = [
@@ -1142,6 +1278,8 @@ class TuiPtyScenarioRunnerTests(unittest.TestCase):
                             RuntimeError, "injected post-launch setup failure"
                         ):
                             module.PtySession(scenario, module.ScenarioClock(5_000))
+                        if mode == "leader-exits-descendant":
+                            self.assertTrue(leader_reaped_before_failure)
                         observation_data = json.loads(
                             observation.read_text(encoding="utf-8")
                         )

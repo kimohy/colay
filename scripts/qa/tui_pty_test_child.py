@@ -64,6 +64,25 @@ def terminal_size() -> tuple[int, int]:
     return columns, rows
 
 
+def consume_marker(environment_name: str, timeout_seconds: float = 5.0) -> bool:
+    marker_text = os.environ.get(environment_name)
+    if marker_text is None:
+        return False
+    marker = Path(marker_text)
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        try:
+            marker.unlink()
+        except FileNotFoundError:
+            pass
+        else:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        select.select([], [], [], min(0.01, remaining))
+
+
 def write_process_observation(descriptor: int) -> None:
     parent_death_signal = ctypes.c_int(0)
     libc = ctypes.CDLL(None, use_errno=True)
@@ -125,12 +144,14 @@ def run_special_mode(mode: str, descriptor: int) -> int | None:
             return 0
         if mode == "partial-then-raw":
             os.write(sys.stdout.fileno(), ENTER_TERMINAL + b"PARTIAL")
-            time.sleep(0.15)
+            if not consume_marker("QA_PARTIAL_RAW_ADVANCE_PATH"):
+                return 98
             fully_raw = termios.tcgetattr(descriptor)
             make_raw(fully_raw)
             termios.tcsetattr(descriptor, termios.TCSANOW, fully_raw)
             os.write(sys.stdout.fileno(), b"\x1b[2;1HFULL_RAW")
-            time.sleep(0.15)
+            if not consume_marker("QA_PARTIAL_RAW_RESTORE_PATH"):
+                return 97
             os.write(sys.stdout.fileno(), RESTORE_TERMINAL)
             return 0
         if mode == "leader-exits-descendant":
@@ -160,6 +181,10 @@ def run_special_mode(mode: str, descriptor: int) -> int | None:
                 json.dumps(observation), encoding="utf-8"
             )
             os.write(sys.stdout.fileno(), ENTER_TERMINAL + b"READY")
+            if "QA_LEADER_EXIT_RELEASE_PATH" in os.environ and not consume_marker(
+                "QA_LEADER_EXIT_RELEASE_PATH"
+            ):
+                return 96
             return 0
         if mode in {"swap-parent", "swap-root"}:
             os.write(sys.stdout.fileno(), ENTER_TERMINAL + b"READY")
