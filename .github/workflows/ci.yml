@@ -31,6 +31,15 @@ jobs:
         run: python scripts/generate_codex_matrix.py --check
       - name: Test release asset preparation
         run: python -m unittest discover -s scripts -p "test_*.py" -v
+      - name: Test Linux PTY scenario harness
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        run: python scripts/qa/test_tui_pty_scenario_runner.py -v
+      - name: Test Windows ConPTY scenario harness
+        if: runner.os == 'Windows'
+        timeout-minutes: 5
+        shell: powershell
+        run: ./scripts/qa/test-windows-conpty-scenario-harness.ps1
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy
