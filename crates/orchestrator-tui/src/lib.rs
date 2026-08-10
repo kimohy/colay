@@ -267,7 +267,7 @@ trait TerminalControl {
     fn leave_alternate_screen(&mut self) -> Result<(), io::Error>;
     fn enable_bracketed_paste(&mut self) -> Result<(), io::Error>;
     fn disable_bracketed_paste(&mut self) -> Result<(), io::Error>;
-    fn hide_cursor_for_cleanup(&mut self) -> Result<(), io::Error>;
+    fn restore_output_modes_for_cleanup(&mut self) -> Result<(), io::Error>;
     fn show_cursor_after_cleanup(&mut self) -> Result<(), io::Error>;
 }
 
@@ -291,6 +291,20 @@ fn write_ansi_cursor_command(
     command
         .write_ansi(&mut ansi)
         .map_err(|_| io::Error::other("failed to render ANSI cursor command"))?;
+    output.write_all(ansi.as_bytes())?;
+    output.flush()
+}
+
+fn write_ansi_output_mode_cleanup(output: &mut impl Write) -> Result<(), io::Error> {
+    let mut ansi = String::new();
+    Hide.write_ansi(&mut ansi)
+        .map_err(|_| io::Error::other("failed to render ANSI output-mode cleanup"))?;
+    DisableBracketedPaste
+        .write_ansi(&mut ansi)
+        .map_err(|_| io::Error::other("failed to render ANSI output-mode cleanup"))?;
+    LeaveAlternateScreen
+        .write_ansi(&mut ansi)
+        .map_err(|_| io::Error::other("failed to render ANSI output-mode cleanup"))?;
     output.write_all(ansi.as_bytes())?;
     output.flush()
 }
@@ -320,17 +334,19 @@ impl TerminalControl for CrosstermTerminalControl {
         execute!(self.stdout, DisableBracketedPaste)
     }
 
-    fn hide_cursor_for_cleanup(&mut self) -> Result<(), io::Error> {
+    fn restore_output_modes_for_cleanup(&mut self) -> Result<(), io::Error> {
         // A session that enabled bracketed paste already proved that its
-        // terminal accepts ANSI control sequences. Writing the cursor command
-        // directly keeps it on the same flushed stream as the mode teardown;
-        // a cursor command sent through Ratatui's separately owned backend was
-        // observed reaching Windows ConPTY after the later mode command.
-        write_ansi_cursor_command(&mut self.stdout, Hide)
+        // terminal accepts ANSI control sequences. Emit Hide, DisablePaste,
+        // and LeaveAlternateScreen under one stdout lock and one flushed write
+        // so Windows ConPTY cannot observe a later mode write before the
+        // cleanup cursor hide.
+        let mut stdout = self.stdout.lock();
+        write_ansi_output_mode_cleanup(&mut stdout)
     }
 
     fn show_cursor_after_cleanup(&mut self) -> Result<(), io::Error> {
-        write_ansi_cursor_command(&mut self.stdout, Show)
+        let mut stdout = self.stdout.lock();
+        write_ansi_cursor_command(&mut stdout, Show)
     }
 }
 
@@ -404,11 +420,16 @@ impl<C: TerminalControl> TerminalGuard<C> {
         !self.raw_mode_enabled && !self.alternate_screen_entered && !self.bracketed_paste_enabled
     }
 
-    fn hide_cursor_for_cleanup(&mut self) -> Result<(), io::Error> {
-        // Treat an error as possibly apply-then-error so Drop will still make a
-        // conservative attempt to show the cursor after restoring all modes.
+    fn restore_output_modes_for_cleanup(&mut self) -> Result<(), io::Error> {
+        debug_assert!(self.bracketed_paste_enabled && self.alternate_screen_entered);
+        // Treat an error as possibly apply-then-error. Keep both mode flags set
+        // so the ordinary restore path conservatively retries each inverse,
+        // and keep the cursor attempt so Drop eventually tries to show it.
         self.cleanup_cursor_state = CleanupCursorState::HideAttempted;
-        self.control.hide_cursor_for_cleanup()
+        self.control.restore_output_modes_for_cleanup()?;
+        self.bracketed_paste_enabled = false;
+        self.alternate_screen_entered = false;
+        Ok(())
     }
 
     fn show_cursor_after_cleanup(&mut self) -> Result<(), io::Error> {
@@ -465,13 +486,13 @@ where
     let result = match operation_result {
         Ok(result) => result,
         Err(payload) => {
-            let _ = guard.hide_cursor_for_cleanup();
+            let _ = guard.restore_output_modes_for_cleanup();
             let _ = guard.restore();
             let _ = guard.show_cursor_after_cleanup();
             std::panic::resume_unwind(payload)
         }
     };
-    let result = match (result, guard.hide_cursor_for_cleanup()) {
+    let result = match (result, guard.restore_output_modes_for_cleanup()) {
         (Err(error), _) => Err(error),
         (Ok(value), Ok(())) => Ok(value),
         (Ok(_), Err(error)) => Err(TuiError::Io(error)),
@@ -2273,8 +2294,8 @@ mod tests {
             self.operation("disable_bracketed_paste")
         }
 
-        fn hide_cursor_for_cleanup(&mut self) -> Result<(), io::Error> {
-            self.operation("control_hide_cursor")
+        fn restore_output_modes_for_cleanup(&mut self) -> Result<(), io::Error> {
+            self.operation("control_restore_output_modes")
         }
 
         fn show_cursor_after_cleanup(&mut self) -> Result<(), io::Error> {
@@ -2285,11 +2306,13 @@ mod tests {
     #[derive(Default)]
     struct FlushRecordingWriter {
         bytes: Vec<u8>,
+        writes: usize,
         flushes: usize,
     }
 
     impl std::io::Write for FlushRecordingWriter {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.writes += 1;
             self.bytes.extend_from_slice(bytes);
             Ok(bytes.len())
         }
@@ -2301,14 +2324,15 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_cursor_commands_emit_exact_flushed_ansi_in_order()
+    fn cleanup_output_batch_and_final_cursor_emit_exact_flushed_ansi_in_order()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut writer = FlushRecordingWriter::default();
 
-        write_ansi_cursor_command(&mut writer, Hide)?;
+        write_ansi_output_mode_cleanup(&mut writer)?;
         write_ansi_cursor_command(&mut writer, Show)?;
 
-        assert_eq!(writer.bytes, b"\x1b[?25l\x1b[?25h");
+        assert_eq!(writer.bytes, b"\x1b[?25l\x1b[?2004l\x1b[?1049l\x1b[?25h");
+        assert_eq!(writer.writes, 2);
         assert_eq!(writer.flushes, 2);
         Ok(())
     }
@@ -2407,9 +2431,7 @@ mod tests {
                 "enable_bracketed_paste",
                 "backend_hide_cursor",
                 "backend_show_cursor",
-                "control_hide_cursor",
-                "disable_bracketed_paste",
-                "leave_alternate",
+                "control_restore_output_modes",
                 "disable_raw",
                 "control_show_cursor",
             ]
@@ -2445,9 +2467,7 @@ mod tests {
                 "enable_raw",
                 "enter_alternate",
                 "enable_bracketed_paste",
-                "control_hide_cursor",
-                "disable_bracketed_paste",
-                "leave_alternate",
+                "control_restore_output_modes",
                 "disable_raw",
                 "control_show_cursor",
             ]
@@ -2485,9 +2505,7 @@ mod tests {
                 "enable_raw",
                 "enter_alternate",
                 "enable_bracketed_paste",
-                "control_hide_cursor",
-                "disable_bracketed_paste",
-                "leave_alternate",
+                "control_restore_output_modes",
                 "disable_raw",
                 "control_show_cursor",
             ]
@@ -2496,7 +2514,7 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_hide_error_is_surfaced_after_modes_and_cursor_recovery()
+    fn cleanup_output_batch_error_is_surfaced_after_conservative_mode_recovery()
     -> Result<(), Box<dyn std::error::Error>> {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let terminal = Terminal::new(TestBackend::new(80, 24))?;
@@ -2505,7 +2523,7 @@ mod tests {
             terminal,
             FakeTerminalControl {
                 calls: Arc::clone(&calls),
-                fail_operations: vec!["control_hide_cursor"],
+                fail_operations: vec!["control_restore_output_modes"],
                 apply_then_error_operations: Vec::new(),
             },
             |_| Ok(()),
@@ -2513,7 +2531,7 @@ mod tests {
             return Err(io::Error::other("terminal session unexpectedly succeeded").into());
         };
 
-        assert!(error.to_string().contains("control_hide_cursor"));
+        assert!(error.to_string().contains("control_restore_output_modes"));
         assert_eq!(
             calls
                 .lock()
@@ -2523,7 +2541,7 @@ mod tests {
                 "enable_raw",
                 "enter_alternate",
                 "enable_bracketed_paste",
-                "control_hide_cursor",
+                "control_restore_output_modes",
                 "disable_bracketed_paste",
                 "leave_alternate",
                 "disable_raw",
@@ -2561,9 +2579,7 @@ mod tests {
                 "enable_raw",
                 "enter_alternate",
                 "enable_bracketed_paste",
-                "control_hide_cursor",
-                "disable_bracketed_paste",
-                "leave_alternate",
+                "control_restore_output_modes",
                 "disable_raw",
                 "control_show_cursor",
                 "control_show_cursor",
@@ -2573,7 +2589,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_mode_restore_never_shows_cleanup_cursor_early()
+    fn failed_fallback_mode_restore_never_shows_cleanup_cursor_early()
     -> Result<(), Box<dyn std::error::Error>> {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let terminal = Terminal::new(TestBackend::new(80, 24))?;
@@ -2582,7 +2598,7 @@ mod tests {
             terminal,
             FakeTerminalControl {
                 calls: Arc::clone(&calls),
-                fail_operations: vec!["leave_alternate"],
+                fail_operations: vec!["control_restore_output_modes", "leave_alternate"],
                 apply_then_error_operations: Vec::new(),
             },
             |_| Ok(()),
@@ -2590,7 +2606,7 @@ mod tests {
             return Err(io::Error::other("terminal session unexpectedly succeeded").into());
         };
 
-        assert!(error.to_string().contains("leave_alternate"));
+        assert!(error.to_string().contains("control_restore_output_modes"));
         assert_eq!(
             calls
                 .lock()
@@ -2600,7 +2616,7 @@ mod tests {
                 "enable_raw",
                 "enter_alternate",
                 "enable_bracketed_paste",
-                "control_hide_cursor",
+                "control_restore_output_modes",
                 "disable_bracketed_paste",
                 "leave_alternate",
                 "disable_raw",
