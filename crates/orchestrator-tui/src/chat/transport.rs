@@ -273,35 +273,28 @@ mod tests {
     }
 
     #[test]
-    fn transport_assigns_unique_admitted_ids_and_returns_each_completion_once() {
+    fn transport_assigns_unique_admitted_ids_and_returns_each_completion_once()
+    -> Result<(), DriverError> {
         let mut transport = ImmediateTransport::default();
         let refresh = WorkspaceRequest::Refresh(WorkspaceCursor::default());
         let selection = WorkspaceRequest::SelectionChanged(Some("task-a".to_owned()));
 
-        let refresh_id = transport.submit(refresh.clone()).expect("refresh admitted");
-        let selection_id = transport
-            .submit(selection.clone())
-            .expect("selection admitted");
+        let refresh_id = transport.submit(refresh.clone())?;
+        let selection_id = transport.submit(selection.clone())?;
         assert_ne!(refresh_id, selection_id);
 
         let refresh_completion = transport
-            .try_completion()
-            .expect("completion poll succeeds")
-            .expect("refresh completion available");
+            .try_completion()?
+            .ok_or_else(|| DriverError::new("refresh completion unavailable"))?;
         assert!(refresh_completion.matches(refresh_id, &refresh));
 
         let selection_completion = transport
-            .try_completion()
-            .expect("completion poll succeeds")
-            .expect("selection completion available");
+            .try_completion()?
+            .ok_or_else(|| DriverError::new("selection completion unavailable"))?;
         assert!(selection_completion.matches(selection_id, &selection));
 
-        assert_eq!(
-            transport
-                .try_completion()
-                .expect("completion poll succeeds"),
-            None
-        );
+        assert_eq!(transport.try_completion()?, None);
+        Ok(())
     }
 
     #[test]

@@ -185,14 +185,7 @@ where
     B: Backend,
     E: EventSource,
 {
-    let initial_request = WorkspaceRequest::Refresh(WorkspaceCursor::default());
-    let initial_operation_id = transport
-        .submit(initial_request)
-        .map_err(tui_driver_error)?;
-    let mut pending = Some(PendingOperation::InitialRefresh {
-        operation_id: initial_operation_id,
-    });
-    let mut snapshot = initial_loading_snapshot();
+    let (mut pending, mut snapshot) = start_initial_refresh(transport)?;
     let mut initial_refresh_complete = false;
     let mut last_refresh = events.now();
     let mut area = terminal.get_frame().area();
@@ -201,16 +194,18 @@ where
     let mut safety = RuntimeSafety::default();
 
     loop {
-        dirty |= drain_pending_completion(
-            transport,
-            &mut pending,
-            &mut snapshot,
-            state,
-            &mut last_refresh,
-            &mut initial_refresh_complete,
-            &mut safety,
-            || events.now(),
-        )?;
+        dirty |= {
+            let mut context = CompletionContext::new(
+                transport,
+                &mut pending,
+                &mut snapshot,
+                state,
+                &mut last_refresh,
+                &mut initial_refresh_complete,
+                &mut safety,
+            );
+            drain_pending_completion(&mut context, || events.now())?
+        };
         dirty |= start_due_periodic_refresh(
             transport,
             &mut pending,
@@ -233,16 +228,18 @@ where
             INPUT_POLL_INTERVAL.min(remaining_refresh)
         };
         let event_ready = events.poll(poll_timeout)?;
-        dirty |= drain_pending_completion(
-            transport,
-            &mut pending,
-            &mut snapshot,
-            state,
-            &mut last_refresh,
-            &mut initial_refresh_complete,
-            &mut safety,
-            || events.now(),
-        )?;
+        dirty |= {
+            let mut context = CompletionContext::new(
+                transport,
+                &mut pending,
+                &mut snapshot,
+                state,
+                &mut last_refresh,
+                &mut initial_refresh_complete,
+                &mut safety,
+            );
+            drain_pending_completion(&mut context, || events.now())?
+        };
         dirty |= start_due_periodic_refresh(
             transport,
             &mut pending,
@@ -269,65 +266,95 @@ where
                 dirty |= apply_local_effect(effect, state, &mut safety) || *state != previous_state;
             }
             Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
-                let previous_feedback = state.feedback().cloned();
-                let selection_checkpoint = state.selection_checkpoint();
-                let composer_checkpoint = state.composer_checkpoint();
-                let effect = state.handle_key(key, &snapshot, area);
-                let pending_retry = pending
-                    .as_ref()
-                    .map_or(REFRESH_PENDING_RETRY, PendingOperation::retry_message);
-                let runtime_effect = match effect {
-                    UiEffect::PersistSelection(_) if pending.is_some() => {
-                        state.restore_selection(selection_checkpoint);
-                        RuntimeEffect::Continue(set_runtime_transient_feedback(
-                            state,
-                            &mut safety,
-                            ActionFeedback::warning(pending_retry),
-                        ))
-                    }
-                    UiEffect::PersistSelection(prepared) => {
-                        RuntimeEffect::Continue(persist_selection(
-                            prepared,
-                            transport,
-                            &mut snapshot,
-                            state,
-                            selection_checkpoint,
-                            composer_checkpoint,
-                            &mut safety,
-                        ))
-                    }
-                    UiEffect::Dispatch(PreparedAction {
-                        action: WorkspaceAction::Quit,
-                        ..
-                    }) if pending.is_some() => RuntimeEffect::Exit(WorkspaceExit::Quit),
-                    UiEffect::Dispatch(_) if pending.is_some() => {
-                        RuntimeEffect::Continue(set_runtime_transient_feedback(
-                            state,
-                            &mut safety,
-                            ActionFeedback::warning(pending_retry),
-                        ))
-                    }
-                    effect => apply_runtime_effect(
-                        effect,
-                        transport,
-                        &mut pending,
-                        &mut snapshot,
-                        state,
-                        composer_checkpoint,
-                        &mut last_refresh,
-                        &mut safety,
-                        events,
-                    ),
+                let mut context = RuntimeContext {
+                    transport,
+                    pending: &mut pending,
+                    snapshot: &mut snapshot,
+                    state,
+                    last_refresh: &mut last_refresh,
+                    safety: &mut safety,
+                    now: events.now(),
                 };
-                match runtime_effect {
+                match handle_runtime_key(key, area, &mut context) {
                     RuntimeEffect::Continue(effect_dirty) => {
-                        dirty |= effect_dirty || state.feedback() != previous_feedback.as_ref();
+                        dirty |= effect_dirty;
                     }
                     RuntimeEffect::Exit(exit) => return Ok(exit),
                 }
             }
             Event::FocusGained | Event::FocusLost | Event::Mouse(_) | Event::Key(_) => {}
         }
+    }
+}
+
+fn start_initial_refresh<T: WorkspaceTransport>(
+    transport: &mut T,
+) -> Result<(Option<PendingOperation>, WorkspaceSnapshot), TuiError> {
+    let operation_id = transport
+        .submit(WorkspaceRequest::Refresh(WorkspaceCursor::default()))
+        .map_err(|error| tui_driver_error(&error))?;
+    Ok((
+        Some(PendingOperation::InitialRefresh { operation_id }),
+        initial_loading_snapshot(),
+    ))
+}
+
+struct RuntimeContext<'a, T> {
+    transport: &'a mut T,
+    pending: &'a mut Option<PendingOperation>,
+    snapshot: &'a mut WorkspaceSnapshot,
+    state: &'a mut WorkspaceState,
+    last_refresh: &'a mut Instant,
+    safety: &'a mut RuntimeSafety,
+    now: Instant,
+}
+
+fn handle_runtime_key<T: WorkspaceTransport>(
+    key: crossterm::event::KeyEvent,
+    area: Rect,
+    context: &mut RuntimeContext<'_, T>,
+) -> RuntimeEffect {
+    let previous_feedback = context.state.feedback().cloned();
+    let selection_checkpoint = context.state.selection_checkpoint();
+    let composer_checkpoint = context.state.composer_checkpoint();
+    let effect = context.state.handle_key(key, context.snapshot, area);
+    let pending_retry = context
+        .pending
+        .as_ref()
+        .map_or(REFRESH_PENDING_RETRY, PendingOperation::retry_message);
+    let runtime_effect = match effect {
+        UiEffect::PersistSelection(_) if context.pending.is_some() => {
+            context.state.restore_selection(selection_checkpoint);
+            RuntimeEffect::Continue(set_runtime_transient_feedback(
+                context.state,
+                context.safety,
+                ActionFeedback::warning(pending_retry),
+            ))
+        }
+        UiEffect::PersistSelection(prepared) => RuntimeEffect::Continue(start_selection(
+            prepared,
+            selection_checkpoint,
+            composer_checkpoint,
+            context,
+        )),
+        UiEffect::Dispatch(PreparedAction {
+            action: WorkspaceAction::Quit,
+            ..
+        }) if context.pending.is_some() => RuntimeEffect::Exit(WorkspaceExit::Quit),
+        UiEffect::Dispatch(_) if context.pending.is_some() => {
+            RuntimeEffect::Continue(set_runtime_transient_feedback(
+                context.state,
+                context.safety,
+                ActionFeedback::warning(pending_retry),
+            ))
+        }
+        effect => apply_runtime_effect(effect, composer_checkpoint, context),
+    };
+    match runtime_effect {
+        RuntimeEffect::Continue(dirty) => {
+            RuntimeEffect::Continue(dirty || context.state.feedback() != previous_feedback.as_ref())
+        }
+        RuntimeEffect::Exit(exit) => RuntimeEffect::Exit(exit),
     }
 }
 
@@ -343,6 +370,12 @@ enum PendingOperation {
         prepared: PreparedAction,
         composer_checkpoint: ComposerCheckpoint,
     },
+    Selection {
+        operation_id: super::WorkspaceOperationId,
+        prepared: PreparedSelection,
+        selection_checkpoint: SelectionCheckpoint,
+        composer_checkpoint: ComposerCheckpoint,
+    },
     PostDispatchRefresh {
         operation_id: super::WorkspaceOperationId,
     },
@@ -354,6 +387,7 @@ impl PendingOperation {
             Self::InitialRefresh { operation_id }
             | Self::PeriodicRefresh { operation_id }
             | Self::Dispatch { operation_id, .. }
+            | Self::Selection { operation_id, .. }
             | Self::PostDispatchRefresh { operation_id } => *operation_id,
         }
     }
@@ -364,7 +398,7 @@ impl PendingOperation {
 
     fn retry_message(&self) -> &'static str {
         match self {
-            Self::Dispatch { .. } => OPERATION_PENDING_RETRY,
+            Self::Dispatch { .. } | Self::Selection { .. } => OPERATION_PENDING_RETRY,
             Self::InitialRefresh { .. }
             | Self::PeriodicRefresh { .. }
             | Self::PostDispatchRefresh { .. } => REFRESH_PENDING_RETRY,
@@ -386,7 +420,7 @@ fn initial_loading_snapshot() -> WorkspaceSnapshot {
     snapshot
 }
 
-fn tui_driver_error(error: DriverError) -> TuiError {
+fn tui_driver_error(error: &DriverError) -> TuiError {
     let mut message = error.to_string();
     if let std::borrow::Cow::Owned(escaped) = escape_terminal_text(&message) {
         message = escaped;
@@ -394,145 +428,317 @@ fn tui_driver_error(error: DriverError) -> TuiError {
     TuiError::Driver(message)
 }
 
-#[allow(clippy::too_many_arguments)]
+struct CompletionContext<'a, T> {
+    transport: &'a mut T,
+    pending: &'a mut Option<PendingOperation>,
+    snapshot: &'a mut WorkspaceSnapshot,
+    state: &'a mut WorkspaceState,
+    last_refresh: &'a mut Instant,
+    initial_refresh_complete: &'a mut bool,
+    safety: &'a mut RuntimeSafety,
+}
+
+impl<'a, T> CompletionContext<'a, T> {
+    fn new(
+        transport: &'a mut T,
+        pending: &'a mut Option<PendingOperation>,
+        snapshot: &'a mut WorkspaceSnapshot,
+        state: &'a mut WorkspaceState,
+        last_refresh: &'a mut Instant,
+        initial_refresh_complete: &'a mut bool,
+        safety: &'a mut RuntimeSafety,
+    ) -> Self {
+        Self {
+            transport,
+            pending,
+            snapshot,
+            state,
+            last_refresh,
+            initial_refresh_complete,
+            safety,
+        }
+    }
+}
+
 fn drain_pending_completion<T, F>(
-    transport: &mut T,
-    pending: &mut Option<PendingOperation>,
-    snapshot: &mut WorkspaceSnapshot,
-    state: &mut WorkspaceState,
-    last_refresh: &mut Instant,
-    initial_refresh_complete: &mut bool,
-    safety: &mut RuntimeSafety,
+    context: &mut CompletionContext<'_, T>,
     completion_time: F,
 ) -> Result<bool, TuiError>
 where
     T: WorkspaceTransport,
     F: FnOnce() -> Instant,
 {
-    let Some(pending_operation) = pending.as_ref() else {
+    let Some(is_initial) = context.pending.as_ref().map(PendingOperation::is_initial) else {
         return Ok(false);
     };
-    let completion = match transport.try_completion() {
+    let completion = match context.transport.try_completion() {
         Ok(Some(completion)) => completion,
         Ok(None) => return Ok(false),
-        Err(error) if pending_operation.is_initial() => return Err(tui_driver_error(error)),
+        Err(error) if is_initial => return Err(tui_driver_error(&error)),
         Err(error) => {
-            let pending_operation = pending
-                .take()
-                .expect("a failed completion must still own pending authority");
-            return match pending_operation {
-                PendingOperation::InitialRefresh { .. } => unreachable!(
-                    "initial completion retrieval errors must remain fatal entry failures"
-                ),
-                PendingOperation::Dispatch { .. } => Ok(latch_mutation_uncertainty(
-                    snapshot,
-                    state,
-                    safety,
-                    "dispatch acceptance is uncertain",
-                    &error.to_string(),
-                )),
-                PendingOperation::PeriodicRefresh { .. }
-                | PendingOperation::PostDispatchRefresh { .. } => {
-                    let dirty = degrade_for_refresh(
-                        snapshot,
-                        state,
-                        safety,
-                        "workspace refresh failed",
-                        &error.to_string(),
-                    );
-                    *last_refresh = completion_time();
-                    Ok(dirty)
-                }
+            let Some(pending_operation) = context.pending.take() else {
+                unreachable!("a failed completion must still own pending authority")
             };
+            return Ok(handle_pending_transport_error(
+                pending_operation,
+                &error,
+                context,
+                completion_time,
+            ));
         }
     };
-    let pending_operation = pending
-        .take()
-        .expect("a ready completion must still own pending authority");
+    let Some(pending_operation) = context.pending.take() else {
+        unreachable!("a ready completion must still own pending authority")
+    };
+    complete_pending_operation(pending_operation, completion, context, completion_time)
+}
+
+fn handle_pending_transport_error<T, F>(
+    pending_operation: PendingOperation,
+    error: &DriverError,
+    context: &mut CompletionContext<'_, T>,
+    completion_time: F,
+) -> bool
+where
+    T: WorkspaceTransport,
+    F: FnOnce() -> Instant,
+{
+    match pending_operation {
+        PendingOperation::InitialRefresh { .. } => {
+            unreachable!("initial completion retrieval errors must remain fatal entry failures")
+        }
+        PendingOperation::Dispatch { .. } => latch_mutation_uncertainty(
+            context.snapshot,
+            context.state,
+            context.safety,
+            "dispatch acceptance is uncertain",
+            &error.to_string(),
+        ),
+        PendingOperation::Selection {
+            selection_checkpoint,
+            ..
+        } => {
+            context.state.restore_selection(selection_checkpoint);
+            latch_mutation_uncertainty(
+                context.snapshot,
+                context.state,
+                context.safety,
+                "selection persistence is uncertain",
+                &error.to_string(),
+            )
+        }
+        PendingOperation::PeriodicRefresh { .. } | PendingOperation::PostDispatchRefresh { .. } => {
+            let dirty = degrade_for_refresh(
+                context.snapshot,
+                context.state,
+                context.safety,
+                "workspace refresh failed",
+                &error.to_string(),
+            );
+            *context.last_refresh = completion_time();
+            dirty
+        }
+    }
+}
+
+fn complete_pending_operation<T, F>(
+    pending_operation: PendingOperation,
+    completion: WorkspaceCompletion,
+    context: &mut CompletionContext<'_, T>,
+    completion_time: F,
+) -> Result<bool, TuiError>
+where
+    T: WorkspaceTransport,
+    F: FnOnce() -> Instant,
+{
     let expected_operation_id = pending_operation.operation_id();
     match pending_operation {
         PendingOperation::InitialRefresh { .. } => {
-            let result = match completion {
-                WorkspaceCompletion::Refresh {
-                    operation_id,
-                    result,
-                } if operation_id == expected_operation_id => result.map(|candidate| *candidate),
-                _ => Err(DriverError::new(
-                    "workspace transport returned a mismatched completion",
-                )),
-            };
-            let source_snapshot = result.map_err(tui_driver_error)?;
-            let presentation = presentation_workspace_snapshot(source_snapshot)
-                .map_err(|error| TuiError::InvalidControlInput(error.to_string()))?;
-            *snapshot = presentation.snapshot;
-            let _ = clear_runtime_transient_feedback(state, safety);
-            state.reconcile_presented_snapshot(snapshot, presentation.review_fingerprints);
-            *initial_refresh_complete = true;
-            *last_refresh = completion_time();
-            Ok(true)
+            complete_initial_refresh(completion, expected_operation_id, context, completion_time)
         }
         PendingOperation::PeriodicRefresh { .. } | PendingOperation::PostDispatchRefresh { .. } => {
-            let result = match completion {
-                WorkspaceCompletion::Refresh {
-                    operation_id,
-                    result,
-                } if operation_id == expected_operation_id => result.map(|candidate| *candidate),
-                _ => Err(DriverError::new(
-                    "workspace transport returned a mismatched completion",
-                )),
-            };
-            let dirty = apply_refresh_result(result, snapshot, state, safety);
-            *last_refresh = completion_time();
-            Ok(dirty)
+            Ok(complete_refresh(
+                completion,
+                expected_operation_id,
+                context,
+                completion_time,
+            ))
         }
         PendingOperation::Dispatch {
             prepared,
             composer_checkpoint,
             ..
-        } => {
-            let result = match completion {
-                WorkspaceCompletion::Dispatch {
-                    operation_id,
-                    result,
-                } if operation_id == expected_operation_id => result,
-                _ => Err(DriverError::new(
-                    "workspace transport returned a mismatched completion",
-                )),
-            };
-            match result {
-                Ok(DispatchOutcome::Accepted(feedback)) => {
-                    let mut dirty = prepared.clear_composer_on_success
-                        && state.clear_composer_if_matches(&composer_checkpoint);
-                    dirty |= set_authoritative_feedback(state, safety, feedback);
-                    match transport.submit(WorkspaceRequest::Refresh(snapshot.cursor.clone())) {
-                        Ok(operation_id) => {
-                            *pending = Some(PendingOperation::PostDispatchRefresh { operation_id });
-                            Ok(dirty)
-                        }
-                        Err(error) => {
-                            dirty |= degrade_for_refresh(
-                                snapshot,
-                                state,
-                                safety,
-                                "post-dispatch refresh admission failed",
-                                &error.to_string(),
-                            );
-                            *last_refresh = completion_time();
-                            Ok(dirty)
-                        }
-                    }
+        } => Ok(complete_dispatch(
+            completion,
+            expected_operation_id,
+            &prepared,
+            &composer_checkpoint,
+            context,
+            completion_time,
+        )),
+        PendingOperation::Selection {
+            prepared,
+            selection_checkpoint,
+            composer_checkpoint,
+            ..
+        } => Ok(complete_selection(
+            completion,
+            expected_operation_id,
+            &prepared,
+            selection_checkpoint,
+            &composer_checkpoint,
+            context,
+        )),
+    }
+}
+
+fn complete_initial_refresh<T, F>(
+    completion: WorkspaceCompletion,
+    expected_operation_id: super::WorkspaceOperationId,
+    context: &mut CompletionContext<'_, T>,
+    completion_time: F,
+) -> Result<bool, TuiError>
+where
+    T: WorkspaceTransport,
+    F: FnOnce() -> Instant,
+{
+    let result = match completion {
+        WorkspaceCompletion::Refresh {
+            operation_id,
+            result,
+        } if operation_id == expected_operation_id => result.map(|candidate| *candidate),
+        _ => Err(DriverError::new(
+            "workspace transport returned a mismatched completion",
+        )),
+    };
+    let source_snapshot = result.map_err(|error| tui_driver_error(&error))?;
+    let presentation = presentation_workspace_snapshot(source_snapshot)
+        .map_err(|error| TuiError::InvalidControlInput(error.to_string()))?;
+    *context.snapshot = presentation.snapshot;
+    let _ = clear_runtime_transient_feedback(context.state, context.safety);
+    context
+        .state
+        .reconcile_presented_snapshot(context.snapshot, presentation.review_fingerprints);
+    *context.initial_refresh_complete = true;
+    *context.last_refresh = completion_time();
+    Ok(true)
+}
+
+fn complete_refresh<T, F>(
+    completion: WorkspaceCompletion,
+    expected_operation_id: super::WorkspaceOperationId,
+    context: &mut CompletionContext<'_, T>,
+    completion_time: F,
+) -> bool
+where
+    T: WorkspaceTransport,
+    F: FnOnce() -> Instant,
+{
+    let result = match completion {
+        WorkspaceCompletion::Refresh {
+            operation_id,
+            result,
+        } if operation_id == expected_operation_id => result.map(|candidate| *candidate),
+        _ => Err(DriverError::new(
+            "workspace transport returned a mismatched completion",
+        )),
+    };
+    let dirty = apply_refresh_result(result, context.snapshot, context.state, context.safety);
+    *context.last_refresh = completion_time();
+    dirty
+}
+
+fn complete_dispatch<T, F>(
+    completion: WorkspaceCompletion,
+    expected_operation_id: super::WorkspaceOperationId,
+    prepared: &PreparedAction,
+    composer_checkpoint: &ComposerCheckpoint,
+    context: &mut CompletionContext<'_, T>,
+    completion_time: F,
+) -> bool
+where
+    T: WorkspaceTransport,
+    F: FnOnce() -> Instant,
+{
+    let result = match completion {
+        WorkspaceCompletion::Dispatch {
+            operation_id,
+            result,
+        } if operation_id == expected_operation_id => result,
+        _ => Err(DriverError::new(
+            "workspace transport returned a mismatched completion",
+        )),
+    };
+    match result {
+        Ok(DispatchOutcome::Accepted(feedback)) => {
+            let mut dirty = prepared.clear_composer_on_success
+                && context.state.clear_composer_if_matches(composer_checkpoint);
+            dirty |= set_authoritative_feedback(context.state, context.safety, feedback);
+            match context
+                .transport
+                .submit(WorkspaceRequest::Refresh(context.snapshot.cursor.clone()))
+            {
+                Ok(operation_id) => {
+                    *context.pending = Some(PendingOperation::PostDispatchRefresh { operation_id });
+                    dirty
                 }
-                Ok(DispatchOutcome::Rejected(feedback)) => {
-                    Ok(set_authoritative_feedback(state, safety, feedback))
+                Err(error) => {
+                    dirty |= degrade_for_refresh(
+                        context.snapshot,
+                        context.state,
+                        context.safety,
+                        "post-dispatch refresh admission failed",
+                        &error.to_string(),
+                    );
+                    *context.last_refresh = completion_time();
+                    dirty
                 }
-                Err(error) => Ok(latch_mutation_uncertainty(
-                    snapshot,
-                    state,
-                    safety,
-                    "dispatch acceptance is uncertain",
-                    &error.to_string(),
-                )),
             }
+        }
+        Ok(DispatchOutcome::Rejected(feedback)) => {
+            set_authoritative_feedback(context.state, context.safety, feedback)
+        }
+        Err(error) => latch_mutation_uncertainty(
+            context.snapshot,
+            context.state,
+            context.safety,
+            "dispatch acceptance is uncertain",
+            &error.to_string(),
+        ),
+    }
+}
+
+fn complete_selection<T: WorkspaceTransport>(
+    completion: WorkspaceCompletion,
+    expected_operation_id: super::WorkspaceOperationId,
+    prepared: &PreparedSelection,
+    selection_checkpoint: SelectionCheckpoint,
+    composer_checkpoint: &ComposerCheckpoint,
+    context: &mut CompletionContext<'_, T>,
+) -> bool {
+    let result = match completion {
+        WorkspaceCompletion::SelectionChanged {
+            operation_id,
+            result,
+        } if operation_id == expected_operation_id => result,
+        _ => Err(DriverError::new(
+            "workspace transport returned a mismatched completion",
+        )),
+    };
+    match result {
+        Ok(()) => {
+            prepared.clear_composer_on_success
+                && context.state.clear_composer_if_matches(composer_checkpoint)
+        }
+        Err(error) => {
+            context.state.restore_selection(selection_checkpoint);
+            latch_mutation_uncertainty(
+                context.snapshot,
+                context.state,
+                context.safety,
+                "selection persistence is uncertain",
+                &error.to_string(),
+            )
         }
     }
 }
@@ -578,15 +784,16 @@ enum RuntimeEffect {
     Exit(WorkspaceExit),
 }
 
+#[cfg(test)]
 fn complete_request<T: WorkspaceTransport>(
     transport: &mut T,
-    request: WorkspaceRequest,
+    request: &WorkspaceRequest,
 ) -> Result<WorkspaceCompletion, DriverError> {
     let operation_id = transport.submit(request.clone())?;
     let completion = transport
         .try_completion()?
         .ok_or_else(|| DriverError::new("workspace transport did not complete admitted request"))?;
-    if completion.matches(operation_id, &request) {
+    if completion.matches(operation_id, request) {
         Ok(completion)
     } else {
         Err(DriverError::new(
@@ -600,7 +807,7 @@ fn refresh_from_transport<T: WorkspaceTransport>(
     transport: &mut T,
     cursor: WorkspaceCursor,
 ) -> Result<WorkspaceSnapshot, DriverError> {
-    match complete_request(transport, WorkspaceRequest::Refresh(cursor))? {
+    match complete_request(transport, &WorkspaceRequest::Refresh(cursor))? {
         WorkspaceCompletion::Refresh { result, .. } => result.map(|snapshot| *snapshot),
         _ => Err(DriverError::new(
             "workspace transport returned a non-refresh completion",
@@ -608,45 +815,37 @@ fn refresh_from_transport<T: WorkspaceTransport>(
     }
 }
 
-fn selection_changed_from_transport<T: WorkspaceTransport>(
-    transport: &mut T,
-    task_id: Option<String>,
-) -> Result<(), DriverError> {
-    match complete_request(transport, WorkspaceRequest::SelectionChanged(task_id))? {
-        WorkspaceCompletion::SelectionChanged { result, .. } => result,
-        _ => Err(DriverError::new(
-            "workspace transport returned a non-selection completion",
-        )),
-    }
-}
-
-fn persist_selection<T: WorkspaceTransport>(
+fn start_selection<T: WorkspaceTransport>(
     prepared: PreparedSelection,
-    transport: &mut T,
-    snapshot: &mut WorkspaceSnapshot,
-    state: &mut WorkspaceState,
     selection_checkpoint: SelectionCheckpoint,
     composer_checkpoint: ComposerCheckpoint,
-    safety: &mut RuntimeSafety,
+    context: &mut RuntimeContext<'_, T>,
 ) -> bool {
-    debug_assert_eq!(state.selected_task(), prepared.task_id.as_deref());
-    if snapshot.read_only_reason.is_some() {
+    debug_assert_eq!(context.state.selected_task(), prepared.task_id.as_deref());
+    if context.snapshot.read_only_reason.is_some() {
         return true;
     }
-    match selection_changed_from_transport(transport, prepared.task_id.clone()) {
-        Ok(()) => {
-            if prepared.clear_composer_on_success {
-                state.clear_composer_if_matches(&composer_checkpoint);
-            }
+    match context
+        .transport
+        .submit(WorkspaceRequest::SelectionChanged(prepared.task_id.clone()))
+    {
+        Ok(operation_id) => {
+            *context.pending = Some(PendingOperation::Selection {
+                operation_id,
+                prepared,
+                selection_checkpoint,
+                composer_checkpoint,
+            });
             true
         }
         Err(error) => {
-            state.restore_selection(selection_checkpoint);
-            latch_mutation_uncertainty(
-                snapshot,
-                state,
-                safety,
-                "selection persistence is uncertain",
+            context.state.restore_selection(selection_checkpoint);
+            *context.last_refresh = context.now;
+            degrade_for_refresh(
+                context.snapshot,
+                context.state,
+                context.safety,
+                "selection persistence admission failed",
                 &error.to_string(),
             )
         }
@@ -669,16 +868,10 @@ fn apply_local_effect(
     }
 }
 
-fn apply_runtime_effect<T: WorkspaceTransport, E: EventSource>(
+fn apply_runtime_effect<T: WorkspaceTransport>(
     effect: UiEffect,
-    transport: &mut T,
-    pending: &mut Option<PendingOperation>,
-    snapshot: &mut WorkspaceSnapshot,
-    state: &mut WorkspaceState,
     composer_checkpoint: ComposerCheckpoint,
-    last_refresh: &mut Instant,
-    safety: &mut RuntimeSafety,
-    events: &E,
+    context: &mut RuntimeContext<'_, T>,
 ) -> RuntimeEffect {
     match effect {
         UiEffect::None => RuntimeEffect::Continue(false),
@@ -691,14 +884,22 @@ fn apply_runtime_effect<T: WorkspaceTransport, E: EventSource>(
             RuntimeEffect::Continue(false)
         }
         UiEffect::Feedback(feedback)
-            if matches!(pending, Some(PendingOperation::InitialRefresh { .. }))
-                && feedback == ActionFeedback::info(INITIAL_REFRESH_PENDING_REASON) =>
+            if matches!(
+                context.pending,
+                Some(PendingOperation::InitialRefresh { .. })
+            ) && feedback == ActionFeedback::info(INITIAL_REFRESH_PENDING_REASON) =>
         {
-            RuntimeEffect::Continue(set_runtime_transient_feedback(state, safety, feedback))
+            RuntimeEffect::Continue(set_runtime_transient_feedback(
+                context.state,
+                context.safety,
+                feedback,
+            ))
         }
-        UiEffect::Feedback(feedback) => {
-            RuntimeEffect::Continue(set_authoritative_feedback(state, safety, feedback))
-        }
+        UiEffect::Feedback(feedback) => RuntimeEffect::Continue(set_authoritative_feedback(
+            context.state,
+            context.safety,
+            feedback,
+        )),
         UiEffect::Dispatch(PreparedAction {
             action: WorkspaceAction::Quit,
             ..
@@ -708,15 +909,15 @@ fn apply_runtime_effect<T: WorkspaceTransport, E: EventSource>(
             clear_composer_on_success,
         }) => {
             if clear_composer_on_success {
-                state.clear_composer();
+                context.state.clear_composer();
             }
             RuntimeEffect::Exit(WorkspaceExit::Administration { task_id, intent })
         }
         UiEffect::Dispatch(prepared) => {
             let request = WorkspaceRequest::Dispatch(prepared.action.clone());
-            match transport.submit(request) {
+            match context.transport.submit(request) {
                 Ok(operation_id) => {
-                    *pending = Some(PendingOperation::Dispatch {
+                    *context.pending = Some(PendingOperation::Dispatch {
                         operation_id,
                         prepared,
                         composer_checkpoint,
@@ -724,11 +925,11 @@ fn apply_runtime_effect<T: WorkspaceTransport, E: EventSource>(
                     RuntimeEffect::Continue(false)
                 }
                 Err(error) => {
-                    *last_refresh = events.now();
+                    *context.last_refresh = context.now;
                     RuntimeEffect::Continue(degrade_for_refresh(
-                        snapshot,
-                        state,
-                        safety,
+                        context.snapshot,
+                        context.state,
+                        context.safety,
                         "dispatch admission failed",
                         &error.to_string(),
                     ))
@@ -1001,7 +1202,7 @@ mod tests {
     use crate::chat::DriverError;
     use crate::chat::{
         ActionFeedback, AdministrationIntent, ComposerTarget, DaemonConnectivity, DispatchOutcome,
-        FeedbackLevel, FocusPane, IntegrationApprovalCard, IntegrationSourceSummary,
+        FeedbackLevel, FocusPane, IntegrationApprovalCard, IntegrationSourceSummary, Overlay,
         PlanApprovalCard, PlanNodeSummary, TaskPrimaryControl, TaskSummary, TimelineEntry,
         UiEffect, WorkspaceAction, WorkspaceCompletion, WorkspaceCursor, WorkspaceDriver,
         WorkspaceOperationId, WorkspaceRequest, WorkspaceSnapshot, WorkspaceState,
@@ -1104,22 +1305,23 @@ mod tests {
         }
 
         fn advance(&self, elapsed: Duration) {
-            let mut clock_elapsed = self
-                .elapsed
-                .lock()
-                .expect("virtual clock must not be poisoned");
+            let mut clock_elapsed = self.elapsed_guard();
             *clock_elapsed = clock_elapsed.saturating_add(elapsed);
         }
 
         fn elapsed(&self) -> Duration {
-            *self
-                .elapsed
-                .lock()
-                .expect("virtual clock must not be poisoned")
+            *self.elapsed_guard()
         }
 
         fn now(&self) -> Instant {
             self.started_at + self.elapsed()
+        }
+
+        fn elapsed_guard(&self) -> std::sync::MutexGuard<'_, Duration> {
+            match self.elapsed.lock() {
+                Ok(elapsed) => elapsed,
+                Err(poisoned) => poisoned.into_inner(),
+            }
         }
     }
 
@@ -1128,6 +1330,8 @@ mod tests {
         operation_ids: crate::chat::WorkspaceOperationIdAllocator,
         completions: VecDeque<(Duration, Duration, Result<WorkspaceCompletion, DriverError>)>,
         submissions: Vec<(Duration, WorkspaceOperationId, WorkspaceRequest)>,
+        submission_attempts: usize,
+        submission_rejections: VecDeque<(usize, DriverError)>,
     }
 
     impl ManualTransport {
@@ -1137,7 +1341,13 @@ mod tests {
                 operation_ids: crate::chat::WorkspaceOperationIdAllocator::default(),
                 completions: VecDeque::new(),
                 submissions: Vec::new(),
+                submission_attempts: 0,
+                submission_rejections: VecDeque::new(),
             }
+        }
+
+        fn reject_submission_number(&mut self, attempt: usize, error: DriverError) {
+            self.submission_rejections.push_back((attempt, error));
         }
 
         fn schedule_at(&mut self, deadline: Duration, completion: WorkspaceCompletion) {
@@ -1179,6 +1389,17 @@ mod tests {
             &mut self,
             request: WorkspaceRequest,
         ) -> Result<crate::chat::WorkspaceOperationId, DriverError> {
+            self.submission_attempts = self.submission_attempts.saturating_add(1);
+            if self
+                .submission_rejections
+                .front()
+                .is_some_and(|(attempt, _)| *attempt == self.submission_attempts)
+            {
+                let Some((_, error)) = self.submission_rejections.pop_front() else {
+                    unreachable!("matching submission rejection disappeared")
+                };
+                return Err(error);
+            }
             let operation_id = self
                 .operation_ids
                 .allocate()
@@ -2007,7 +2228,7 @@ mod tests {
                 (Duration::ZERO, key(KeyCode::Enter, KeyModifiers::NONE)),
                 (
                     Duration::from_millis(25),
-                    key(KeyCode::Enter, KeyModifiers::NONE),
+                    key_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat),
                 ),
                 (
                     Duration::from_millis(25),
@@ -2046,12 +2267,7 @@ mod tests {
             ]
         );
         assert_eq!(state.composer(), "send once");
-        assert_eq!(
-            state.feedback(),
-            Some(&ActionFeedback::warning(
-                "workspace operation is pending; retry after it completes"
-            ))
-        );
+        assert_eq!(state.feedback(), None);
         Ok(())
     }
 
@@ -2273,6 +2489,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn post_accept_refresh_failure_degrades_before_another_submit()
     -> Result<(), Box<dyn std::error::Error>> {
         let clock = VirtualClock::new();
@@ -2659,6 +2876,674 @@ mod tests {
     }
 
     #[test]
+    fn pending_selection_keeps_resize_composer_and_quit_live()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let clock = VirtualClock::new();
+        let mut transport = ManualTransport::new(clock.clone());
+        transport.schedule_at(
+            Duration::ZERO,
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(1),
+                result: Ok(Box::new(snapshot_with_two_tasks())),
+            },
+        );
+        transport.schedule_at(
+            Duration::from_millis(500),
+            WorkspaceCompletion::SelectionChanged {
+                operation_id: WorkspaceOperationId::new(2),
+                result: Ok(()),
+            },
+        );
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let mut terminal = Terminal::with_options(
+            RecordingBackend::new(110, 30, clock.clone(), Arc::clone(&frames)),
+            TerminalOptions {
+                viewport: Viewport::Fixed(Rect::new(0, 0, 110, 30)),
+            },
+        )?;
+        let mut events = ScheduledEvents::with_clock(
+            clock.clone(),
+            [
+                (Duration::ZERO, key(KeyCode::Enter, KeyModifiers::NONE)),
+                (Duration::ZERO, key(KeyCode::Down, KeyModifiers::NONE)),
+                (Duration::ZERO, key(KeyCode::Enter, KeyModifiers::NONE)),
+                (
+                    Duration::from_millis(25),
+                    key(KeyCode::Char('!'), KeyModifiers::NONE),
+                ),
+                (Duration::from_millis(25), Event::Resize(80, 20)),
+                (
+                    Duration::from_millis(25),
+                    key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                ),
+                (
+                    Duration::from_millis(25),
+                    key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                ),
+            ],
+        );
+        let snapshot = snapshot_with_two_tasks();
+        let mut state = WorkspaceState::default();
+        state.select_task(Some("task-a".to_owned()));
+        state.reconcile_snapshot(&snapshot);
+        state.set_composer("/tasks");
+
+        assert_eq!(
+            run_loop_with_transport(&mut transport, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+
+        assert_eq!(clock.elapsed(), Duration::from_millis(100));
+        assert_eq!(state.selected_task(), Some("task-b"));
+        assert_eq!(state.composer(), "/tasks!");
+        assert_eq!(terminal.get_frame().area(), Rect::new(0, 0, 80, 20));
+        assert_eq!(
+            transport
+                .submissions
+                .iter()
+                .map(|(_, _, request)| request.clone())
+                .collect::<Vec<_>>(),
+            [
+                WorkspaceRequest::Refresh(WorkspaceCursor::default()),
+                WorkspaceRequest::SelectionChanged(Some("task-b".to_owned())),
+            ]
+        );
+        let frames = frames
+            .lock()
+            .map_err(|_| io::Error::other("frame log was poisoned"))?;
+        assert!(
+            frames.iter().any(|(at, size)| {
+                *at == Duration::from_millis(50) && *size == Size::new(80, 20)
+            }),
+            "frames: {frames:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn selection_success_clears_only_the_unchanged_tasks_command()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let snapshot = snapshot_with_two_tasks();
+        let clock = VirtualClock::new();
+        let mut transport = ManualTransport::new(clock.clone());
+        transport.schedule_at(
+            Duration::ZERO,
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(1),
+                result: Ok(Box::new(snapshot.clone())),
+            },
+        );
+        transport.schedule_at(
+            Duration::from_millis(100),
+            WorkspaceCompletion::SelectionChanged {
+                operation_id: WorkspaceOperationId::new(2),
+                result: Ok(()),
+            },
+        );
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScheduledEvents::with_clock(
+            clock,
+            [
+                (Duration::ZERO, key(KeyCode::Enter, KeyModifiers::NONE)),
+                (Duration::ZERO, key(KeyCode::Down, KeyModifiers::NONE)),
+                (Duration::ZERO, key(KeyCode::Enter, KeyModifiers::NONE)),
+                (
+                    Duration::from_millis(125),
+                    key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                ),
+                (
+                    Duration::ZERO,
+                    key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                ),
+            ],
+        );
+        let mut state = WorkspaceState::default();
+        state.select_task(Some("task-a".to_owned()));
+        state.reconcile_snapshot(&snapshot);
+        state.set_composer("/tasks");
+
+        assert_eq!(
+            run_loop_with_transport(&mut transport, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+        assert_eq!(state.selected_task(), Some("task-b"));
+        assert_eq!(state.composer(), "");
+
+        let clock = VirtualClock::new();
+        let mut transport = ManualTransport::new(clock.clone());
+        transport.schedule_at(
+            Duration::ZERO,
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(1),
+                result: Ok(Box::new(snapshot.clone())),
+            },
+        );
+        transport.schedule_at(
+            Duration::from_millis(100),
+            WorkspaceCompletion::SelectionChanged {
+                operation_id: WorkspaceOperationId::new(2),
+                result: Ok(()),
+            },
+        );
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScheduledEvents::with_clock(
+            clock,
+            [
+                (Duration::ZERO, key(KeyCode::Enter, KeyModifiers::NONE)),
+                (Duration::ZERO, key(KeyCode::Down, KeyModifiers::NONE)),
+                (Duration::ZERO, key(KeyCode::Enter, KeyModifiers::NONE)),
+                (
+                    Duration::from_millis(25),
+                    key(KeyCode::Char('!'), KeyModifiers::NONE),
+                ),
+                (Duration::from_millis(100), Event::FocusGained),
+                (
+                    Duration::ZERO,
+                    key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                ),
+                (
+                    Duration::ZERO,
+                    key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                ),
+            ],
+        );
+        let mut state = WorkspaceState::default();
+        state.select_task(Some("task-a".to_owned()));
+        state.reconcile_snapshot(&snapshot);
+        state.set_composer("/tasks");
+
+        assert_eq!(
+            run_loop_with_transport(&mut transport, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+        assert_eq!(state.selected_task(), Some("task-b"));
+        assert_eq!(state.composer(), "/tasks!");
+        Ok(())
+    }
+
+    #[test]
+    fn selection_failure_restores_task_but_preserves_newer_draft_and_target()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let clock = VirtualClock::new();
+        let mut transport = ManualTransport::new(clock.clone());
+        let snapshot = snapshot_with_two_tasks();
+        transport.schedule_at(
+            Duration::ZERO,
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(1),
+                result: Ok(Box::new(snapshot.clone())),
+            },
+        );
+        transport.schedule_at(
+            Duration::from_millis(100),
+            WorkspaceCompletion::SelectionChanged {
+                operation_id: WorkspaceOperationId::new(2),
+                result: Err(DriverError::new("selection response lost")),
+            },
+        );
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScheduledEvents::with_clock(
+            clock,
+            [
+                (Duration::ZERO, key(KeyCode::Enter, KeyModifiers::NONE)),
+                (Duration::ZERO, key(KeyCode::Down, KeyModifiers::NONE)),
+                (Duration::ZERO, key(KeyCode::Enter, KeyModifiers::NONE)),
+                (
+                    Duration::from_millis(25),
+                    key(KeyCode::Char('!'), KeyModifiers::NONE),
+                ),
+                (
+                    Duration::ZERO,
+                    key(KeyCode::Char('t'), KeyModifiers::CONTROL),
+                ),
+                (Duration::ZERO, key(KeyCode::Char('a'), KeyModifiers::NONE)),
+                (Duration::from_millis(100), Event::FocusGained),
+                (
+                    Duration::ZERO,
+                    key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                ),
+                (
+                    Duration::ZERO,
+                    key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                ),
+            ],
+        );
+        let mut state = WorkspaceState::default();
+        state.select_task(Some("task-a".to_owned()));
+        state.reconcile_snapshot(&snapshot);
+        state.set_composer("/tasks");
+
+        assert_eq!(
+            run_loop_with_transport(&mut transport, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+        assert_eq!(state.selected_task(), Some("task-a"));
+        assert_eq!(state.composer(), "/tasks!");
+        assert_eq!(state.composer_target(), &ComposerTarget::AllRunning);
+        assert!(rendered(&terminal).contains("READ ONLY"));
+        Ok(())
+    }
+
+    #[test]
+    fn busy_refresh_rejects_mutation_without_losing_the_draft()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let clock = VirtualClock::new();
+        let mut transport = ManualTransport::new(clock.clone());
+        transport.schedule_at(
+            Duration::ZERO,
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(1),
+                result: Ok(Box::new(valid_snapshot())),
+            },
+        );
+        transport.schedule_at(
+            Duration::from_millis(500),
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(2),
+                result: Ok(Box::new(valid_snapshot())),
+            },
+        );
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScheduledEvents::with_clock(
+            clock,
+            [
+                (
+                    Duration::from_millis(225),
+                    key(KeyCode::Enter, KeyModifiers::NONE),
+                ),
+                (
+                    Duration::from_millis(25),
+                    key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                ),
+                (
+                    Duration::ZERO,
+                    key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                ),
+            ],
+        );
+        let mut state = WorkspaceState::default();
+        state.set_composer("do not queue this draft");
+
+        assert_eq!(
+            run_loop_with_transport(&mut transport, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+        assert_eq!(state.composer(), "do not queue this draft");
+        assert_eq!(
+            transport
+                .submissions
+                .iter()
+                .map(|(_, _, request)| request.clone())
+                .collect::<Vec<_>>(),
+            [
+                WorkspaceRequest::Refresh(WorkspaceCursor::default()),
+                WorkspaceRequest::Refresh(WorkspaceCursor::default()),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn busy_operation_blocks_administration_but_not_local_overlays()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let clock = VirtualClock::new();
+        let mut transport = ManualTransport::new(clock.clone());
+        let snapshot = snapshot_with_two_tasks();
+        transport.schedule_at(
+            Duration::ZERO,
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(1),
+                result: Ok(Box::new(snapshot.clone())),
+            },
+        );
+        transport.schedule_at(
+            Duration::from_millis(500),
+            WorkspaceCompletion::SelectionChanged {
+                operation_id: WorkspaceOperationId::new(2),
+                result: Ok(()),
+            },
+        );
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScheduledEvents::with_clock(
+            clock,
+            [
+                (Duration::ZERO, key(KeyCode::Down, KeyModifiers::NONE)),
+                (Duration::ZERO, key(KeyCode::Tab, KeyModifiers::NONE)),
+                (Duration::ZERO, key(KeyCode::Tab, KeyModifiers::NONE)),
+                (Duration::ZERO, key(KeyCode::Tab, KeyModifiers::NONE)),
+                (Duration::ZERO, key(KeyCode::Enter, KeyModifiers::NONE)),
+                (Duration::ZERO, key(KeyCode::F(1), KeyModifiers::NONE)),
+                (
+                    Duration::from_millis(25),
+                    key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                ),
+                (
+                    Duration::ZERO,
+                    key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                ),
+            ],
+        );
+        let mut state = WorkspaceState::default();
+        state.select_task(Some("task-a".to_owned()));
+        state.reconcile_snapshot(&snapshot);
+        state.set_focus(FocusPane::Tasks);
+        state.set_composer("/admin");
+
+        assert_eq!(
+            run_loop_with_transport(&mut transport, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+        assert_eq!(state.overlay(), Some(&Overlay::Help));
+        assert_eq!(state.composer(), "/admin");
+        assert_eq!(
+            transport
+                .submissions
+                .iter()
+                .map(|(_, _, request)| request.clone())
+                .collect::<Vec<_>>(),
+            [
+                WorkspaceRequest::Refresh(WorkspaceCursor::default()),
+                WorkspaceRequest::SelectionChanged(Some("task-b".to_owned())),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn worker_disconnect_classifies_read_and_mutation_failures_separately()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let clock = VirtualClock::new();
+        let mut transport = ManualTransport::new(clock.clone());
+        transport.schedule_at(
+            Duration::ZERO,
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(1),
+                result: Ok(Box::new(valid_snapshot())),
+            },
+        );
+        transport.schedule_error_at(
+            Duration::from_millis(225),
+            DriverError::new("read worker disconnected"),
+        );
+        transport.schedule_at(
+            Duration::from_millis(450),
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(3),
+                result: Ok(Box::new(valid_snapshot())),
+            },
+        );
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScheduledEvents::with_clock(
+            clock,
+            [(
+                Duration::from_millis(460),
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            )],
+        );
+        let mut state = WorkspaceState::default();
+
+        assert_eq!(
+            run_loop_with_transport(&mut transport, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+        assert_eq!(state.feedback(), None);
+        assert!(!rendered(&terminal).contains("READ ONLY"));
+        assert_eq!(transport.submissions.len(), 3);
+
+        let snapshot = snapshot_with_two_tasks();
+        let clock = VirtualClock::new();
+        let mut transport = ManualTransport::new(clock.clone());
+        transport.schedule_at(
+            Duration::ZERO,
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(1),
+                result: Ok(Box::new(snapshot.clone())),
+            },
+        );
+        transport.schedule_error_at(
+            Duration::from_millis(100),
+            DriverError::new("mutation worker disconnected"),
+        );
+        transport.schedule_at(
+            Duration::from_millis(200),
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(3),
+                result: Ok(Box::new(snapshot.clone())),
+            },
+        );
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScheduledEvents::with_clock(
+            clock,
+            [
+                (Duration::ZERO, key(KeyCode::Down, KeyModifiers::NONE)),
+                (
+                    Duration::from_millis(250),
+                    key(KeyCode::Char('q'), KeyModifiers::NONE),
+                ),
+            ],
+        );
+        let mut state = WorkspaceState::default();
+        state.select_task(Some("task-a".to_owned()));
+        state.reconcile_snapshot(&snapshot);
+        state.set_focus(FocusPane::Tasks);
+
+        assert_eq!(
+            run_loop_with_transport(&mut transport, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+        assert_eq!(state.selected_task(), Some("task-a"));
+        assert!(rendered(&terminal).contains("READ ONLY"));
+        assert_eq!(transport.submissions.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn wrong_operation_id_or_kind_fails_closed() -> Result<(), Box<dyn std::error::Error>> {
+        enum ProtocolFault {
+            WrongId,
+            WrongKind,
+        }
+
+        for fault in [ProtocolFault::WrongId, ProtocolFault::WrongKind] {
+            let snapshot = snapshot_with_two_tasks();
+            let clock = VirtualClock::new();
+            let mut transport = ManualTransport::new(clock.clone());
+            transport.schedule_at(
+                Duration::ZERO,
+                WorkspaceCompletion::Refresh {
+                    operation_id: WorkspaceOperationId::new(1),
+                    result: Ok(Box::new(snapshot.clone())),
+                },
+            );
+            let completion = match fault {
+                ProtocolFault::WrongId => WorkspaceCompletion::SelectionChanged {
+                    operation_id: WorkspaceOperationId::new(99),
+                    result: Ok(()),
+                },
+                ProtocolFault::WrongKind => WorkspaceCompletion::Dispatch {
+                    operation_id: WorkspaceOperationId::new(2),
+                    result: Ok(DispatchOutcome::Accepted(ActionFeedback::info(
+                        "must not be applied",
+                    ))),
+                },
+            };
+            transport.schedule_at(Duration::from_millis(100), completion);
+            let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+            let mut events = ScheduledEvents::with_clock(
+                clock,
+                [
+                    (Duration::ZERO, key(KeyCode::Down, KeyModifiers::NONE)),
+                    (
+                        Duration::from_millis(125),
+                        key(KeyCode::Char('q'), KeyModifiers::NONE),
+                    ),
+                ],
+            );
+            let mut state = WorkspaceState::default();
+            state.select_task(Some("task-a".to_owned()));
+            state.reconcile_snapshot(&snapshot);
+            state.set_focus(FocusPane::Tasks);
+
+            assert_eq!(
+                run_loop_with_transport(&mut transport, &mut terminal, &mut events, &mut state)?,
+                WorkspaceExit::Quit
+            );
+            assert_eq!(state.selected_task(), Some("task-a"));
+            assert!(rendered(&terminal).contains("READ ONLY"));
+            assert_eq!(transport.submissions.len(), 2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn quit_drops_pending_completion_authority_without_waiting()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let clock = VirtualClock::new();
+        let mut transport = ManualTransport::new(clock.clone());
+        let snapshot = snapshot_with_two_tasks();
+        transport.schedule_at(
+            Duration::ZERO,
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(1),
+                result: Ok(Box::new(snapshot.clone())),
+            },
+        );
+        transport.schedule_error_at(
+            Duration::from_millis(500),
+            DriverError::new("late completion receiver disconnect"),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScheduledEvents::with_clock(
+            clock.clone(),
+            [
+                (Duration::ZERO, key(KeyCode::Down, KeyModifiers::NONE)),
+                (
+                    Duration::from_millis(25),
+                    key(KeyCode::Char('q'), KeyModifiers::NONE),
+                ),
+            ],
+        );
+        let mut state = WorkspaceState::default();
+        state.select_task(Some("task-a".to_owned()));
+        state.reconcile_snapshot(&snapshot);
+        state.set_focus(FocusPane::Tasks);
+
+        assert_eq!(
+            run_loop_with_transport(&mut transport, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+        assert_eq!(clock.elapsed(), Duration::from_millis(25));
+        assert_eq!(state.selected_task(), Some("task-b"));
+        assert!(!rendered(&terminal).contains("READ ONLY"));
+        assert_eq!(transport.completions.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn selection_admission_failure_restores_selection_without_acceptance_uncertainty()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let clock = VirtualClock::new();
+        let mut transport = ManualTransport::new(clock.clone());
+        let snapshot = snapshot_with_two_tasks();
+        transport.reject_submission_number(
+            2,
+            DriverError::new("selection mailbox unavailable before admission"),
+        );
+        transport.schedule_at(
+            Duration::ZERO,
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(1),
+                result: Ok(Box::new(snapshot.clone())),
+            },
+        );
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScheduledEvents::with_clock(
+            clock,
+            [
+                (Duration::ZERO, key(KeyCode::Down, KeyModifiers::NONE)),
+                (
+                    Duration::from_millis(25),
+                    key(KeyCode::Char('q'), KeyModifiers::NONE),
+                ),
+            ],
+        );
+        let mut state = WorkspaceState::default();
+        state.select_task(Some("task-a".to_owned()));
+        state.reconcile_snapshot(&snapshot);
+        state.set_focus(FocusPane::Tasks);
+
+        assert_eq!(
+            run_loop_with_transport(&mut transport, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+        assert_eq!(state.selected_task(), Some("task-a"));
+        assert!(state.feedback().is_some_and(|feedback| {
+            feedback
+                .message
+                .contains("selection persistence admission failed")
+                && !feedback.message.contains("uncertain")
+        }));
+        assert!(rendered(&terminal).contains("READ ONLY"));
+
+        let clock = VirtualClock::new();
+        let mut transport = ManualTransport::new(clock.clone());
+        let snapshot = snapshot_with_two_tasks();
+        transport.reject_submission_number(
+            2,
+            DriverError::new("selection mailbox unavailable before admission"),
+        );
+        transport.schedule_at(
+            Duration::ZERO,
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(1),
+                result: Ok(Box::new(snapshot.clone())),
+            },
+        );
+        transport.schedule_at(
+            Duration::from_millis(200),
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(2),
+                result: Ok(Box::new(snapshot.clone())),
+            },
+        );
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScheduledEvents::with_clock(
+            clock,
+            [
+                (Duration::ZERO, key(KeyCode::Down, KeyModifiers::NONE)),
+                (
+                    Duration::from_millis(225),
+                    key(KeyCode::Char('q'), KeyModifiers::NONE),
+                ),
+            ],
+        );
+        let mut state = WorkspaceState::default();
+        state.select_task(Some("task-a".to_owned()));
+        state.reconcile_snapshot(&snapshot);
+        state.set_focus(FocusPane::Tasks);
+
+        assert_eq!(
+            run_loop_with_transport(&mut transport, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+        assert_eq!(state.selected_task(), None);
+        assert!(!rendered(&terminal).contains("READ ONLY"));
+        assert_eq!(transport.submission_attempts, 3);
+        assert_eq!(
+            transport
+                .submissions
+                .iter()
+                .map(|(_, _, request)| request.clone())
+                .collect::<Vec<_>>(),
+            [
+                WorkspaceRequest::Refresh(WorkspaceCursor::default()),
+                WorkspaceRequest::Refresh(WorkspaceCursor::default()),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn initial_error_ready_with_quit_is_applied_before_the_event()
     -> Result<(), Box<dyn std::error::Error>> {
         let clock = VirtualClock::new();
@@ -2679,13 +3564,20 @@ mod tests {
             )],
         );
 
-        let error = run_loop_with_transport(
+        let error = match run_loop_with_transport(
             &mut transport,
             &mut terminal,
             &mut events,
             &mut WorkspaceState::default(),
-        )
-        .expect_err("ready initial error must win over simultaneous Quit");
+        ) {
+            Err(error) => error,
+            Ok(exit) => {
+                return Err(format!(
+                    "ready initial error must win over simultaneous Quit, got {exit:?}"
+                )
+                .into());
+            }
+        };
 
         assert!(error.to_string().contains("initial refresh failed"));
         assert_eq!(clock.elapsed(), Duration::from_millis(50));
@@ -3009,13 +3901,19 @@ mod tests {
             [(Duration::from_millis(50), Event::Resize(80, 20))],
         );
 
-        let error = run_loop_with_transport(
+        let error = match run_loop_with_transport(
             &mut transport,
             &mut terminal,
             &mut events,
             &mut WorkspaceState::default(),
-        )
-        .expect_err("initial refresh error must fail session entry");
+        ) {
+            Err(error) => error,
+            Ok(exit) => {
+                return Err(
+                    format!("initial refresh error must fail session entry, got {exit:?}").into(),
+                );
+            }
+        };
 
         assert_eq!(clock.elapsed(), Duration::from_millis(100));
         let displayed = error.to_string();

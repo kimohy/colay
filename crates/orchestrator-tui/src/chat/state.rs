@@ -125,6 +125,11 @@ pub(crate) struct ComposerCheckpoint {
     composer: ComposerBuffer,
 }
 
+enum SelectionChange {
+    Unchanged,
+    Changed(Option<String>),
+}
+
 impl Default for WorkspaceState {
     fn default() -> Self {
         Self {
@@ -495,25 +500,8 @@ impl WorkspaceState {
         if !self.accepts_key_event(key) {
             return UiEffect::None;
         }
-        let is_ctrl_c = key.modifiers.contains(KeyModifiers::CONTROL)
-            && !key.modifiers.contains(KeyModifiers::ALT)
-            && matches!(key.code, KeyCode::Char('c' | 'C'));
-        if is_ctrl_c {
-            if key.kind != KeyEventKind::Press {
-                return UiEffect::None;
-            }
-            if self.composer.is_empty() {
-                return dispatch(WorkspaceAction::Quit, false);
-            }
-            if !self.dirty_draft_quit_confirmation_available(area) {
-                self.disarm_quit_confirmation();
-                return compact_dimension_feedback(area);
-            }
-            if self.quit_armed {
-                return dispatch(WorkspaceAction::Quit, false);
-            }
-            self.quit_armed = true;
-            return UiEffect::Feedback(ActionFeedback::warning(DIRTY_DRAFT_QUIT_WARNING));
+        if let Some(effect) = self.handle_quit_key(key, area) {
+            return effect;
         }
         self.disarm_quit_confirmation();
 
@@ -572,16 +560,12 @@ impl WorkspaceState {
             KeyCode::Char('q') if key.modifiers.is_empty() => {
                 dispatch(WorkspaceAction::Quit, false)
             }
-            KeyCode::Down | KeyCode::Char('j') if self.focus == FocusPane::Tasks => self
-                .move_task_selection(snapshot, true)
-                .map_or(UiEffect::Redraw, |task_id| {
-                    persist_selection(task_id, false)
-                }),
-            KeyCode::Up | KeyCode::Char('k') if self.focus == FocusPane::Tasks => self
-                .move_task_selection(snapshot, false)
-                .map_or(UiEffect::Redraw, |task_id| {
-                    persist_selection(task_id, false)
-                }),
+            KeyCode::Down | KeyCode::Char('j') if self.focus == FocusPane::Tasks => {
+                selection_change_effect(self.move_task_selection(snapshot, true))
+            }
+            KeyCode::Up | KeyCode::Char('k') if self.focus == FocusPane::Tasks => {
+                selection_change_effect(self.move_task_selection(snapshot, false))
+            }
             KeyCode::Down | KeyCode::Char('j') if self.focus == FocusPane::Conversation => {
                 self.conversation_scroll = self.conversation_scroll.saturating_sub(1);
                 UiEffect::Redraw
@@ -598,6 +582,32 @@ impl WorkspaceState {
             }
             _ => UiEffect::None,
         }
+    }
+
+    fn handle_quit_key(&mut self, key: KeyEvent, area: Rect) -> Option<UiEffect> {
+        let is_ctrl_c = key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Char('c' | 'C'));
+        if !is_ctrl_c {
+            return None;
+        }
+        if key.kind != KeyEventKind::Press {
+            return Some(UiEffect::None);
+        }
+        if self.composer.is_empty() {
+            return Some(dispatch(WorkspaceAction::Quit, false));
+        }
+        if !self.dirty_draft_quit_confirmation_available(area) {
+            self.disarm_quit_confirmation();
+            return Some(compact_dimension_feedback(area));
+        }
+        if self.quit_armed {
+            return Some(dispatch(WorkspaceAction::Quit, false));
+        }
+        self.quit_armed = true;
+        Some(UiEffect::Feedback(ActionFeedback::warning(
+            DIRTY_DRAFT_QUIT_WARNING,
+        )))
     }
 
     fn close_confirmation_for_read_only(&mut self, snapshot: &WorkspaceSnapshot) {
@@ -1090,12 +1100,16 @@ impl WorkspaceState {
         &mut self,
         snapshot: &WorkspaceSnapshot,
         forward: bool,
-    ) -> Option<Option<String>> {
+    ) -> SelectionChange {
         let previous_task_id = self.selected_task.clone();
         if snapshot.tasks.is_empty() {
             self.selected_task = None;
             self.selected_task_index = None;
-            return (previous_task_id != self.selected_task).then_some(None);
+            return if previous_task_id == self.selected_task {
+                SelectionChange::Unchanged
+            } else {
+                SelectionChange::Changed(None)
+            };
         }
         let current = self.selected_task_index.unwrap_or(if forward {
             snapshot.tasks.len().saturating_sub(1)
@@ -1111,7 +1125,11 @@ impl WorkspaceState {
         };
         self.selected_task_index = Some(index);
         self.selected_task = snapshot.tasks.get(index).map(|task| task.task_id.clone());
-        (previous_task_id != self.selected_task).then(|| self.selected_task.clone())
+        if previous_task_id == self.selected_task {
+            SelectionChange::Unchanged
+        } else {
+            SelectionChange::Changed(self.selected_task.clone())
+        }
     }
 
     fn submit_composer(&mut self, snapshot: &WorkspaceSnapshot, area: Rect) -> UiEffect {
@@ -1547,6 +1565,13 @@ fn persist_selection(task_id: Option<String>, clear_composer_on_success: bool) -
         task_id,
         clear_composer_on_success,
     })
+}
+
+fn selection_change_effect(change: SelectionChange) -> UiEffect {
+    match change {
+        SelectionChange::Unchanged => UiEffect::Redraw,
+        SelectionChange::Changed(task_id) => persist_selection(task_id, false),
+    }
 }
 
 fn mark_clear_on_success(effect: UiEffect) -> UiEffect {
