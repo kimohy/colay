@@ -12,6 +12,7 @@ import argparse
 import base64
 import binascii
 import codecs
+import ctypes
 import errno
 import fcntl
 import hashlib
@@ -19,9 +20,11 @@ import json
 import os
 import pty
 import re
+import secrets
 import select
 import signal
 import struct
+import stat
 import subprocess
 import sys
 import termios
@@ -36,20 +39,50 @@ SCHEMA_VERSION = "colay.tui-pty-scenario.v1"
 EVIDENCE_SCHEMA_VERSION = "colay.tui-pty-evidence.v1"
 BRACKETED_PASTE_START = b"\x1b[200~"
 BRACKETED_PASTE_END = b"\x1b[201~"
-ALTERNATE_SCREEN_ENTER = b"\x1b[?1049h"
-ALTERNATE_SCREEN_LEAVE = b"\x1b[?1049l"
-BRACKETED_PASTE_ENABLE = b"\x1b[?2004h"
-BRACKETED_PASTE_DISABLE = b"\x1b[?2004l"
-SHOW_CURSOR = b"\x1b[?25h"
 NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 ENVIRONMENT_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 MAX_SCENARIO_BYTES = 1024 * 1024
 MAX_ACTIONS = 256
 MAX_TIMEOUT_MS = 600_000
+MAX_OUTPUT_BYTES = 64 * 1024 * 1024
+MAX_OVERALL_TIMEOUT_MS = 600_000
+NANOSECONDS_PER_SECOND = 1_000_000_000
 
 
 class ScenarioError(RuntimeError):
     """A scenario or PTY contract was violated."""
+
+
+class ScenarioInterrupted(ScenarioError):
+    def __init__(self, signum: int) -> None:
+        self.signum = signum
+        super().__init__(f"interrupted by {signal.Signals(signum).name}")
+
+
+def reject_json_constant(value: str) -> None:
+    raise ScenarioError(f"non-standard JSON constant is forbidden: {value}")
+
+
+def strict_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ScenarioError(f"duplicate object key is forbidden: {key!r}")
+        result[key] = value
+    return result
+
+
+def reject_lone_surrogates(value: Any, context: str = "$") -> None:
+    if isinstance(value, str):
+        if any(0xD800 <= ord(character) <= 0xDFFF for character in value):
+            raise ScenarioError(f"lone surrogate is forbidden at {context}")
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            reject_lone_surrogates(item, f"{context}[{index}]")
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            reject_lone_surrogates(key, f"{context} key")
+            reject_lone_surrogates(item, f"{context}.{key}")
 
 
 def utc_now() -> str:
@@ -58,6 +91,35 @@ def utc_now() -> str:
 
 def sha256_bytes(payload: bytes) -> str:
     return hashlib.sha256(payload).hexdigest()
+
+
+class ScenarioClock:
+    """Single monotonic origin and overall deadline for one scenario."""
+
+    def __init__(self, overall_timeout_ms: int) -> None:
+        self.started_ns = time.monotonic_ns()
+        self.overall_deadline_ns = self.started_ns + overall_timeout_ms * 1_000_000
+
+    @staticmethod
+    def now_ns() -> int:
+        return time.monotonic_ns()
+
+    def offset_ns(self) -> int:
+        return self.now_ns() - self.started_ns
+
+    def deadline_after(self, seconds: float, *, respect_overall: bool = True) -> int:
+        requested = self.now_ns() + int(seconds * NANOSECONDS_PER_SECOND)
+        return min(requested, self.overall_deadline_ns) if respect_overall else requested
+
+    def remaining_seconds(self, deadline_ns: int) -> float:
+        return max(0.0, (deadline_ns - self.now_ns()) / NANOSECONDS_PER_SECOND)
+
+    def overall_expired(self) -> bool:
+        return self.now_ns() >= self.overall_deadline_ns
+
+    def require_remaining(self) -> None:
+        if self.overall_expired():
+            raise ScenarioError("overall_timeout_ms exceeded")
 
 
 def require_object(
@@ -103,6 +165,17 @@ def require_string_list(value: Any, context: str) -> list[str]:
     return [require_string(item, f"{context}[{index}]") for index, item in enumerate(value)]
 
 
+def require_safe_paste_text(value: Any, context: str) -> str:
+    text = require_string(value, context, allow_empty=True)
+    for character in text:
+        codepoint = ord(character)
+        if character == "\x1b" or 0x7F <= codepoint <= 0x9F:
+            raise ScenarioError(f"{context} contains unsafe terminal control")
+        if codepoint < 0x20 and character not in {"\n", "\t"}:
+            raise ScenarioError(f"{context} contains unsafe terminal control")
+    return text
+
+
 def resolved_absolute_path(value: Any, context: str, *, must_exist: bool) -> Path:
     raw = require_string(value, context)
     path = Path(raw)
@@ -119,7 +192,10 @@ def path_is_below(path: Path, roots: list[Path]) -> bool:
 
 
 def checked_scenario_path(value: Any, roots: list[Path], context: str) -> Path:
-    path = resolved_absolute_path(value, context, must_exist=False)
+    raw = require_string(value, context)
+    path = Path(os.path.abspath(raw))
+    if not Path(raw).is_absolute():
+        raise ScenarioError(f"{context} must be absolute")
     if not path_is_below(path, roots):
         raise ScenarioError(f"{context} is outside path_allowlist")
     return path
@@ -146,6 +222,7 @@ def validate_action(
             "condition",
             "contains",
             "absent",
+            "fresh",
             "save_as",
             "timeout_ms",
             "text",
@@ -160,11 +237,18 @@ def validate_action(
     )
     kind = require_string(action["type"], f"actions[{index}].type")
     allowed_by_kind = {
-        "wait_screen": {"type", "contains", "absent", "save_as", "timeout_ms"},
+        "wait_screen": {
+            "type",
+            "contains",
+            "absent",
+            "fresh",
+            "save_as",
+            "timeout_ms",
+        },
         "wait_path": {"type", "path", "condition", "timeout_ms"},
-        "write_utf8": {"type", "text"},
-        "write_base64": {"type", "data"},
-        "bracketed_paste": {"type", "text"},
+        "write_utf8": {"type", "text", "timeout_ms"},
+        "write_base64": {"type", "data", "timeout_ms"},
+        "bracketed_paste": {"type", "text", "timeout_ms"},
         "resize": {"type", "columns", "rows"},
         "create_release": {"type", "path", "content_utf8"},
         "assert_alive": {"type"},
@@ -187,6 +271,8 @@ def validate_action(
             raise ScenarioError(
                 f"actions[{index}] needs at least one positive contains value"
             )
+        if not isinstance(action.get("fresh"), bool):
+            raise ScenarioError(f"actions[{index}].fresh must be a boolean")
         if "timeout_ms" in action:
             action_timeout(action, default_timeout_ms)
         if "save_as" in action:
@@ -208,14 +294,20 @@ def validate_action(
             action_timeout(action, default_timeout_ms)
     elif kind == "write_utf8":
         require_string(action.get("text"), f"actions[{index}].text", allow_empty=True)
+        if "timeout_ms" in action:
+            action_timeout(action, default_timeout_ms)
     elif kind == "write_base64":
         encoded = require_string(action.get("data"), f"actions[{index}].data", allow_empty=True)
         try:
             base64.b64decode(encoded, validate=True)
         except (binascii.Error, ValueError) as error:
             raise ScenarioError(f"actions[{index}].data is not strict base64") from error
+        if "timeout_ms" in action:
+            action_timeout(action, default_timeout_ms)
     elif kind == "bracketed_paste":
-        require_string(action.get("text"), f"actions[{index}].text", allow_empty=True)
+        require_safe_paste_text(action.get("text"), f"actions[{index}].text")
+        if "timeout_ms" in action:
+            action_timeout(action, default_timeout_ms)
     elif kind == "resize":
         require_integer(action.get("columns"), 1, 1000, f"actions[{index}].columns")
         require_integer(action.get("rows"), 1, 500, f"actions[{index}].rows")
@@ -245,9 +337,15 @@ def load_scenario(path: Path) -> tuple[dict[str, Any], str]:
     if len(payload) > MAX_SCENARIO_BYTES:
         raise ScenarioError("scenario exceeds the 1 MiB limit")
     try:
-        raw = json.loads(payload)
+        text = payload.decode("utf-8")
+        raw = json.loads(
+            text,
+            object_pairs_hook=strict_json_object,
+            parse_constant=reject_json_constant,
+        )
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise ScenarioError(f"scenario is not valid UTF-8 JSON: {error}") from error
+    reject_lone_surrogates(raw)
     scenario = require_object(
         raw,
         allowed={
@@ -261,6 +359,8 @@ def load_scenario(path: Path) -> tuple[dict[str, Any], str]:
             "path_allowlist",
             "terminal",
             "default_timeout_ms",
+            "overall_timeout_ms",
+            "max_output_bytes",
             "actions",
             "required_terminal_evidence",
         },
@@ -275,6 +375,8 @@ def load_scenario(path: Path) -> tuple[dict[str, Any], str]:
             "path_allowlist",
             "terminal",
             "default_timeout_ms",
+            "overall_timeout_ms",
+            "max_output_bytes",
             "actions",
             "required_terminal_evidence",
         },
@@ -327,12 +429,20 @@ def load_scenario(path: Path) -> tuple[dict[str, Any], str]:
     raw_roots = require_string_list(scenario["path_allowlist"], "path_allowlist")
     if not raw_roots:
         raise ScenarioError("path_allowlist must not be empty")
-    roots = [
-        resolved_absolute_path(root, f"path_allowlist[{index}]", must_exist=True)
-        for index, root in enumerate(raw_roots)
-    ]
-    if not all(root.is_dir() for root in roots):
-        raise ScenarioError("every path_allowlist entry must be a directory")
+    roots = []
+    for index, raw_root in enumerate(raw_roots):
+        if not Path(raw_root).is_absolute():
+            raise ScenarioError(f"path_allowlist[{index}] must be absolute")
+        root = Path(os.path.abspath(raw_root))
+        try:
+            root_status = os.lstat(root)
+        except OSError as error:
+            raise ScenarioError(
+                f"path_allowlist[{index}] cannot be inspected: {error}"
+            ) from error
+        if stat.S_ISLNK(root_status.st_mode) or not stat.S_ISDIR(root_status.st_mode):
+            raise ScenarioError("every path_allowlist entry must be a real directory")
+        roots.append(root)
     scenario["path_allowlist"] = [str(root) for root in roots]
 
     terminal = require_object(
@@ -346,6 +456,15 @@ def load_scenario(path: Path) -> tuple[dict[str, Any], str]:
     default_timeout_ms = require_integer(
         scenario["default_timeout_ms"], 1, MAX_TIMEOUT_MS, "default_timeout_ms"
     )
+    require_integer(
+        scenario["overall_timeout_ms"],
+        1,
+        MAX_OVERALL_TIMEOUT_MS,
+        "overall_timeout_ms",
+    )
+    require_integer(
+        scenario["max_output_bytes"], 1, MAX_OUTPUT_BYTES, "max_output_bytes"
+    )
 
     evidence = require_object(
         scenario["required_terminal_evidence"],
@@ -355,6 +474,7 @@ def load_scenario(path: Path) -> tuple[dict[str, Any], str]:
             "alternate_screen_left",
             "bracketed_paste_enabled",
             "bracketed_paste_disabled",
+            "cursor_hidden",
             "cursor_shown",
             "restoration_ordered",
             "termios_restored",
@@ -365,6 +485,7 @@ def load_scenario(path: Path) -> tuple[dict[str, Any], str]:
             "alternate_screen_left",
             "bracketed_paste_enabled",
             "bracketed_paste_disabled",
+            "cursor_hidden",
             "cursor_shown",
             "restoration_ordered",
             "termios_restored",
@@ -395,7 +516,12 @@ def load_scenario(path: Path) -> tuple[dict[str, Any], str]:
 
 
 def cell_width(character: str) -> int:
-    if unicodedata.combining(character) or character in ("\ufe0e", "\ufe0f"):
+    codepoint = ord(character)
+    if (
+        unicodedata.combining(character)
+        or character in ("\u200d", "\ufe0e", "\ufe0f")
+        or 0x1F3FB <= codepoint <= 0x1F3FF
+    ):
         return 0
     if unicodedata.east_asian_width(character) in ("W", "F"):
         return 2
@@ -417,6 +543,10 @@ class TerminalScreen:
         self.state = "normal"
         self.sequence = bytearray()
         self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self.revision = 0
+        self.join_next_grapheme = False
+        self.alternate_screen = False
+        self.primary_state: tuple[Any, ...] | None = None
 
     def resize(self, columns: int, rows: int) -> None:
         resized = [[" " for _ in range(columns)] for _ in range(rows)]
@@ -436,6 +566,50 @@ class TerminalScreen:
         self.row = 0
         self.column = 0
 
+    def _prior_base_column(self) -> int | None:
+        prior = self.column - 1
+        while prior >= 0 and self.grid[self.row][prior] == "":
+            prior -= 1
+        return prior if prior >= 0 else None
+
+    def _clear_cell_span(self, column: int) -> None:
+        if not 0 <= column < self.columns:
+            return
+        if self.grid[self.row][column] == "" and column > 0:
+            self.grid[self.row][column - 1] = " "
+            self.grid[self.row][column] = " "
+        elif column + 1 < self.columns and self.grid[self.row][column + 1] == "":
+            self.grid[self.row][column] = " "
+            self.grid[self.row][column + 1] = " "
+
+    def _enter_alternate_screen(self) -> None:
+        if self.alternate_screen:
+            return
+        self.primary_state = (
+            [row.copy() for row in self.grid],
+            self.row,
+            self.column,
+            self.saved,
+            self.scroll_top,
+            self.scroll_bottom,
+        )
+        self.alternate_screen = True
+        self.clear()
+
+    def _leave_alternate_screen(self) -> None:
+        if not self.alternate_screen or self.primary_state is None:
+            return
+        (
+            self.grid,
+            self.row,
+            self.column,
+            self.saved,
+            self.scroll_top,
+            self.scroll_bottom,
+        ) = self.primary_state
+        self.primary_state = None
+        self.alternate_screen = False
+
     def _scroll_up(self, count: int = 1) -> None:
         for _ in range(max(1, count)):
             del self.grid[self.scroll_top]
@@ -454,12 +628,11 @@ class TerminalScreen:
 
     def _put(self, character: str) -> None:
         width = cell_width(character)
-        if width == 0:
-            prior = self.column - 1
-            while prior >= 0 and self.grid[self.row][prior] == "":
-                prior -= 1
-            if prior >= 0:
+        if width == 0 or self.join_next_grapheme:
+            prior = self._prior_base_column()
+            if prior is not None:
                 self.grid[self.row][prior] += character
+            self.join_next_grapheme = character == "\u200d"
             return
         if self.column >= self.columns:
             self.column = 0
@@ -467,6 +640,9 @@ class TerminalScreen:
         if width == 2 and self.column == self.columns - 1:
             self.column = 0
             self._line_feed()
+        self._clear_cell_span(self.column)
+        if width == 2:
+            self._clear_cell_span(self.column + 1)
         self.grid[self.row][self.column] = character
         if width == 2 and self.column + 1 < self.columns:
             self.grid[self.row][self.column + 1] = ""
@@ -581,10 +757,14 @@ class TerminalScreen:
             self.saved = (self.row, self.column)
         elif final == "u":
             self.row, self.column = self.saved
-        elif final in ("h", "l") and private and "1049" in raw and final == "h":
-            self.clear()
+        elif final in ("h", "l") and private and 1049 in values:
+            if final == "h":
+                self._enter_alternate_screen()
+            else:
+                self._leave_alternate_screen()
 
     def feed(self, data: bytes) -> None:
+        before = self.snapshot()
         printable = bytearray()
 
         def flush() -> None:
@@ -661,6 +841,8 @@ class TerminalScreen:
             elif self.state == "osc-escape":
                 self.state = "normal" if byte == ord("\\") else "osc"
         flush()
+        if self.snapshot() != before:
+            self.revision += 1
 
     def snapshot(self) -> str:
         lines = ["".join(cell for cell in row if cell != "").rstrip() for row in self.grid]
@@ -681,27 +863,128 @@ def serial_termios(value: list[Any] | None) -> list[Any] | None:
     return result
 
 
+class TerminalModeTracker:
+    """Incrementally records every terminal mode transition relevant to cleanup."""
+
+    def __init__(self) -> None:
+        self.alternate_screen = False
+        self.bracketed_paste = False
+        self.cursor_visible = True
+        self.transitions: list[dict[str, Any]] = []
+        self.state = "normal"
+        self.sequence = bytearray()
+        self.sequence_start = 0
+        self.offset = 0
+
+    def _record(self, parameter: int, enabled: bool, end: int) -> None:
+        feature: str
+        state: str
+        if parameter in {47, 1047, 1049}:
+            feature = "alternate_screen"
+            state = "entered" if enabled else "left"
+            self.alternate_screen = enabled
+        elif parameter == 2004:
+            feature = "bracketed_paste"
+            state = "enabled" if enabled else "disabled"
+            self.bracketed_paste = enabled
+        elif parameter == 25:
+            feature = "cursor"
+            state = "shown" if enabled else "hidden"
+            self.cursor_visible = enabled
+        else:
+            return
+        self.transitions.append(
+            {
+                "sequence": len(self.transitions) + 1,
+                "feature": feature,
+                "state": state,
+                "raw_start": self.sequence_start,
+                "raw_end": end,
+            }
+        )
+
+    def _finish_csi(self, final: int, end: int) -> None:
+        if final not in (ord("h"), ord("l")) or not self.sequence.startswith(b"?"):
+            return
+        enabled = final == ord("h")
+        for raw_parameter in self.sequence[1:].split(b";"):
+            try:
+                parameter = int(raw_parameter)
+            except ValueError:
+                continue
+            self._record(parameter, enabled, end)
+
+    def feed(self, payload: bytes) -> None:
+        for byte in payload:
+            current = self.offset
+            self.offset += 1
+            if self.state == "normal":
+                if byte == 0x1B:
+                    self.sequence_start = current
+                    self.state = "escape"
+            elif self.state == "escape":
+                if byte == ord("["):
+                    self.sequence.clear()
+                    self.state = "csi"
+                elif byte == 0x1B:
+                    self.sequence_start = current
+                else:
+                    self.state = "normal"
+            elif self.state == "csi":
+                if 0x40 <= byte <= 0x7E:
+                    self._finish_csi(byte, self.offset)
+                    self.sequence.clear()
+                    self.state = "normal"
+                elif len(self.sequence) < 128:
+                    self.sequence.append(byte)
+                else:
+                    self.sequence.clear()
+                    self.state = "normal"
+
+
 class PtySession:
-    def __init__(self, scenario: dict[str, Any]) -> None:
+    def __init__(self, scenario: dict[str, Any], clock: ScenarioClock) -> None:
         columns = scenario["terminal"]["columns"]
         rows = scenario["terminal"]["rows"]
+        self.clock = clock
         self.screen = TerminalScreen(columns, rows)
+        self.terminal_modes = TerminalModeTracker()
+        self.last_screen_match_revision = 0
         self.raw = bytearray()
         self.chunks: list[dict[str, Any]] = []
-        self.started_ns = time.monotonic_ns()
-        self.master, self.slave = pty.openpty()
+        self.max_output_bytes = scenario["max_output_bytes"]
+        self.output_limit_exceeded = False
+        self.master = -1
+        self.slave = -1
+        self.process: subprocess.Popen[bytes] | None = None
         self.closed = False
-        self._set_window(columns, rows, signal_child=False)
-        self.termios_before = termios.tcgetattr(self.slave)
+        self.cleanup = {
+            "term_sent": False,
+            "kill_sent": False,
+            "reaped": False,
+            "fds_closed": False,
+        }
+        self.cleanup_complete = False
+        self.termios_before: list[Any] | None = None
         self.termios_raw: list[Any] | None = None
         self.termios_after: list[Any] | None = None
+        parent_process_id = os.getpid()
 
         def child_setup() -> None:
+            libc = ctypes.CDLL(None, use_errno=True)
+            if libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0:
+                error_number = ctypes.get_errno()
+                raise OSError(error_number, os.strerror(error_number))
+            if os.getppid() != parent_process_id:
+                os._exit(125)
             os.setsid()
             fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
-        command = [scenario["executable"], *scenario["args"]]
         try:
+            self.master, self.slave = pty.openpty()
+            self._set_window(columns, rows, signal_child=False)
+            self.termios_before = termios.tcgetattr(self.slave)
+            command = [scenario["executable"], *scenario["args"]]
             self.process = subprocess.Popen(
                 command,
                 cwd=scenario["cwd"],
@@ -712,15 +995,32 @@ class PtySession:
                 close_fds=True,
                 preexec_fn=child_setup,
             )
-        except Exception:
-            os.close(self.master)
-            os.close(self.slave)
-            self.closed = True
+            os.set_blocking(self.master, False)
+        except BaseException:
+            self._rollback_init()
             raise
-        os.set_blocking(self.master, False)
+
+    def _rollback_init(self) -> None:
+        if self.process is not None and self.process.poll() is None:
+            try:
+                os.killpg(self.process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                self.process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+        for descriptor in (self.master, self.slave):
+            if descriptor >= 0:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
+        self.closed = True
+        self.cleanup["fds_closed"] = True
 
     def offset_ns(self) -> int:
-        return time.monotonic_ns() - self.started_ns
+        return self.clock.offset_ns()
 
     def _observe_termios(self) -> None:
         try:
@@ -745,21 +1045,35 @@ class PtySession:
             }
         )
         self.screen.feed(payload)
+        self.terminal_modes.feed(payload)
 
-    def pump(self, duration: float = 0.05) -> None:
-        deadline = time.monotonic() + duration
+    def _record_bounded_chunk(self, payload: bytes) -> None:
+        remaining = self.max_output_bytes - len(self.raw)
+        if len(payload) <= remaining:
+            self._record_chunk(payload)
+            return
+        if remaining > 0:
+            self._record_chunk(payload[:remaining])
+        self.output_limit_exceeded = True
+        raise ScenarioError("max_output_bytes exceeded")
+
+    def pump(self, duration: float = 0.05, *, respect_overall: bool = True) -> None:
+        deadline_ns = self.clock.deadline_after(
+            duration, respect_overall=respect_overall
+        )
         first = True
-        while first or time.monotonic() < deadline:
+        while first or self.clock.now_ns() < deadline_ns:
             first = False
             self._observe_termios()
-            remaining = max(0.0, deadline - time.monotonic())
+            remaining = self.clock.remaining_seconds(deadline_ns)
             readable, _, _ = select.select([self.master], [], [], min(0.02, remaining))
             if not readable:
                 if remaining <= 0:
                     break
                 continue
             try:
-                payload = os.read(self.master, 65536)
+                available = self.max_output_bytes - len(self.raw)
+                payload = os.read(self.master, min(65536, available + 1))
             except BlockingIOError:
                 continue
             except OSError as error:
@@ -768,7 +1082,7 @@ class PtySession:
                 raise
             if not payload:
                 break
-            self._record_chunk(payload)
+            self._record_bounded_chunk(payload)
         self._observe_termios()
 
     def wait_for(
@@ -778,33 +1092,69 @@ class PtySession:
         label: str,
         timeout: float,
     ) -> None:
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
+        assert self.process is not None
+        deadline_ns = self.clock.deadline_after(timeout)
+        while self.clock.now_ns() < deadline_ns:
             self.pump(0.05)
             if predicate():
                 return
             status = self.process.poll()
             if status is not None:
                 raise ScenarioError(f"{label}: child exited early with {status}")
+        if self.clock.overall_expired():
+            raise ScenarioError("overall_timeout_ms exceeded")
         raise ScenarioError(f"{label}: timed out")
 
     def assert_alive(self) -> None:
+        assert self.process is not None
+        self.clock.require_remaining()
         self.pump(0.02)
+        self.clock.require_remaining()
         status = self.process.poll()
         if status is not None:
             raise ScenarioError(f"child exited early with {status}")
 
-    def write(self, payload: bytes) -> None:
+    def write(self, payload: bytes, *, timeout: float) -> dict[str, int]:
         self.assert_alive()
+        assert self.process is not None
+        deadline_ns = self.clock.deadline_after(timeout)
         offset = 0
+        attempts = 0
+        chunks_before = len(self.chunks)
         while offset < len(payload):
-            offset += os.write(self.master, payload[offset:])
+            remaining = self.clock.remaining_seconds(deadline_ns)
+            if remaining <= 0:
+                if self.clock.overall_expired():
+                    raise ScenarioError("overall_timeout_ms exceeded")
+                raise ScenarioError("PTY write timed out")
+            readable, writable, _ = select.select(
+                [self.master], [self.master], [], min(0.02, remaining)
+            )
+            if readable:
+                self.pump(0.0)
+            if writable:
+                attempts += 1
+                try:
+                    written = os.write(self.master, payload[offset : offset + 65536])
+                except (BlockingIOError, InterruptedError):
+                    continue
+                if written <= 0:
+                    raise ScenarioError("PTY write made no progress")
+                offset += written
+            status = self.process.poll()
+            if status is not None and offset < len(payload):
+                raise ScenarioError(f"PTY write: child exited early with {status}")
+        return {
+            "bytes_written": offset,
+            "write_attempts": attempts,
+            "output_chunks_pumped": len(self.chunks) - chunks_before,
+        }
 
     def _set_window(self, columns: int, rows: int, *, signal_child: bool = True) -> None:
         packed = struct.pack("HHHH", rows, columns, 0, 0)
         fcntl.ioctl(self.slave, termios.TIOCSWINSZ, packed)
         self.screen.resize(columns, rows)
-        if signal_child and hasattr(self, "process") and self.process.poll() is None:
+        if signal_child and self.process is not None and self.process.poll() is None:
             os.killpg(self.process.pid, signal.SIGWINCH)
 
     def resize(self, columns: int, rows: int) -> None:
@@ -812,8 +1162,9 @@ class PtySession:
         self._set_window(columns, rows)
 
     def wait_exit(self, *, expected: int, timeout: float) -> int:
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
+        assert self.process is not None
+        deadline_ns = self.clock.deadline_after(timeout)
+        while self.clock.now_ns() < deadline_ns:
             self.pump(0.05)
             status = self.process.poll()
             if status is not None:
@@ -824,68 +1175,247 @@ class PtySession:
                         f"child exit code {status} did not match expected {expected}"
                     )
                 return status
+        if self.clock.overall_expired():
+            raise ScenarioError("overall_timeout_ms exceeded")
         raise ScenarioError("wait_exit: timed out")
 
     def stop_if_running(self) -> None:
-        if self.process.poll() is not None:
-            self.pump(0.10)
-        else:
+        if self.cleanup_complete:
+            return
+        assert self.process is not None
+        status = self.process.poll()
+        if status is None:
             try:
                 os.killpg(self.process.pid, signal.SIGTERM)
             except ProcessLookupError:
                 pass
+            else:
+                self.cleanup["term_sent"] = True
             try:
-                self.process.wait(timeout=1)
+                self.process.wait(timeout=0.5)
             except subprocess.TimeoutExpired:
+                pass
+            try:
+                os.killpg(self.process.pid, 0)
+            except ProcessLookupError:
+                group_exists = False
+            else:
+                group_exists = True
+            if group_exists:
                 try:
                     os.killpg(self.process.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+                else:
+                    self.cleanup["kill_sent"] = True
+            try:
                 self.process.wait(timeout=1)
-            self.pump(0.10)
+            except subprocess.TimeoutExpired as error:
+                raise ScenarioError("failed to reap PTY child after SIGKILL") from error
+        else:
+            self.process.wait(timeout=0)
+        self.cleanup["reaped"] = self.process.returncode is not None
+        if not self.output_limit_exceeded:
+            self.pump(0.10, respect_overall=False)
         if self.termios_after is None:
             try:
                 self.termios_after = termios.tcgetattr(self.slave)
             except termios.error:
                 self.termios_after = None
+        self.cleanup_complete = True
 
     def close(self) -> None:
         if self.closed:
             return
-        self.stop_if_running()
-        os.close(self.master)
-        os.close(self.slave)
-        self.closed = True
+        failure: BaseException | None = None
+        try:
+            self.stop_if_running()
+        except BaseException as error:
+            failure = error
+        finally:
+            for descriptor in (self.master, self.slave):
+                if descriptor >= 0:
+                    try:
+                        os.close(descriptor)
+                    except OSError as error:
+                        if failure is None:
+                            failure = error
+            self.closed = True
+            self.cleanup["fds_closed"] = True
+        if failure is not None:
+            raise failure
 
 
-def path_condition(path: Path, condition: str) -> bool:
-    if condition == "absent":
-        return not path.exists() and not path.is_symlink()
-    if condition == "exists":
-        return path.exists()
+DIRECTORY_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+RENAME_NOREPLACE = 1
+
+
+def open_absolute_directory_nofollow(path: Path) -> int:
+    descriptor = os.open("/", DIRECTORY_OPEN_FLAGS)
     try:
-        return path.is_file() and path.stat().st_size > 0
-    except OSError:
-        return False
-
-
-def write_exclusive(path: Path, payload: bytes) -> None:
-    if not path.parent.is_dir():
-        raise ScenarioError(f"release parent does not exist: {path.parent}")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    try:
-        descriptor = os.open(path, flags, 0o600)
-    except OSError as error:
-        raise ScenarioError(f"cannot create release file {path}: {error}") from error
-    try:
-        offset = 0
-        while offset < len(payload):
-            offset += os.write(descriptor, payload[offset:])
-        os.fsync(descriptor)
-    finally:
+        for component in path.parts[1:]:
+            try:
+                next_descriptor = os.open(
+                    component,
+                    DIRECTORY_OPEN_FLAGS,
+                    dir_fd=descriptor,
+                )
+            except OSError as error:
+                if error.errno in {errno.ELOOP, errno.ENOTDIR}:
+                    raise ScenarioError(
+                        f"symbolic-link path component is forbidden: {path}"
+                    ) from error
+                raise
+            os.close(descriptor)
+            descriptor = next_descriptor
+        return descriptor
+    except Exception:
         os.close(descriptor)
+        raise
+
+
+class PinnedPaths:
+    """Pinned allowlist directory descriptors used for every scenario path lookup."""
+
+    def __init__(self, roots: list[Path]) -> None:
+        self.roots: list[tuple[Path, int]] = []
+        try:
+            for root in sorted(roots, key=lambda item: len(item.parts), reverse=True):
+                self.roots.append((root, open_absolute_directory_nofollow(root)))
+        except Exception:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        while self.roots:
+            _, descriptor = self.roots.pop()
+            os.close(descriptor)
+
+    def _relative(self, path: Path) -> tuple[int, tuple[str, ...]]:
+        for root, descriptor in self.roots:
+            try:
+                relative = path.relative_to(root)
+            except ValueError:
+                continue
+            if not relative.parts:
+                raise ScenarioError(f"path must name an entry below allowlist root: {path}")
+            return descriptor, relative.parts
+        raise ScenarioError(f"path is outside pinned path_allowlist: {path}")
+
+    def open_parent(self, path: Path) -> tuple[int, str]:
+        root_descriptor, parts = self._relative(path)
+        descriptor = os.dup(root_descriptor)
+        try:
+            for component in parts[:-1]:
+                try:
+                    next_descriptor = os.open(
+                        component,
+                        DIRECTORY_OPEN_FLAGS,
+                        dir_fd=descriptor,
+                    )
+                except OSError as error:
+                    if error.errno in {errno.ELOOP, errno.ENOTDIR}:
+                        raise ScenarioError(
+                            f"symbolic-link path component is forbidden: {path}"
+                        ) from error
+                    raise
+                os.close(descriptor)
+                descriptor = next_descriptor
+            return descriptor, parts[-1]
+        except Exception:
+            os.close(descriptor)
+            raise
+
+    def path_condition(self, path: Path, condition: str) -> bool:
+        try:
+            parent, name = self.open_parent(path)
+        except FileNotFoundError:
+            return condition == "absent"
+        try:
+            try:
+                status = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                return condition == "absent"
+            if stat.S_ISLNK(status.st_mode):
+                raise ScenarioError(f"symbolic-link path entry is forbidden: {path}")
+            if condition == "absent":
+                return False
+            if condition == "exists":
+                return True
+            return stat.S_ISREG(status.st_mode) and status.st_size > 0
+        finally:
+            os.close(parent)
+
+    @staticmethod
+    def _rename_no_replace(parent: int, source: str, target: str) -> None:
+        libc = ctypes.CDLL(None, use_errno=True)
+        renameat2 = getattr(libc, "renameat2", None)
+        if renameat2 is not None:
+            renameat2.argtypes = [
+                ctypes.c_int,
+                ctypes.c_char_p,
+                ctypes.c_int,
+                ctypes.c_char_p,
+                ctypes.c_uint,
+            ]
+            renameat2.restype = ctypes.c_int
+            result = renameat2(
+                parent,
+                os.fsencode(source),
+                parent,
+                os.fsencode(target),
+                RENAME_NOREPLACE,
+            )
+            if result == 0:
+                return
+            error_number = ctypes.get_errno()
+            if error_number not in {errno.ENOSYS, errno.EINVAL}:
+                raise OSError(error_number, os.strerror(error_number), target)
+        os.link(
+            source,
+            target,
+            src_dir_fd=parent,
+            dst_dir_fd=parent,
+            follow_symlinks=False,
+        )
+        os.unlink(source, dir_fd=parent)
+
+    def publish_no_replace(self, path: Path, payload: bytes) -> None:
+        parent, target = self.open_parent(path)
+        temporary = f".colay-pty-release-{os.getpid()}-{secrets.token_hex(8)}"
+        temporary_exists = False
+        descriptor: int | None = None
+        try:
+            try:
+                os.stat(target, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise ScenarioError(f"release target already exists: {path}")
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW
+            descriptor = os.open(temporary, flags, 0o600, dir_fd=parent)
+            temporary_exists = True
+            offset = 0
+            while offset < len(payload):
+                offset += os.write(descriptor, payload[offset:])
+            os.fsync(descriptor)
+            os.close(descriptor)
+            descriptor = None
+            try:
+                self._rename_no_replace(parent, temporary, target)
+            except FileExistsError as error:
+                raise ScenarioError(f"release target already exists: {path}") from error
+            temporary_exists = False
+            os.fsync(parent)
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+            if temporary_exists:
+                try:
+                    os.unlink(temporary, dir_fd=parent)
+                except FileNotFoundError:
+                    pass
+            os.close(parent)
 
 
 def write_new_file(path: Path, payload: bytes, mode: int = 0o600) -> None:
@@ -912,7 +1442,9 @@ def run_action(
     session: PtySession,
     action: dict[str, Any],
     *,
+    record: dict[str, Any],
     roots: list[Path],
+    pinned_paths: PinnedPaths,
     default_timeout_ms: int,
     evidence_dir: Path,
 ) -> dict[str, Any] | None:
@@ -920,10 +1452,14 @@ def run_action(
     if kind == "wait_screen":
         contains = action.get("contains", [])
         absent = action.get("absent", [])
+        revision_floor = session.last_screen_match_revision if action["fresh"] else -1
+        record["screen_revision_floor"] = revision_floor
 
         def matches() -> bool:
             screen = session.screen.snapshot()
-            return all(value in screen for value in contains) and all(
+            return session.screen.revision > revision_floor and all(
+                value in screen for value in contains
+            ) and all(
                 value not in screen for value in absent
             )
 
@@ -932,28 +1468,48 @@ def run_action(
             label="wait_screen",
             timeout=action_timeout(action, default_timeout_ms),
         )
+        session.last_screen_match_revision = session.screen.revision
+        record["screen_revision_matched"] = session.screen.revision
         if "save_as" in action:
             return save_screen(evidence_dir, action["save_as"], session.screen.snapshot())
     elif kind == "wait_path":
         path = checked_scenario_path(action["path"], roots, "wait_path.path")
         session.wait_for(
-            lambda: path_condition(path, action["condition"]),
+            lambda: pinned_paths.path_condition(path, action["condition"]),
             label=f"wait_path {action['condition']}",
             timeout=action_timeout(action, default_timeout_ms),
         )
     elif kind == "write_utf8":
-        session.write(action["text"].encode("utf-8"))
+        record.update(
+            session.write(
+                action["text"].encode("utf-8"),
+                timeout=action_timeout(action, default_timeout_ms),
+            )
+        )
     elif kind == "write_base64":
-        session.write(base64.b64decode(action["data"], validate=True))
+        record.update(
+            session.write(
+                base64.b64decode(action["data"], validate=True),
+                timeout=action_timeout(action, default_timeout_ms),
+            )
+        )
     elif kind == "bracketed_paste":
-        session.write(
-            BRACKETED_PASTE_START + action["text"].encode("utf-8") + BRACKETED_PASTE_END
+        session.pump(0.0)
+        if not session.terminal_modes.bracketed_paste:
+            raise ScenarioError("bracketed paste mode is not enabled")
+        record.update(
+            session.write(
+                BRACKETED_PASTE_START
+                + action["text"].encode("utf-8")
+                + BRACKETED_PASTE_END,
+                timeout=action_timeout(action, default_timeout_ms),
+            )
         )
     elif kind == "resize":
         session.resize(action["columns"], action["rows"])
     elif kind == "create_release":
         path = checked_scenario_path(action["path"], roots, "create_release.path")
-        write_exclusive(path, action["content_utf8"].encode("utf-8"))
+        pinned_paths.publish_no_replace(path, action["content_utf8"].encode("utf-8"))
     elif kind == "assert_alive":
         session.assert_alive()
     elif kind == "wait_exit":
@@ -967,38 +1523,77 @@ def run_action(
 
 
 def terminal_evidence(session: PtySession) -> dict[str, Any]:
-    raw = bytes(session.raw)
+    transitions = [dict(transition) for transition in session.terminal_modes.transitions]
+
+    def matching(feature: str, state: str) -> list[dict[str, Any]]:
+        return [
+            transition
+            for transition in transitions
+            if transition["feature"] == feature and transition["state"] == state
+        ]
+
+    entered = matching("alternate_screen", "entered")
+    left = matching("alternate_screen", "left")
+    paste_enabled = matching("bracketed_paste", "enabled")
+    paste_disabled = matching("bracketed_paste", "disabled")
+    cursor_hidden = matching("cursor", "hidden")
+    cursor_shown = matching("cursor", "shown")
     protocol_offsets = {
-        "alternate_screen_entered": raw.find(ALTERNATE_SCREEN_ENTER),
-        "alternate_screen_left": raw.rfind(ALTERNATE_SCREEN_LEAVE),
-        "bracketed_paste_enabled": raw.find(BRACKETED_PASTE_ENABLE),
-        "bracketed_paste_disabled": raw.rfind(BRACKETED_PASTE_DISABLE),
-        "cursor_shown": raw.rfind(SHOW_CURSOR),
+        "alternate_screen_entered": entered[0]["raw_start"] if entered else None,
+        "alternate_screen_left": left[-1]["raw_start"] if left else None,
+        "bracketed_paste_enabled": (
+            paste_enabled[0]["raw_start"] if paste_enabled else None
+        ),
+        "bracketed_paste_disabled": (
+            paste_disabled[-1]["raw_start"] if paste_disabled else None
+        ),
+        "cursor_hidden": cursor_hidden[0]["raw_start"] if cursor_hidden else None,
+        "cursor_shown": cursor_shown[-1]["raw_start"] if cursor_shown else None,
     }
-    protocol_offsets = {
-        key: value if value >= 0 else None for key, value in protocol_offsets.items()
+    expected_transitions_present = all(
+        (entered, left, paste_enabled, paste_disabled, cursor_hidden, cursor_shown)
+    )
+    final_state = {
+        "alternate_screen": session.terminal_modes.alternate_screen,
+        "bracketed_paste": session.terminal_modes.bracketed_paste,
+        "cursor_visible": session.terminal_modes.cursor_visible,
     }
-    restoration_offsets = (
-        protocol_offsets["alternate_screen_entered"],
-        protocol_offsets["bracketed_paste_enabled"],
-        protocol_offsets["bracketed_paste_disabled"],
-        protocol_offsets["alternate_screen_left"],
-        protocol_offsets["cursor_shown"],
-    )
-    restoration_ordered = all(offset is not None for offset in restoration_offsets) and (
-        restoration_offsets[0] < restoration_offsets[3]
-        and restoration_offsets[1] < restoration_offsets[2]
-        and restoration_offsets[2] < restoration_offsets[3] < restoration_offsets[4]
-    )
+    final_states_restored = final_state == {
+        "alternate_screen": False,
+        "bracketed_paste": False,
+        "cursor_visible": True,
+    }
+    restoration_ordered = bool(expected_transitions_present and final_states_restored)
+    if restoration_ordered:
+        restoration_ordered = bool(
+            entered[0]["raw_start"] < left[-1]["raw_start"]
+            and paste_enabled[0]["raw_start"] < paste_disabled[-1]["raw_start"]
+            and cursor_hidden[0]["raw_start"] < cursor_shown[-1]["raw_start"]
+            and paste_disabled[-1]["raw_start"]
+            < left[-1]["raw_start"]
+            < cursor_shown[-1]["raw_start"]
+        )
+    raw_flags = {"icanon": None, "echo": None}
+    if session.termios_raw is not None:
+        local_flags = session.termios_raw[3]
+        raw_flags = {
+            "icanon": bool(local_flags & termios.ICANON),
+            "echo": bool(local_flags & termios.ECHO),
+        }
+    raw_mode_observed = raw_flags == {"icanon": False, "echo": False}
     return {
-        "raw_mode_observed": session.termios_raw is not None,
-        "alternate_screen_entered": protocol_offsets["alternate_screen_entered"] is not None,
-        "alternate_screen_left": protocol_offsets["alternate_screen_left"] is not None,
-        "bracketed_paste_enabled": protocol_offsets["bracketed_paste_enabled"] is not None,
-        "bracketed_paste_disabled": protocol_offsets["bracketed_paste_disabled"] is not None,
+        "raw_mode_observed": raw_mode_observed,
+        "raw_flags": raw_flags,
+        "alternate_screen_entered": bool(entered),
+        "alternate_screen_left": bool(left),
+        "bracketed_paste_enabled": bool(paste_enabled),
+        "bracketed_paste_disabled": bool(paste_disabled),
+        "cursor_hidden": bool(cursor_hidden),
         "cursor_shown": protocol_offsets["cursor_shown"] is not None,
         "restoration_ordered": restoration_ordered,
         "termios_restored": session.termios_after == session.termios_before,
+        "final_state": final_state,
+        "transitions": transitions,
         "protocol_offsets": protocol_offsets,
         "termios_before": serial_termios(session.termios_before),
         "termios_raw": serial_termios(session.termios_raw),
@@ -1060,10 +1655,15 @@ def run_scenario(
     evidence_dir: Path,
 ) -> dict[str, Any]:
     scenario, scenario_sha256 = load_scenario(scenario_path)
-    evidence_dir = prepare_evidence_directory(evidence_dir)
     roots = [Path(root) for root in scenario["path_allowlist"]]
+    pinned_paths = PinnedPaths(roots)
+    try:
+        evidence_dir = prepare_evidence_directory(evidence_dir)
+    except Exception:
+        pinned_paths.close()
+        raise
+    clock = ScenarioClock(scenario["overall_timeout_ms"])
     started_at = utc_now()
-    started_ns = time.monotonic_ns()
     metadata: dict[str, Any] = {
         "schema_version": EVIDENCE_SCHEMA_VERSION,
         "scenario_schema_version": scenario["schema_version"],
@@ -1073,33 +1673,60 @@ def run_scenario(
         "started_at_utc": started_at,
         "command": {
             "executable": scenario["executable"],
-            "args": scenario["args"],
+            "argument_count": len(scenario["args"]),
             "cwd": scenario["cwd"],
             "environment_keys": sorted(scenario["environment"]),
         },
         "initial_terminal": dict(scenario["terminal"]),
+        "limits": {
+            "max_output_bytes": scenario["max_output_bytes"],
+            "overall_timeout_ms": scenario["overall_timeout_ms"],
+            "output_limit_exceeded": False,
+        },
         "actions": [],
     }
     session: PtySession | None = None
     failure: Exception | None = None
+    previous_handlers: dict[int, Any] = {}
+
+    def interrupt_handler(signum: int, _frame: Any) -> None:
+        raise ScenarioInterrupted(signum)
+
+    for interrupt_signal in (signal.SIGTERM, signal.SIGINT):
+        previous_handlers[interrupt_signal] = signal.getsignal(interrupt_signal)
+        signal.signal(interrupt_signal, interrupt_handler)
+
+    def finish_last_action() -> None:
+        if session is None or not metadata["actions"]:
+            return
+        record = metadata["actions"][-1]
+        record["raw_end"] = len(session.raw)
+        record["finished_offset_ns"] = clock.offset_ns()
+        record["duration_ns"] = (
+            record["finished_offset_ns"] - record["started_offset_ns"]
+        )
+
     try:
-        session = PtySession(scenario)
+        session = PtySession(scenario, clock)
         for index, action in enumerate(scenario["actions"]):
-            session.pump(0.0)
-            action_started = time.monotonic_ns()
+            clock.require_remaining()
+            action_started = clock.now_ns()
             record: dict[str, Any] = {
                 "index": index,
                 "type": action["type"],
                 "status": "running",
-                "started_offset_ns": action_started - started_ns,
+                "started_offset_ns": action_started - clock.started_ns,
                 "raw_start": len(session.raw),
             }
             metadata["actions"].append(record)
             try:
+                session.pump(0.0)
                 screen_artifact = run_action(
                     session,
                     action,
+                    record=record,
                     roots=roots,
+                    pinned_paths=pinned_paths,
                     default_timeout_ms=scenario["default_timeout_ms"],
                     evidence_dir=evidence_dir,
                 )
@@ -1112,9 +1739,10 @@ def run_scenario(
             finally:
                 session.pump(0.0)
                 record["raw_end"] = len(session.raw)
-                record["finished_offset_ns"] = time.monotonic_ns() - started_ns
+                record["finished_offset_ns"] = clock.offset_ns()
                 record["duration_ns"] = record["finished_offset_ns"] - record["started_offset_ns"]
         session.stop_if_running()
+        finish_last_action()
         actual_evidence = terminal_evidence(session)
         metadata["terminal_evidence"] = actual_evidence
         missing = [
@@ -1130,19 +1758,48 @@ def run_scenario(
         failure = error
         metadata["status"] = "failed"
         metadata["error"] = f"{type(error).__name__}: {error}"
+        if isinstance(error, ScenarioInterrupted):
+            metadata["interrupted_signal"] = signal.Signals(error.signum).name
         if session is not None:
             session.stop_if_running()
+            finish_last_action()
             metadata["terminal_evidence"] = terminal_evidence(session)
             metadata["exit_code"] = session.process.returncode
     finally:
-        metadata["finished_at_utc"] = utc_now()
-        metadata["duration_ns"] = time.monotonic_ns() - started_ns
-        if session is not None:
-            try:
+        try:
+            if session is not None:
+                metadata["limits"]["output_limit_exceeded"] = session.output_limit_exceeded
+                try:
+                    session.close()
+                except Exception as cleanup_error:
+                    metadata["cleanup_error"] = (
+                        f"{type(cleanup_error).__name__}: {cleanup_error}"
+                    )
+                    if failure is None:
+                        failure = cleanup_error
+                        metadata["status"] = "failed"
+                finish_last_action()
+                metadata["cleanup"] = dict(session.cleanup)
+                metadata["terminal_evidence"] = terminal_evidence(session)
+                metadata["exit_code"] = (
+                    session.process.returncode if session.process is not None else None
+                )
+                metadata["limits"]["output_limit_exceeded"] = (
+                    session.output_limit_exceeded
+                )
+                metadata["finished_at_utc"] = utc_now()
+                metadata["duration_ns"] = clock.offset_ns()
                 write_artifacts(evidence_dir, session=session, metadata=metadata)
-            finally:
-                session.close()
+            else:
+                metadata["finished_at_utc"] = utc_now()
+                metadata["duration_ns"] = clock.offset_ns()
+        finally:
+            pinned_paths.close()
+            for interrupt_signal, previous_handler in previous_handlers.items():
+                signal.signal(interrupt_signal, previous_handler)
     if failure is not None:
+        if isinstance(failure, ScenarioInterrupted):
+            raise failure
         raise ScenarioError(str(failure)) from failure
     return metadata
 
@@ -1158,6 +1815,9 @@ def main(argv: list[str] | None = None) -> int:
     arguments = parse_args(argv)
     try:
         metadata = run_scenario(arguments.scenario, arguments.evidence_dir)
+    except ScenarioInterrupted as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 128 + error.signum
     except ScenarioError as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
