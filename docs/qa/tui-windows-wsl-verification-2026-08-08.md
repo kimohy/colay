@@ -1,5 +1,119 @@
 # TUI Windows and WSL Verification - 2026-08-08
 
+## 2026-08-10 nonblocking transport source qualification
+
+Status: source-qualified (`fixed`, not yet `verified`) for executable source commit
+`02b740e1a12d58967d235b51be1097a14a16483f` and tree
+`6100cec72548bff05a61b893aa41bfd1c6118ab8`. The final descendant changes only
+the terminal-contract comment, documentation, and CI QA harnesses; it does not
+change executable behavior. PR CI, merge, nightly publication, and
+installed-package qualification are later boundaries and are not claimed by
+this source record.
+
+The exact 8,898,560-byte source archive SHA-256 is
+`3fe5e61da404a54baac3ca7e19007f47c1243288ee690f0cd9a986680d604f95`.
+Automated tests and both PTY campaigns used only deterministic fake transports;
+no real Codex, Claude, Gemini, or Agy inference was invoked.
+
+Retained evidence roots are
+`D:\colay-qa\tui-02b740e\windows-qa` on Windows,
+`/home/kimohy/colay-qa/tui-02b740e/wsl-qa/evidence` for the WSL product
+scenarios, and `/home/kimohy/colay-qa/tui-02b740e/ci-equivalent` for the Linux
+CI-equivalent harness run. TDD and final Linux CI product-smoke logs are under
+`/home/kimohy/colay-qa/tui-product-smoke-02b740e-tdd/logs`.
+
+### Exact platform results
+
+| Platform | Binary SHA-256 | Result | Durable evidence SHA-256 |
+| --- | --- | --- | --- |
+| Windows ConPTY | `51719edac8d7d29e9c16e7d8e063c36d9e1eb24dc2b1257ee0a6273297b1e35f` | 7/7 functional, VT-screen, semantic cleanup, marker/audit/release, at-most-once, and dual-`Ctrl+C`; owned residue 0 | summary `778e91778fee186345ac60323707bc32c098f39c594843cdb1abc6352b052751`; deep audit `558c238cc31079792ee437ef539534a1c09b198effb14b3c276971319720e8d2` |
+| Ubuntu 24.04 WSL PTY | `2085203776e7113763a641e41940e08960bd72671a9577f21dc08c305b494e71` | 7/7 strict raw-stream and functional scenarios; termios restored; process/socket/database/session residue 0 | summary `64101e4d2e3274c44d761932b99eceacd67420076b577756b5a75415cc1f1777`; deep audit `0f376ae039cdf50654c0987264a500cf2e8e39cdcf898240953ae95103ded4dd`; terminal-state audit `0e590e30ee856bbb8e25e0532731cd5adbef73bebb78bf81796a807bd16130dc` |
+
+Linux emitted the exact contiguous
+Hide+DisablePaste+LeaveAlternateScreen batch in all seven captures. Windows
+ConPTY emitted a canonicalized order in six captures and another state-equivalent
+variant in one, but every Leave observed cursor hidden and paste disabled, no
+Show occurred between cleanup Hide and Leave, and the final cursor event was
+Show.
+
+That Windows difference was calibrated independently with a 347-byte child
+source that performs one `write_all` of the exact 22-byte
+Hide+DisablePaste+LeaveAlternateScreen batch followed by one flush. ConPTY
+serialized the batch as DisablePaste+Hide+LeaveAlternateScreen. Source,
+executable, capture, and calibration-evidence SHA-256 values are respectively
+`08ae0b486b3caa38fc9e22377472b78c97f2f88586d4d6d2e837c08b90954650`,
+`6c008a2bede809be67e880a2543baa0ad62972b9ef492d8eb6ae18deda8b16a8`,
+`d0e6c6e34746a99c1c64b2c150e46c5e210a40823248cbb00314114ee6266fdb`,
+and `5abb44bdbe74ad40483e6443d8bf03cb624c319fbd58060390bb7a7a9abee22f`.
+The acceptance contract therefore requires source-level atomicity plus semantic
+terminal state instead of assuming that ConPTY is a byte-transparent pipe.
+
+### Repository gates
+
+| Command/check | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | exit 0 |
+| `cargo clippy --workspace --all-targets --all-features -- -D warnings` | exit 0 in 60.2 seconds |
+| `cargo test --workspace --all-features` | exit 0 in 904.8 seconds; TUI 313 passed, 1 intentional manual benchmark ignored, and 5 doctests passed |
+| `python scripts/generate_codex_matrix.py --check` | exit 0 |
+| `python -m unittest discover -s scripts -p "test_*.py" -v` | 11 passed |
+| Linux `python scripts/qa/test_tui_pty_scenario_runner.py -v` | With `COLAY_TUI_PRODUCT_BINARY` bound to fixture SHA-256 `2085203776e7113763a641e41940e08960bd72671a9577f21dc08c305b494e71`, 34 passed and 0 skipped; the independent rerun took 55.253 seconds. The no-variable developer path passed 33 with the product test explicitly skipped. Final env-backed log SHA-256 `a8bf0714aa286b1fd8224a4bf6e2b0ab61c021bd232bde208c61d226ea5aa308` |
+| `scripts/qa/test-windows-conpty-scenario-harness.ps1` | Both no-argument self-test and `-ProductBinary` smoke exited 0. The product run used fixture SHA-256 `33e5cd7b2dbb283935e5c624ca362fbd48b23a4f7f8812a3c1b66489690a1a64`, observed five ordered harness events, restored enter/disable/leave/final-show state as `1/1/1/1`, and left zero process, home, or workspace residue |
+| `.github/workflows/ci.yml` product-smoke wiring | Linux and Windows jobs build `colay` with `test-fixtures` and pass its absolute path to their PTY/ConPTY harness. Local exact-path runs pass; GitHub PR CI execution is intentionally not claimed yet |
+| Default-feature production release smoke | `colay 0.1.0-source.02b740e-production`; version/root help/TUI help passed, did not create the isolated `COLAY_HOME`, and contained no TUI fixture markers; 18,419,712-byte binary SHA-256 `0edcf75b9283b77a05816a87578fc60e9630011cebb58773cf5803838d1f2365` |
+
+Independent review found that the first Windows product-smoke oracle returned a
+constant final-Show count and could accept duplicate Show sequences after
+LeaveAlternateScreen. A negative self-test reproduced the false positive before
+the correction. The final oracle counts Shows after Leave, requires exactly one,
+and returns the observed value; both product and no-argument harness runs pass.
+
+PR #28's first push and pull-request runs, `31384328149` and `31384386309`,
+retained the successful Ubuntu product PTY and macOS gates but failed Windows
+before the product subrun. The .NET Framework self-test child was launched with
+a deliberately cleared environment and exited before its first output token on
+the hosted runner. A local four-arm bootstrap matrix against the managed child
+exited nonzero with neither variable and with `WINDIR` alone, while
+`SystemRoot` alone and both variables exited 0. The correction therefore passes
+only validated `SystemRoot` through the same explicit allowlist used by the
+scenario variables. Evidence proves the exact two self-test environment names
+and records both zero and intentional nonzero child exit codes for future
+early-exit diagnostics. The first local standalone and actual-product ConPTY
+reruns passed after that correction. Replacement push and pull-request runs
+`31386201302` and `31386205040` then reached the input phase but failed with
+observed child exit `66`, the exact `Console.ReadLine` Unicode mismatch branch.
+The harness writes UTF-8 Korean input while the managed child had inherited the
+hosted runner's input code page. The candidate now selects the .NET Framework
+Unicode console-input path before its first read and validates the complete
+expected `INPUT_OK=<sha256>` token, so the client no longer depends on a
+host-default code page while the ConPTY wire remains UTF-8.
+
+The subsequent local soak exposed a separate `CREATE_RELEASE_FILE` race through
+child exit `70` and an exact sharing-violation diagnostic for `release.signal`.
+The producer had atomically moved the file while retaining a writable handle,
+allowing a normal reader to lose the Windows share-access race. The candidate now
+flushes and closes that writer, anchors identity with an attribute-only handle,
+then holds a read-only handle that denies write sharing across the move, validates
+the exact length and bytes, and synchronously proves an ordinary read-only opener
+sees the same identity. Child diagnostics are reported without replacing the
+original harness exception. The protected-publication C# candidate passed 8/8
+sequential standalone runs in 148.595 seconds with zero new process or
+temporary-directory residue. After diagnostic finalization, the current
+PowerShell path passed another full self-test. The same C# candidate
+actual-product run exited 0, used product SHA-256
+`33e5cd7b2dbb283935e5c624ca362fbd48b23a4f7f8812a3c1b66489690a1a64`,
+restored terminal state as `1/1/1/1`, and left zero home/workspace residue.
+Neither the four failed hosted runs nor these local passes are relabeled as green
+PR CI; a replacement hosted Windows run remains required.
+
+An independent source review reported no blocker or high finding. TUI-014 is
+source-qualified and remains `fixed` until PR CI, merge, nightly publication,
+and installed-package qualification pass. The campaign-discovered TUI-040..043
+are source-verified. TUI-017, TUI-019, TUI-020, and TUI-025 remain deferred to
+their named follow-ups.
+
+## Historical 2026-08-08 interaction-safety qualification
+
 Status: `verified` for TUI code tree
 `b44280ac299849ee898eab0793e4f64f3e1446a1` and its fully qualified
 code-bearing nightly. Exact 34da Windows and WSL review-follow-up qualification

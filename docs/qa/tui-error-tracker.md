@@ -20,6 +20,8 @@ Status values:
 ## Current milestone
 
 Design: `docs/superpowers/specs/2026-08-08-tui-interaction-safety-design.md`
+Transport design:
+`docs/superpowers/specs/2026-08-10-tui-nonblocking-transport-design.md`
 
 | ID | Severity | Status | Defect | Planned evidence |
 | --- | --- | --- | --- | --- |
@@ -36,7 +38,7 @@ Design: `docs/superpowers/specs/2026-08-08-tui-interaction-safety-design.md`
 | TUI-011 | medium | verified | Large task/target lists lack usable selection and viewport | 100-task selection test |
 | TUI-012 | medium | verified | `Ctrl+Space` advertises Pause/Resume but always pauses | typed primary-control test |
 | TUI-013 | medium | verified | History and Full Log labels promise data that is not loaded | truthful loaded-window copy snapshots |
-| TUI-014 | high | deferred | Synchronous IPC can freeze input/render for up to 10 seconds | persistent transport follow-up |
+| TUI-014 | high | fixed | Synchronous IPC can freeze input/render for up to 10 seconds | persistent transport actor plus Windows/WSL initial, periodic, dispatch, and selection PTY scenarios |
 | TUI-015 | medium | verified | Idle runtime redraws at 20 FPS and ignores Resize/Paste | counting backend and scripted events |
 | TUI-016 | medium | verified | Terminal control/bidi handling lacks an explicit visible application contract | OSC/CSI/C0/C1/bidi snapshots |
 | TUI-017 | medium | deferred | Cold TUI startup can outrun command-consumer readiness | daemon readiness follow-up |
@@ -62,6 +64,10 @@ Design: `docs/superpowers/specs/2026-08-08-tui-interaction-safety-design.md`
 | TUI-037 | high | verified | Refresh, reconciliation, or resize can replace the quit warning while leaving a destructive dirty-draft latch armed | refresh, reconciliation, and resize two-press runtime tests |
 | TUI-038 | medium | verified | Command palette advertises unavailable controls and omits the live `/admin` command | parser/render parity at 60, 80, and 110 columns |
 | TUI-039 | high | verified | Read-only, compact, or compact-Cancel rendering can hide the destructive meaning of the next `Ctrl+C` | 60-column read-only, 38x3 Cancel, and below-threshold no-arm tests |
+| TUI-040 | medium | verified | Ratatui can show the cursor before bracketed paste and the alternate screen are restored | normal, error, panic, and PTY semantic-state restoration ordering |
+| TUI-041 | high | verified | Reapplying sticky mutation uncertainty can continuously replace the visible dirty-draft quit warning | failed-admission and successful-refresh race tests plus mutation-disconnect PTY |
+| TUI-042 | high | verified | Repeated recoverable read degradation can continuously replace the visible dirty-draft quit warning | repeated read-failure runtime regression plus read-disconnect PTY |
+| TUI-043 | medium | verified | Separately versioned Ratatui/Crossterm output paths can interleave terminal cleanup writes, while Windows ConPTY canonicalizes even an atomic mode batch | exact source batch/flush test, minimal ConPTY calibration, and semantic state at LeaveAlternateScreen |
 
 ## Design decisions
 
@@ -108,17 +114,103 @@ Design: `docs/superpowers/specs/2026-08-08-tui-interaction-safety-design.md`
 - Keep provider behavior identical; no provider-specific TUI policy is introduced.
 - Use deterministic fake/test transports only in automated tests, with the
   fake-only boundary covering every configured provider.
-- Split asynchronous IPC, real pagination, atomic broadcast, and legacy consolidation
-  into follow-up changes rather than weakening this milestone's reviewability.
+- Construct the Ratatui terminal before its mode guard. Own cleanup cursor state
+  in that guard and emit ANSI Hide, DisablePaste, and LeaveAlternateScreen in
+  one stdout lock and one flushed `write_all` call, followed by raw-mode
+  restoration and ANSI Show. This keeps normal, error, panic, and Drop fallback
+  ordering independent of Ratatui's separately versioned Crossterm backend.
+  Windows ConPTY can serialize that exact atomic input as
+  DisablePaste, Hide, LeaveAlternateScreen; Windows acceptance therefore pairs
+  the source-level atomicity test with the semantic requirement that paste is
+  disabled and the cursor is hidden at LeaveAlternateScreen, no Show occurs
+  between cleanup Hide and Leave, and the final cursor event is Show.
+- Apply sticky mutation uncertainty once, reapply its read-only snapshot after
+  valid refreshes, and preserve an already-visible dirty-draft quit warning and
+  its second-press authority across both sticky mutation and repeated
+  recoverable read degradation.
+- Run workspace refresh, dispatch, and selection persistence through one
+  persistent capacity-one actor with unique operation IDs and exact completion
+  matching. Never retry an uncertain mutation or execute provider work on the
+  terminal thread.
+- Keep real pagination, atomic broadcast, and legacy consolidation in named
+  follow-ups rather than weakening this milestone's reviewability.
 
 ## Audit evidence
 
 - `cargo test -p orchestrator-tui` on the baseline: 42 passed, 0 failed.
 - Wide/Medium/Narrow/TooSmall layout code and reducer behavior were inspected against
   the authoritative tree.
-- The production driver ignores the refresh cursor and performs blocking IPC on the
-  render thread; these are recorded as TUI-025 and TUI-014 rather than misrepresented
-  as fixed here.
+- The audited baseline ignored the refresh cursor and performed blocking IPC on the
+  render thread. The current TUI-014 candidate moves workspace I/O to a persistent
+  nonblocking transport actor; indexed historical pagination remains TUI-025.
+- Exact-source candidate `d98e908a10e5` passed all seven functional transport
+  scenarios on Windows ConPTY and WSL PTY, then exposed two additional lifecycle
+  defects instead of being accepted: terminal restoration was out of order on both
+  platforms, and WSL mutation-disconnect evidence could starve the dirty-draft quit
+  warning. Candidate `845dc80aa2f0` fixed those paths and repeated recoverable-read
+  starvation; its WSL strict suite passed 7 of 7 with summary SHA-256
+  `038ab032703ec72d6e04eda46b9a04411d2d7571c9edb847ef786fb5328e6bab`.
+  Windows passed all seven functional contracts but only 2 of 7 strict cleanup
+  checks: five raw streams contained DisablePaste before the cleanup Hide.
+  Candidate `4e3f66377915` moved Hide/Show onto the control stdout and passed WSL
+  7 of 7, but an initial byte-order gate rejected Windows because it observed
+  DisablePaste before Hide. The retained Windows diagnostic summary SHA-256 is
+  `d3679c9f10c90ca352faa7dae779279b083e61aec8a9e2cdf9c0ef56315dfea4`.
+  Candidate `02b740e1a12d` batches Hide+DisablePaste+LeaveAlternateScreen under one
+  stdout lock and one write. Its 8,898,560-byte source archive SHA-256 is
+  `3fe5e61da404a54baac3ca7e19007f47c1243288ee690f0cd9a986680d604f95`.
+- A 347-byte minimal Windows child independently wrote the exact 22-byte
+  Hide+DisablePaste+LeaveAlternateScreen batch with one `write_all` and one
+  flush. ConPTY serialized it as DisablePaste+Hide+LeaveAlternateScreen, exactly
+  matching the Colay observation. The child source, executable, capture, and
+  calibration evidence SHA-256 values are respectively
+  `08ae0b486b3caa38fc9e22377472b78c97f2f88586d4d6d2e837c08b90954650`,
+  `6c008a2bede809be67e880a2543baa0ad62972b9ef492d8eb6ae18deda8b16a8`,
+  `d0e6c6e34746a99c1c64b2c150e46c5e210a40823248cbb00314114ee6266fdb`,
+  and `5abb44bdbe74ad40483e6443d8bf03cb624c319fbd58060390bb7a7a9abee22f`.
+  This corrected the QA oracle rather than weakening the product invariant.
+- Exact-source Windows ConPTY qualification at `02b740e1a12d` passed all seven
+  functional, VT-screen, semantic cleanup, marker/audit/release, at-most-once,
+  and dual-`Ctrl+C` scenarios. Every Leave observed paste disabled and cursor
+  hidden, no Show appeared between cleanup Hide and Leave, the final cursor
+  event was Show, and owned residue was zero. Its binary SHA-256 is
+  `51719edac8d7d29e9c16e7d8e063c36d9e1eb24dc2b1257ee0a6273297b1e35f`;
+  summary and deep-audit SHA-256 values are
+  `778e91778fee186345ac60323707bc32c098f39c594843cdb1abc6352b052751`
+  and `558c238cc31079792ee437ef539534a1c09b198effb14b3c276971319720e8d2`.
+- The same archived source passed all seven strict WSL PTY scenarios. Every raw
+  stream contained an exact contiguous Hide+DisablePaste+LeaveAlternateScreen
+  batch, Leave state was hidden/paste-off/alternate-off, the final Show restored
+  cursor visibility, termios was restored, and process/socket/database/session
+  residue was zero. Its binary SHA-256 is
+  `2085203776e7113763a641e41940e08960bd72671a9577f21dc08c305b494e71`;
+  summary, deep-audit, and terminal-state-audit SHA-256 values are
+  `64101e4d2e3274c44d761932b99eceacd67420076b577756b5a75415cc1f1777`,
+  `0f376ae039cdf50654c0987264a500cf2e8e39cdcf898240953ae95103ded4dd`,
+  and `0e590e30ee856bbb8e25e0532731cd5adbef73bebb78bf81796a807bd16130dc`.
+- At `02b740e1a12d`, the TUI suite passes 313 tests with one intentional manual
+  benchmark ignored, all five doctests pass, warning-denied all-target/all-feature
+  TUI Clippy passes, and an independent review reports no blocker or high finding.
+  On the final comment/documentation descendant, formatting, warning-denied
+  full-workspace Clippy, and the full all-feature workspace suite all exit 0;
+  the full suite completed in 904.8 seconds. The Windows ConPTY harness passes
+  both its self-test and a blocked-initial-refresh smoke against the actual
+  test-fixture `colay.exe`; the Linux PTY harness passes 34 of 34 tests when the
+  actual test-fixture `colay` is supplied and preserves its 33-pass/1-skip
+  developer path when it is not. Both product smokes prove that the loading UI
+  remains rendered and responsive to `Ctrl+C` while refresh is blocked, restore
+  terminal state, leave no product process or state residue, and remain fake-only.
+  CI now builds that deterministic product fixture and supplies it to the Linux
+  and Windows harnesses; execution in GitHub PR CI remains a Task 10 boundary.
+  The compatibility-matrix check and 11 release-script tests also exit 0. A
+  default-feature production release binary passed version/root-help/TUI-help
+  smoke without creating its isolated `COLAY_HOME`.
+- Independent CI product-smoke review found one low-severity false-positive path
+  in the Windows oracle: it reported a constant final-Show count and could accept
+  duplicate Show sequences after LeaveAlternateScreen. A deterministic negative
+  self-test first reproduced that acceptance; the oracle now counts Shows after
+  Leave, requires exactly one, and reports the observed count. Both the product
+  smoke and standalone ConPTY self-test pass after the correction.
 - The baseline relied on Ratatui filtering without an application-visible escape
   contract. TUI-016 is now verified by application-boundary control/bidi snapshots
   and TestBackend/Crossterm byte checks without claiming confirmed OSC execution.
@@ -272,3 +364,52 @@ Design: `docs/superpowers/specs/2026-08-08-tui-interaction-safety-design.md`
   provider then confirmed successful Codex and Agy paths while preserving Claude
   quota/billing and Gemini authentication as external account readiness. Task 10
   step 5 and Task 11 step 5 are complete for that exact deployed nightly.
+- 2026-08-10: TUI-014 moved from deferred to source-qualified (`fixed`) through a persistent
+  capacity-one workspace transport actor and seven exact-source scenarios on both
+  Windows ConPTY and WSL PTY. The campaign also found and fixed TUI-040..043:
+  terminal restoration ordering, sticky mutation/read warning starvation, and
+  cross-version output cleanup interleaving. A minimal child proved that Windows
+  ConPTY canonicalizes even one exact cleanup write, so the final oracle combines
+  an exact source batch with terminal state at LeaveAlternateScreen. Windows and
+  WSL each passed 7 of 7 with zero owned residue; formatting, warning-denied
+  workspace Clippy, and the 904.8-second all-feature workspace test suite passed.
+  Local CI-path qualification also passes an actual fixture-product smoke on
+  Windows ConPTY and Linux PTY, in addition to both harnesses' self-tests. The
+  workflow builds and injects that fixture on those two runners; hosted outcomes
+  and follow-up defects are recorded below. A default-feature production release
+  smoke also passed without creating state. PR CI, merge, nightly, and
+  installed-package qualification remain separate subsequent evidence; only after
+  all of them pass can TUI-014 move to `verified`.
+- 2026-08-10: PR #28's initial push and pull-request CI runs `31384328149`
+  and `31384386309` both passed Ubuntu, including the actual-product PTY smoke,
+  and macOS, but failed the Windows ConPTY step before its product smoke. The
+  harness's .NET Framework self-test child exited before its first token. The
+  first portability boundary was a .NET Framework child launched without
+  `SystemRoot`. A four-arm local bootstrap matrix produced nonzero loader exits
+  with neither variable and with `WINDIR` alone, while `SystemRoot` alone and
+  both variables exited 0. The candidate correction therefore allowlists only
+  validated `SystemRoot` in addition to the scenario variables, verifies the
+  exact evidence names, and records the observed child exit code on this failure
+  class. Both zero and intentional nonzero child exits have regression coverage.
+  Replacement push and pull-request runs `31386201302` and `31386205040` then
+  advanced through bootstrap but failed with child exit `66`, the exact Unicode
+  input mismatch branch. The harness writes UTF-8 Korean input while the managed
+  child had inherited the runner's input code page. The candidate now selects the
+  .NET Framework Unicode console-input path before the first read and requires the
+  exact expected input SHA-256 token, avoiding host-default code pages while
+  retaining the UTF-8 ConPTY wire contract.
+- 2026-08-10: The local post-correction soak exposed another independent harness
+  defect instead of treating an intermittent pass as acceptance. The child exited
+  `70` because `CREATE_RELEASE_FILE` moved `release.signal` while its writable
+  handle was still open, so an ordinary reader could lose a Windows share-access
+  race. The candidate now flushes and closes the writer, anchors identity with an
+  attribute-only handle, then holds a read-only handle that denies write sharing
+  across the atomic move, validates the exact length and bytes, and synchronously
+  proves an ordinary read-only opener sees the same file identity. Child
+  exception diagnostics are emitted without masking the original failure. The
+  protected-publication C# candidate passed 8/8 sequential standalone runs with
+  zero new process or temporary-directory residue. After diagnostic finalization,
+  the current PowerShell path passed another full self-test. The same C# candidate
+  actual-product run exited 0, restored terminal state as `1/1/1/1`, and left zero
+  home/workspace residue. A replacement hosted Windows run remains the acceptance
+  boundary; none of the four failed hosted runs is relabeled as green.

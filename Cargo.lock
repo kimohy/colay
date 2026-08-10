@@ -243,6 +243,7 @@ dependencies = [
  "chrono-tz",
  "clap",
  "codex-compat",
+ "libc",
  "orchestrator-daemon",
  "orchestrator-domain",
  "orchestrator-engine",

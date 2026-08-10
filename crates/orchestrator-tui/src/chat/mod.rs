@@ -13,12 +13,17 @@ mod overlay;
 mod render;
 mod runtime;
 mod state;
+mod transport;
 
 pub use composer::{ComposerBuffer, ComposerViewport, InsertOutcome, MAX_COMPOSER_BYTES};
 pub use layout::*;
 pub use model::*;
 pub use overlay::*;
 pub use runtime::{
-    DriverError, WorkspaceDriver, WorkspaceExit, run_workspace, run_workspace_session,
+    WorkspaceExit, run_workspace, run_workspace_session, run_workspace_session_with_transport,
 };
 pub use state::*;
+pub use transport::{
+    DriverError, WorkspaceCompletion, WorkspaceDriver, WorkspaceOperationId,
+    WorkspaceOperationIdAllocator, WorkspaceRequest, WorkspaceTransport,
+};
