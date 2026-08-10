@@ -266,7 +266,7 @@ where
             Event::Paste(value) => {
                 let previous_state = state.clone();
                 let effect = state.handle_paste(&value, area);
-                dirty |= apply_local_effect(effect, state) || *state != previous_state;
+                dirty |= apply_local_effect(effect, state, &mut safety) || *state != previous_state;
             }
             Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
                 let previous_feedback = state.feedback().cloned();
@@ -279,9 +279,11 @@ where
                 let runtime_effect = match effect {
                     UiEffect::PersistSelection(_) if pending.is_some() => {
                         state.restore_selection(selection_checkpoint);
-                        RuntimeEffect::Continue(
-                            state.set_feedback_changed(ActionFeedback::warning(pending_retry)),
-                        )
+                        RuntimeEffect::Continue(set_runtime_transient_feedback(
+                            state,
+                            &mut safety,
+                            ActionFeedback::warning(pending_retry),
+                        ))
                     }
                     UiEffect::PersistSelection(prepared) => {
                         RuntimeEffect::Continue(persist_selection(
@@ -298,9 +300,13 @@ where
                         action: WorkspaceAction::Quit,
                         ..
                     }) if pending.is_some() => RuntimeEffect::Exit(WorkspaceExit::Quit),
-                    UiEffect::Dispatch(_) if pending.is_some() => RuntimeEffect::Continue(
-                        state.set_feedback_changed(ActionFeedback::warning(pending_retry)),
-                    ),
+                    UiEffect::Dispatch(_) if pending.is_some() => {
+                        RuntimeEffect::Continue(set_runtime_transient_feedback(
+                            state,
+                            &mut safety,
+                            ActionFeedback::warning(pending_retry),
+                        ))
+                    }
                     effect => apply_runtime_effect(
                         effect,
                         transport,
@@ -459,8 +465,8 @@ where
             let presentation = presentation_workspace_snapshot(source_snapshot)
                 .map_err(|error| TuiError::InvalidControlInput(error.to_string()))?;
             *snapshot = presentation.snapshot;
+            let _ = clear_runtime_transient_feedback(state, safety);
             state.reconcile_presented_snapshot(snapshot, presentation.review_fingerprints);
-            let _ = clear_transient_refresh_feedback(state);
             *initial_refresh_complete = true;
             *last_refresh = completion_time();
             Ok(true)
@@ -497,7 +503,7 @@ where
                 Ok(DispatchOutcome::Accepted(feedback)) => {
                     let mut dirty = prepared.clear_composer_on_success
                         && state.clear_composer_if_matches(&composer_checkpoint);
-                    dirty |= state.set_feedback_changed(feedback);
+                    dirty |= set_authoritative_feedback(state, safety, feedback);
                     match transport.submit(WorkspaceRequest::Refresh(snapshot.cursor.clone())) {
                         Ok(operation_id) => {
                             *pending = Some(PendingOperation::PostDispatchRefresh { operation_id });
@@ -516,7 +522,9 @@ where
                         }
                     }
                 }
-                Ok(DispatchOutcome::Rejected(feedback)) => Ok(state.set_feedback_changed(feedback)),
+                Ok(DispatchOutcome::Rejected(feedback)) => {
+                    Ok(set_authoritative_feedback(state, safety, feedback))
+                }
                 Err(error) => Ok(latch_mutation_uncertainty(
                     snapshot,
                     state,
@@ -645,11 +653,15 @@ fn persist_selection<T: WorkspaceTransport>(
     }
 }
 
-fn apply_local_effect(effect: UiEffect, state: &mut WorkspaceState) -> bool {
+fn apply_local_effect(
+    effect: UiEffect,
+    state: &mut WorkspaceState,
+    safety: &mut RuntimeSafety,
+) -> bool {
     match effect {
         UiEffect::None => false,
         UiEffect::Redraw => true,
-        UiEffect::Feedback(feedback) => state.set_feedback_changed(feedback),
+        UiEffect::Feedback(feedback) => set_authoritative_feedback(state, safety, feedback),
         UiEffect::Dispatch(_) | UiEffect::PersistSelection(_) => {
             debug_assert!(false, "paste handling must never dispatch");
             false
@@ -678,8 +690,14 @@ fn apply_runtime_effect<T: WorkspaceTransport, E: EventSource>(
             );
             RuntimeEffect::Continue(false)
         }
+        UiEffect::Feedback(feedback)
+            if matches!(pending, Some(PendingOperation::InitialRefresh { .. }))
+                && feedback == ActionFeedback::info(INITIAL_REFRESH_PENDING_REASON) =>
+        {
+            RuntimeEffect::Continue(set_runtime_transient_feedback(state, safety, feedback))
+        }
         UiEffect::Feedback(feedback) => {
-            RuntimeEffect::Continue(state.set_feedback_changed(feedback))
+            RuntimeEffect::Continue(set_authoritative_feedback(state, safety, feedback))
         }
         UiEffect::Dispatch(PreparedAction {
             action: WorkspaceAction::Quit,
@@ -750,6 +768,7 @@ fn apply_refresh_result(
             Ok(presentation) => {
                 let previous_snapshot = snapshot.clone();
                 let previous_state = state.clone();
+                let _ = clear_runtime_transient_feedback(state, safety);
                 *snapshot = presentation.snapshot;
                 let recovered_writable = previous_snapshot.read_only_reason.is_some()
                     && snapshot.read_only_reason.is_none()
@@ -767,7 +786,6 @@ fn apply_refresh_result(
                 } else if let Some(degradation) = safety.refresh_degradation.take() {
                     clear_recovered_feedback(state, &degradation);
                 }
-                let _ = clear_transient_refresh_feedback(state);
                 *snapshot != previous_snapshot || *state != previous_state
             }
             Err(error) => degrade_for_refresh(
@@ -785,19 +803,6 @@ fn apply_refresh_result(
             "workspace refresh failed",
             &error.to_string(),
         ),
-    }
-}
-
-fn clear_transient_refresh_feedback(state: &mut WorkspaceState) -> bool {
-    let Some(feedback) = state.feedback().cloned() else {
-        return false;
-    };
-    if feedback == ActionFeedback::warning(REFRESH_PENDING_RETRY)
-        || feedback == ActionFeedback::info(INITIAL_REFRESH_PENDING_REASON)
-    {
-        state.clear_feedback_if(&feedback)
-    } else {
-        false
     }
 }
 
@@ -848,6 +853,69 @@ impl LocalDegradation {
 struct RuntimeSafety {
     refresh_degradation: Option<LocalDegradation>,
     mutation_uncertain: Option<LocalDegradation>,
+    feedback_generation: u64,
+    transient_feedback: Option<RuntimeTransientFeedback>,
+}
+
+struct RuntimeTransientFeedback {
+    generation: u64,
+    feedback: ActionFeedback,
+}
+
+fn advance_feedback_generation(safety: &mut RuntimeSafety) -> Option<u64> {
+    let Some(generation) = safety.feedback_generation.checked_add(1) else {
+        safety.transient_feedback = None;
+        return None;
+    };
+    safety.feedback_generation = generation;
+    Some(generation)
+}
+
+fn set_runtime_transient_feedback(
+    state: &mut WorkspaceState,
+    safety: &mut RuntimeSafety,
+    feedback: ActionFeedback,
+) -> bool {
+    let changed = state.set_feedback_changed(feedback);
+    safety.transient_feedback = advance_feedback_generation(safety).and_then(|generation| {
+        state
+            .feedback()
+            .cloned()
+            .map(|feedback| RuntimeTransientFeedback {
+                generation,
+                feedback,
+            })
+    });
+    changed
+}
+
+fn set_authoritative_feedback(
+    state: &mut WorkspaceState,
+    safety: &mut RuntimeSafety,
+    feedback: ActionFeedback,
+) -> bool {
+    revoke_runtime_transient_feedback(safety);
+    state.set_feedback_changed(feedback)
+}
+
+fn revoke_runtime_transient_feedback(safety: &mut RuntimeSafety) {
+    safety.transient_feedback = None;
+    let _ = advance_feedback_generation(safety);
+}
+
+fn clear_runtime_transient_feedback(
+    state: &mut WorkspaceState,
+    safety: &mut RuntimeSafety,
+) -> bool {
+    let Some(transient) = safety.transient_feedback.take() else {
+        return false;
+    };
+    if transient.generation != safety.feedback_generation {
+        return false;
+    }
+    let cleared = state.clear_feedback_if(&transient.feedback);
+    let _ = advance_feedback_generation(safety);
+    cleared
 }
 
 fn latch_mutation_uncertainty(
@@ -857,6 +925,7 @@ fn latch_mutation_uncertainty(
     context: &str,
     detail: &str,
 ) -> bool {
+    revoke_runtime_transient_feedback(safety);
     safety.refresh_degradation = None;
     let degradation = safety
         .mutation_uncertain
@@ -871,6 +940,7 @@ fn degrade_for_refresh(
     context: &str,
     detail: &str,
 ) -> bool {
+    revoke_runtime_transient_feedback(safety);
     if let Some(degradation) = safety.mutation_uncertain.as_ref() {
         return apply_degradation(snapshot, state, degradation);
     }
@@ -923,7 +993,8 @@ mod tests {
     };
 
     use super::{
-        EventSource, INPUT_POLL_INTERVAL, ImmediateTransport, LocalDegradation, RuntimeSafety,
+        EventSource, INITIAL_REFRESH_PENDING_REASON, INPUT_POLL_INTERVAL, ImmediateTransport,
+        LocalDegradation, OPERATION_PENDING_RETRY, REFRESH_PENDING_RETRY, RuntimeSafety,
         WorkspaceExit, apply_local_effect, presentation_workspace_snapshot,
         refresh_snapshot_with_completion, run_loop, run_loop_with_state, run_loop_with_transport,
     };
@@ -2397,6 +2468,122 @@ mod tests {
     }
 
     #[test]
+    fn accepted_feedback_provenance_survives_the_mandatory_refresh()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for authoritative_feedback in [
+            ActionFeedback::info(INITIAL_REFRESH_PENDING_REASON),
+            ActionFeedback::warning(REFRESH_PENDING_RETRY),
+            ActionFeedback::warning(OPERATION_PENDING_RETRY),
+        ] {
+            let clock = VirtualClock::new();
+            let mut transport = ManualTransport::new(clock.clone());
+            transport.schedule_at(
+                Duration::ZERO,
+                WorkspaceCompletion::Refresh {
+                    operation_id: WorkspaceOperationId::new(1),
+                    result: Ok(Box::new(valid_snapshot())),
+                },
+            );
+            transport.schedule_at(
+                Duration::from_millis(50),
+                WorkspaceCompletion::Dispatch {
+                    operation_id: WorkspaceOperationId::new(2),
+                    result: Ok(DispatchOutcome::Accepted(authoritative_feedback.clone())),
+                },
+            );
+            transport.schedule_at(
+                Duration::from_millis(100),
+                WorkspaceCompletion::Refresh {
+                    operation_id: WorkspaceOperationId::new(3),
+                    result: Ok(Box::new(valid_snapshot())),
+                },
+            );
+            let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+            let mut events = ScheduledEvents::with_clock(
+                clock,
+                [
+                    (Duration::ZERO, key(KeyCode::Enter, KeyModifiers::NONE)),
+                    (Duration::from_millis(125), Event::FocusGained),
+                    (Duration::ZERO, key(KeyCode::Tab, KeyModifiers::NONE)),
+                    (Duration::ZERO, key(KeyCode::Char('q'), KeyModifiers::NONE)),
+                ],
+            );
+            let mut state = WorkspaceState::default();
+            state.set_composer("accepted feedback collision");
+
+            assert_eq!(
+                run_loop_with_transport(&mut transport, &mut terminal, &mut events, &mut state)?,
+                WorkspaceExit::Quit
+            );
+            assert_eq!(
+                state.feedback(),
+                Some(&authoritative_feedback),
+                "accepted feedback lost across mandatory refresh: {authoritative_feedback:?}"
+            );
+            assert_eq!(transport.submissions.len(), 3);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_feedback_provenance_survives_the_periodic_refresh()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for authoritative_feedback in [
+            ActionFeedback::info(INITIAL_REFRESH_PENDING_REASON),
+            ActionFeedback::warning(REFRESH_PENDING_RETRY),
+            ActionFeedback::warning(OPERATION_PENDING_RETRY),
+        ] {
+            let clock = VirtualClock::new();
+            let mut transport = ManualTransport::new(clock.clone());
+            transport.schedule_at(
+                Duration::ZERO,
+                WorkspaceCompletion::Refresh {
+                    operation_id: WorkspaceOperationId::new(1),
+                    result: Ok(Box::new(valid_snapshot())),
+                },
+            );
+            transport.schedule_at(
+                Duration::from_millis(50),
+                WorkspaceCompletion::Dispatch {
+                    operation_id: WorkspaceOperationId::new(2),
+                    result: Ok(DispatchOutcome::Rejected(authoritative_feedback.clone())),
+                },
+            );
+            transport.schedule_at(
+                Duration::from_millis(250),
+                WorkspaceCompletion::Refresh {
+                    operation_id: WorkspaceOperationId::new(3),
+                    result: Ok(Box::new(valid_snapshot())),
+                },
+            );
+            let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+            let mut events = ScheduledEvents::with_clock(
+                clock,
+                [
+                    (Duration::ZERO, key(KeyCode::Enter, KeyModifiers::NONE)),
+                    (Duration::from_millis(275), Event::FocusGained),
+                    (Duration::ZERO, key(KeyCode::Tab, KeyModifiers::NONE)),
+                    (Duration::ZERO, key(KeyCode::Char('q'), KeyModifiers::NONE)),
+                ],
+            );
+            let mut state = WorkspaceState::default();
+            state.set_composer("rejected feedback collision");
+
+            assert_eq!(
+                run_loop_with_transport(&mut transport, &mut terminal, &mut events, &mut state)?,
+                WorkspaceExit::Quit
+            );
+            assert_eq!(
+                state.feedback(),
+                Some(&authoritative_feedback),
+                "rejected feedback lost across periodic refresh: {authoritative_feedback:?}"
+            );
+            assert_eq!(transport.submissions.len(), 3);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn dispatch_disconnect_is_sticky_across_valid_refreshes()
     -> Result<(), Box<dyn std::error::Error>> {
         let clock = VirtualClock::new();
@@ -2964,6 +3151,7 @@ mod tests {
     #[test]
     fn feedback_dirty_comparison_uses_the_sanitized_representation() {
         let mut state = WorkspaceState::default();
+        let mut safety = RuntimeSafety::default();
         state.set_feedback(ActionFeedback::error(HOSTILE_DRIVER_TEXT));
 
         assert!(!apply_local_effect(
@@ -2972,6 +3160,7 @@ mod tests {
                 message: HOSTILE_DRIVER_TEXT.to_owned(),
             }),
             &mut state,
+            &mut safety,
         ));
         assert_eq!(
             state.feedback().map(|feedback| feedback.message.as_str()),
