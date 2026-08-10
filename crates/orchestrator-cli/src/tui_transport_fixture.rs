@@ -414,7 +414,7 @@ fn activate_from_values(
     scenario: Option<&OsStr>,
     control_dir: Option<&OsStr>,
 ) -> Result<Option<TuiTransportFixtureDriver>> {
-    if fake_only.is_none() && scenario.is_none() && control_dir.is_none() {
+    if scenario.is_none() && control_dir.is_none() {
         return Ok(None);
     }
     ensure!(
@@ -576,11 +576,14 @@ mod tests {
         let directory = canonical_empty_directory()?;
         let root = fs::canonicalize(directory.path())?;
 
-        assert!(activate_from_values(None, None, None)?.is_none());
         for (fake_only, scenario, control_dir) in [
-            (Some(OsStr::new("1")), None, None),
             (None, Some(OsStr::new("initial-delay")), None),
             (None, None, Some(root.as_os_str())),
+            (
+                None,
+                Some(OsStr::new("initial-delay")),
+                Some(root.as_os_str()),
+            ),
             (
                 Some(OsStr::new("0")),
                 Some(OsStr::new("initial-delay")),
@@ -606,6 +609,22 @@ mod tests {
         .context("complete guard tuple should activate")?;
         assert_eq!(activation.scenario(), FixtureScenario::InitialDelay);
         assert_eq!(activation.control_dir(), root);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_fake_only_guard_without_fixture_intent_is_inert() -> Result<()> {
+        for fake_only in [
+            None,
+            Some(OsStr::new("1")),
+            Some(OsStr::new("0")),
+            Some(OsStr::new("")),
+        ] {
+            assert!(
+                activate_from_values(fake_only, None, None)?.is_none(),
+                "shared fake-only guard unexpectedly activated the TUI fixture"
+            );
+        }
         Ok(())
     }
 
