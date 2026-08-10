@@ -727,8 +727,10 @@ fn complete_selection<T: WorkspaceTransport>(
     };
     match result {
         Ok(()) => {
-            prepared.clear_composer_on_success
-                && context.state.clear_composer_if_matches(composer_checkpoint)
+            let mut dirty = prepared.clear_composer_on_success
+                && context.state.clear_composer_if_matches(composer_checkpoint);
+            dirty |= clear_runtime_transient_feedback(context.state, context.safety);
+            dirty
         }
         Err(error) => {
             context.state.restore_selection(selection_checkpoint);
@@ -3062,6 +3064,67 @@ mod tests {
     }
 
     #[test]
+    fn selection_success_clears_runtime_owned_busy_feedback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let snapshot = snapshot_with_two_tasks();
+        let clock = VirtualClock::new();
+        let mut transport = ManualTransport::new(clock.clone());
+        transport.schedule_at(
+            Duration::ZERO,
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(1),
+                result: Ok(Box::new(snapshot.clone())),
+            },
+        );
+        transport.schedule_at(
+            Duration::from_millis(100),
+            WorkspaceCompletion::SelectionChanged {
+                operation_id: WorkspaceOperationId::new(2),
+                result: Ok(()),
+            },
+        );
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScheduledEvents::with_clock(
+            clock.clone(),
+            [
+                (Duration::ZERO, key(KeyCode::Down, KeyModifiers::NONE)),
+                (
+                    Duration::from_millis(25),
+                    key(KeyCode::Down, KeyModifiers::NONE),
+                ),
+                (
+                    Duration::from_millis(100),
+                    key(KeyCode::Char('q'), KeyModifiers::NONE),
+                ),
+            ],
+        );
+        let mut state = WorkspaceState::default();
+        state.select_task(Some("task-a".to_owned()));
+        state.reconcile_snapshot(&snapshot);
+        state.set_focus(FocusPane::Tasks);
+
+        assert_eq!(
+            run_loop_with_transport(&mut transport, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+        assert_eq!(clock.elapsed(), Duration::from_millis(125));
+        assert_eq!(state.selected_task(), Some("task-b"));
+        assert_eq!(state.feedback(), None);
+        assert_eq!(
+            transport
+                .submissions
+                .iter()
+                .filter_map(|(_, _, request)| match request {
+                    WorkspaceRequest::SelectionChanged(task_id) => Some(task_id.clone()),
+                    WorkspaceRequest::Refresh(_) | WorkspaceRequest::Dispatch(_) => None,
+                })
+                .collect::<Vec<_>>(),
+            [Some("task-b".to_owned())]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn selection_failure_restores_task_but_preserves_newer_draft_and_target()
     -> Result<(), Box<dyn std::error::Error>> {
         let clock = VirtualClock::new();
@@ -3391,6 +3454,175 @@ mod tests {
             assert_eq!(state.selected_task(), Some("task-a"));
             assert!(rendered(&terminal).contains("READ ONLY"));
             assert_eq!(transport.submissions.len(), 2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn periodic_refresh_wrong_id_or_kind_recovers_after_valid_refresh()
+    -> Result<(), Box<dyn std::error::Error>> {
+        #[derive(Debug)]
+        enum ProtocolFault {
+            WrongId,
+            WrongKind,
+        }
+
+        for fault in [ProtocolFault::WrongId, ProtocolFault::WrongKind] {
+            let snapshot = snapshot_with_two_tasks();
+            let clock = VirtualClock::new();
+            let mut transport = ManualTransport::new(clock.clone());
+            transport.schedule_at(
+                Duration::ZERO,
+                WorkspaceCompletion::Refresh {
+                    operation_id: WorkspaceOperationId::new(1),
+                    result: Ok(Box::new(snapshot.clone())),
+                },
+            );
+            let malformed_completion = match fault {
+                ProtocolFault::WrongId => WorkspaceCompletion::Refresh {
+                    operation_id: WorkspaceOperationId::new(99),
+                    result: Ok(Box::new(snapshot.clone())),
+                },
+                ProtocolFault::WrongKind => WorkspaceCompletion::SelectionChanged {
+                    operation_id: WorkspaceOperationId::new(2),
+                    result: Ok(()),
+                },
+            };
+            transport.schedule_at(Duration::from_millis(225), malformed_completion);
+            transport.schedule_at(
+                Duration::from_millis(450),
+                WorkspaceCompletion::Refresh {
+                    operation_id: WorkspaceOperationId::new(3),
+                    result: Ok(Box::new(snapshot.clone())),
+                },
+            );
+            let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+            let mut events = ScheduledEvents::with_clock(
+                clock,
+                [(
+                    Duration::from_millis(500),
+                    key(KeyCode::Char('q'), KeyModifiers::NONE),
+                )],
+            );
+            let mut state = WorkspaceState::default();
+            state.select_task(Some("task-a".to_owned()));
+            state.reconcile_snapshot(&snapshot);
+            state.set_focus(FocusPane::Tasks);
+
+            assert_eq!(
+                run_loop_with_transport(&mut transport, &mut terminal, &mut events, &mut state)?,
+                WorkspaceExit::Quit
+            );
+            assert_eq!(state.feedback(), None, "{fault:?}");
+            let output = rendered(&terminal);
+            assert!(!output.contains("READ ONLY"), "{fault:?}: {output}");
+            assert_eq!(transport.submissions.len(), 3, "{fault:?}");
+            assert!(
+                transport
+                    .submissions
+                    .iter()
+                    .all(|(_, _, request)| matches!(request, WorkspaceRequest::Refresh(_))),
+                "{fault:?}: {:?}",
+                transport.submissions
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dispatch_wrong_id_or_kind_stays_sticky_after_valid_refresh()
+    -> Result<(), Box<dyn std::error::Error>> {
+        #[derive(Debug)]
+        enum ProtocolFault {
+            WrongId,
+            WrongKind,
+        }
+
+        for fault in [ProtocolFault::WrongId, ProtocolFault::WrongKind] {
+            let snapshot = snapshot_with_two_tasks();
+            let clock = VirtualClock::new();
+            let mut transport = ManualTransport::new(clock.clone());
+            transport.schedule_at(
+                Duration::ZERO,
+                WorkspaceCompletion::Refresh {
+                    operation_id: WorkspaceOperationId::new(1),
+                    result: Ok(Box::new(snapshot.clone())),
+                },
+            );
+            let malformed_completion = match fault {
+                ProtocolFault::WrongId => WorkspaceCompletion::Dispatch {
+                    operation_id: WorkspaceOperationId::new(99),
+                    result: Ok(DispatchOutcome::Accepted(ActionFeedback::info(
+                        "must not be applied",
+                    ))),
+                },
+                ProtocolFault::WrongKind => WorkspaceCompletion::SelectionChanged {
+                    operation_id: WorkspaceOperationId::new(2),
+                    result: Ok(()),
+                },
+            };
+            transport.schedule_at(Duration::from_millis(100), malformed_completion);
+            transport.schedule_at(
+                Duration::from_millis(200),
+                WorkspaceCompletion::Refresh {
+                    operation_id: WorkspaceOperationId::new(3),
+                    result: Ok(Box::new(snapshot.clone())),
+                },
+            );
+            let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+            let mut events = ScheduledEvents::with_clock(
+                clock,
+                [
+                    (Duration::ZERO, key(KeyCode::Enter, KeyModifiers::NONE)),
+                    (Duration::ZERO, key(KeyCode::Tab, KeyModifiers::NONE)),
+                    (
+                        Duration::from_millis(250),
+                        key(KeyCode::Char('q'), KeyModifiers::NONE),
+                    ),
+                ],
+            );
+            let mut state = WorkspaceState::default();
+            state.set_composer("keep this draft");
+
+            assert_eq!(
+                run_loop_with_transport(&mut transport, &mut terminal, &mut events, &mut state)?,
+                WorkspaceExit::Quit
+            );
+            assert_eq!(state.composer(), "keep this draft", "{fault:?}");
+            let Some(feedback) = state.feedback() else {
+                return Err(io::Error::other(format!(
+                    "{fault:?}: sticky fault feedback was missing"
+                ))
+                .into());
+            };
+            assert!(
+                feedback
+                    .message
+                    .contains("dispatch acceptance is uncertain"),
+                "{fault:?}: {feedback:?}"
+            );
+            assert!(
+                !feedback.message.contains("must not be applied"),
+                "{fault:?}"
+            );
+            assert!(
+                rendered(&terminal).contains("READ ONLY"),
+                "{fault:?}: {}",
+                rendered(&terminal)
+            );
+            assert_eq!(transport.submissions.len(), 3, "{fault:?}");
+            assert!(matches!(
+                transport.submissions[0].2,
+                WorkspaceRequest::Refresh(_)
+            ));
+            assert!(matches!(
+                transport.submissions[1].2,
+                WorkspaceRequest::Dispatch(_)
+            ));
+            assert!(matches!(
+                transport.submissions[2].2,
+                WorkspaceRequest::Refresh(_)
+            ));
         }
         Ok(())
     }
