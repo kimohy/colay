@@ -319,6 +319,12 @@ try {
     $capturePath = Join-Path $temporaryRoot 'capture.vt'
     $evidencePath = Join-Path $temporaryRoot 'evidence.json'
     $environmentValue = ([string][char]0xd658) + [char]0xacbd
+    $systemRootValue = [Environment]::GetEnvironmentVariable('SystemRoot', [EnvironmentVariableTarget]::Process)
+    if ([string]::IsNullOrWhiteSpace($systemRootValue) -or
+        -not [IO.Path]::IsPathRooted($systemRootValue) -or
+        -not (Test-Path -LiteralPath $systemRootValue -PathType Container)) {
+        throw 'Windows bootstrap environment is missing a valid SystemRoot directory'
+    }
     $readyToken = 'READY-' + [char]0xd55c + [char]0xae00
     $inputPrefix = ([string][char]0xc785) + [char]0xb825 + ' '
     $inputSuffix = 'base64-ok "quoted" trail\'
@@ -328,7 +334,8 @@ try {
 
     $environmentLines = @(
         'COLAY_CONPTY_ENV_V1',
-        ('COLAY_CONPTY_SELF_TEST' + "`t" + (ConvertTo-Base64Utf8 $environmentValue))
+        ('COLAY_CONPTY_SELF_TEST' + "`t" + (ConvertTo-Base64Utf8 $environmentValue)),
+        ('SystemRoot' + "`t" + (ConvertTo-Base64Utf8 $systemRootValue))
     )
     [IO.File]::WriteAllLines($environmentPath, $environmentLines, [Text.UTF8Encoding]::new($false))
 
@@ -357,6 +364,7 @@ try {
         '--environment', 'clear',
         '--environment-file', $environmentPath,
         '--allow-environment', 'COLAY_CONPTY_SELF_TEST',
+        '--allow-environment', 'SystemRoot',
         '--initial-columns', '80',
         '--initial-rows', '24'
     )
@@ -392,8 +400,14 @@ try {
     Assert-Equal $evidence.argument_count 5 'argument count'
     Assert-Equal $evidence.capture_sha256 (Get-Sha256Hex $captureBytes) 'capture SHA-256'
     Assert-Equal $evidence.capture_bytes $captureBytes.Length 'capture byte count'
-    Assert-Equal $evidence.environment_override_names.Count 1 'environment override count'
-    Assert-Equal $evidence.environment_override_names[0] 'COLAY_CONPTY_SELF_TEST' 'environment override name'
+    $expectedEnvironmentNames = @('COLAY_CONPTY_SELF_TEST', 'SystemRoot')
+    Assert-Equal $evidence.environment_override_names.Count $expectedEnvironmentNames.Count 'environment override count'
+    for ($index = 0; $index -lt $expectedEnvironmentNames.Count; $index++) {
+        Assert-Equal `
+            $evidence.environment_override_names[$index] `
+            $expectedEnvironmentNames[$index] `
+            "environment override[$index]"
+    }
     Assert-NoSecretValue `
         -Value $evidence `
         -Secrets @($environmentValue, $forbiddenEnvironmentValue, $inputText, $releaseBase64, $barrierPath, $releasePath) `
@@ -475,7 +489,8 @@ try {
         '--evidence', $staleReleaseEvidence,
         '--environment', 'clear',
         '--environment-file', $environmentPath,
-        '--allow-environment', 'COLAY_CONPTY_SELF_TEST'
+        '--allow-environment', 'COLAY_CONPTY_SELF_TEST',
+        '--allow-environment', 'SystemRoot'
     )
     foreach ($argument in @($staleReleaseBarrier, $staleReleaseSignal, 'unused', (ConvertTo-Base64Utf8 'release'), 'stale-release')) {
         $staleReleaseArguments += @('--argument-base64', (ConvertTo-Base64Utf8 $argument))
@@ -526,6 +541,7 @@ try {
         '--environment', 'clear',
         '--environment-file', $environmentPath,
         '--allow-environment', 'COLAY_CONPTY_SELF_TEST',
+        '--allow-environment', 'SystemRoot',
         '--initial-columns', '80',
         '--initial-rows', '24'
     )
@@ -585,6 +601,7 @@ try {
         '--environment', 'clear',
         '--environment-file', $environmentPath,
         '--allow-environment', 'COLAY_CONPTY_SELF_TEST',
+        '--allow-environment', 'SystemRoot',
         '--initial-columns', '80',
         '--initial-rows', '24'
     )
@@ -606,8 +623,51 @@ try {
     }
     $eofEvidence = Get-Content -Raw -LiteralPath $eofEvidencePath | ConvertFrom-Json
     Assert-Equal $eofEvidence.events[0].wait_outcome 'child_exit' 'root-exit wait outcome'
+    Assert-Equal $eofEvidence.child_exit_code 0 'root-exit observed child exit code'
+    if (($eofOutput -join "`n") -notmatch 'exit code 0') {
+        throw 'root-exit diagnostic omitted the observed child exit code'
+    }
     if ($null -ne (Get-Process -Id ([int]$eofEvidence.process_id) -ErrorAction SilentlyContinue)) {
         throw "EOF cleanup left child process $($eofEvidence.process_id) alive"
+    }
+
+    $nonzeroExitCapturePath = Join-Path $temporaryRoot 'nonzero-exit-capture.vt'
+    $nonzeroExitEvidencePath = Join-Path $temporaryRoot 'nonzero-exit-evidence.json'
+    $nonzeroExitArguments = @(
+        '--executable', $child,
+        '--working-directory', $workDirectory,
+        '--scenario', $eofScenarioPath,
+        '--capture', $nonzeroExitCapturePath,
+        '--evidence', $nonzeroExitEvidencePath,
+        '--environment', 'clear',
+        '--environment-file', $environmentPath,
+        '--allow-environment', 'COLAY_CONPTY_SELF_TEST',
+        '--allow-environment', 'SystemRoot',
+        '--initial-columns', '80',
+        '--initial-rows', '24'
+    )
+    foreach ($argument in @($barrierPath, $releasePath, $inputText, $releaseBase64, 'intentional-nonzero-exit')) {
+        $nonzeroExitArguments += @('--argument-base64', (ConvertTo-Base64Utf8 $argument))
+    }
+    $previousErrorActionPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $nonzeroExitOutput = & $harness @nonzeroExitArguments 2>&1
+        $nonzeroExitCode = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $previousErrorActionPreference
+    }
+    Assert-Equal $nonzeroExitCode 125 'nonzero child observer exit code'
+    if (($nonzeroExitOutput -join "`n") -notmatch 'exit code 64') {
+        throw 'nonzero child diagnostic omitted the observed exit code'
+    }
+    $nonzeroExitEvidence = Get-Content -Raw -LiteralPath $nonzeroExitEvidencePath | ConvertFrom-Json
+    Assert-Equal $nonzeroExitEvidence.status 'failed' 'nonzero child evidence status'
+    Assert-Equal $nonzeroExitEvidence.events[0].wait_outcome 'child_exit' 'nonzero child wait outcome'
+    Assert-Equal $nonzeroExitEvidence.child_exit_code 64 'nonzero observed child exit code'
+    if ($null -ne (Get-Process -Id ([int]$nonzeroExitEvidence.process_id) -ErrorAction SilentlyContinue)) {
+        throw "nonzero observer cleanup left child process $($nonzeroExitEvidence.process_id) alive"
     }
 
     $delayedOutputWork = Join-Path $temporaryRoot 'delayed descendant output work'
@@ -631,7 +691,8 @@ try {
         '--evidence', $delayedOutputEvidence,
         '--environment', 'clear',
         '--environment-file', $environmentPath,
-        '--allow-environment', 'COLAY_CONPTY_SELF_TEST'
+        '--allow-environment', 'COLAY_CONPTY_SELF_TEST',
+        '--allow-environment', 'SystemRoot'
     )
     foreach ($argument in @((Join-Path $delayedOutputWork 'unused.barrier'), (Join-Path $delayedOutputWork 'unused.signal'), 'unused', $releaseBase64, 'delayed-descendant-output')) {
         $delayedOutputArguments += @('--argument-base64', (ConvertTo-Base64Utf8 $argument))
@@ -659,6 +720,7 @@ try {
             '--environment', 'clear',
             '--environment-file', $environmentPath,
             '--allow-environment', 'COLAY_CONPTY_SELF_TEST',
+            '--allow-environment', 'SystemRoot',
             '--test-launch-failure-stage', $launchFailureStage
         )
         foreach ($argument in @($barrierPath, $releasePath, $inputText, $releaseBase64, 'normal')) {
@@ -711,7 +773,8 @@ try {
         '--evidence', (Join-Path $temporaryRoot 'junction-release-evidence.json'),
         '--environment', 'clear',
         '--environment-file', $environmentPath,
-        '--allow-environment', 'COLAY_CONPTY_SELF_TEST'
+        '--allow-environment', 'COLAY_CONPTY_SELF_TEST',
+        '--allow-environment', 'SystemRoot'
     )
     foreach ($argument in @($barrierPath, $releasePath, $inputText, $releaseBase64, 'normal')) {
         $junctionArguments += @('--argument-base64', (ConvertTo-Base64Utf8 $argument))
@@ -752,7 +815,8 @@ try {
         '--evidence', (Join-Path $temporaryRoot 'junction-wait-evidence.json'),
         '--environment', 'clear',
         '--environment-file', $environmentPath,
-        '--allow-environment', 'COLAY_CONPTY_SELF_TEST'
+        '--allow-environment', 'COLAY_CONPTY_SELF_TEST',
+        '--allow-environment', 'SystemRoot'
     )
     foreach ($argument in @($barrierPath, $releasePath, $inputText, $releaseBase64, 'normal')) {
         $junctionWaitArguments += @('--argument-base64', (ConvertTo-Base64Utf8 $argument))
@@ -833,6 +897,7 @@ try {
                 '--environment', 'clear',
                 '--environment-file', $environmentPath,
                 '--allow-environment', 'COLAY_CONPTY_SELF_TEST',
+                '--allow-environment', 'SystemRoot',
                 '--test-release-pin-marker', $raceMarker,
                 '--test-release-hold-ms', '750'
             )
@@ -889,7 +954,8 @@ try {
         '--evidence', (Join-Path $temporaryRoot 'existing-release-evidence.json'),
         '--environment', 'clear',
         '--environment-file', $environmentPath,
-        '--allow-environment', 'COLAY_CONPTY_SELF_TEST'
+        '--allow-environment', 'COLAY_CONPTY_SELF_TEST',
+        '--allow-environment', 'SystemRoot'
     )
     $previousErrorActionPreference = $ErrorActionPreference
     try {
@@ -930,7 +996,8 @@ try {
         '--evidence', $descendantEvidence,
         '--environment', 'clear',
         '--environment-file', $environmentPath,
-        '--allow-environment', 'COLAY_CONPTY_SELF_TEST'
+        '--allow-environment', 'COLAY_CONPTY_SELF_TEST',
+        '--allow-environment', 'SystemRoot'
     )
     foreach ($argument in @((Join-Path $descendantWork 'unused.barrier'), $descendantPidPath, 'unused', $releaseBase64, 'spawn-descendant')) {
         $descendantArguments += @('--argument-base64', (ConvertTo-Base64Utf8 $argument))
@@ -978,6 +1045,7 @@ try {
         '--environment', 'clear',
         '--environment-file', $environmentPath,
         '--allow-environment', 'COLAY_CONPTY_SELF_TEST',
+        '--allow-environment', 'SystemRoot',
         '--test-capture-fail-after-bytes', '64'
     )
     foreach ($argument in @((Join-Path $captureFailureWork 'unused.barrier'), (Join-Path $captureFailureWork 'unused.signal'), 'unused', $releaseBase64, 'spam')) {
@@ -1027,6 +1095,7 @@ try {
         '--environment', 'clear',
         '--environment-file', $environmentPath,
         '--allow-environment', 'COLAY_CONPTY_SELF_TEST',
+        '--allow-environment', 'SystemRoot',
         '--maximum-watchdog-ms', '1500',
         '--test-close-delay-ms', '5000'
     )
@@ -1077,6 +1146,7 @@ try {
         '--environment', 'clear',
         '--environment-file', $environmentPath,
         '--allow-environment', 'COLAY_CONPTY_SELF_TEST',
+        '--allow-environment', 'SystemRoot',
         '--maximum-watchdog-ms', '1500',
         '--test-input-write-delay-ms', '5000'
     )
@@ -1252,7 +1322,8 @@ try {
             '--evidence', $parserCase.Evidence,
             '--environment', 'clear',
             '--environment-file', $environmentPath,
-            '--allow-environment', 'COLAY_CONPTY_SELF_TEST'
+            '--allow-environment', 'COLAY_CONPTY_SELF_TEST',
+            '--allow-environment', 'SystemRoot'
         ) + $parserCase.Extra
         $previousErrorActionPreference = $ErrorActionPreference
         try {
@@ -1321,13 +1392,15 @@ try {
             'COLAY_HOME',
             'COLAY_TEST_FAKE_PROVIDERS_ONLY',
             'COLAY_TEST_TUI_TRANSPORT_CONTROL_DIR',
-            'COLAY_TEST_TUI_TRANSPORT_SCENARIO'
+            'COLAY_TEST_TUI_TRANSPORT_SCENARIO',
+            'SystemRoot'
         )
         $productEnvironmentValues = @{
             COLAY_HOME = $productHome
             COLAY_TEST_FAKE_PROVIDERS_ONLY = '1'
             COLAY_TEST_TUI_TRANSPORT_CONTROL_DIR = $productControlDirectory
             COLAY_TEST_TUI_TRANSPORT_SCENARIO = 'initial-delay'
+            SystemRoot = $systemRootValue
         }
         $productEnvironmentLines = @('COLAY_CONPTY_ENV_V1')
         foreach ($name in $productEnvironmentNames) {

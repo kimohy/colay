@@ -68,6 +68,21 @@ LeaveAlternateScreen. A negative self-test reproduced the false positive before
 the correction. The final oracle counts Shows after Leave, requires exactly one,
 and returns the observed value; both product and no-argument harness runs pass.
 
+PR #28's first push and pull-request runs, `31384328149` and `31384386309`,
+retained the successful Ubuntu product PTY and macOS gates but failed Windows
+before the product subrun. The .NET Framework self-test child was launched with
+a deliberately cleared environment and exited before its first output token on
+the hosted runner. A local four-arm bootstrap matrix against the managed child
+exited nonzero with neither variable and with `WINDIR` alone, while
+`SystemRoot` alone and both variables exited 0. The correction therefore passes
+only validated `SystemRoot` through the same explicit allowlist used by the
+scenario variables. Evidence proves the exact two self-test environment names
+and records both zero and intentional nonzero child exit codes for future
+early-exit diagnostics. Local
+standalone and actual-product ConPTY runs pass after the correction. Neither
+failed run nor the local correction is relabeled as green PR CI; the replacement
+hosted run remains required.
+
 An independent source review reported no blocker or high finding. TUI-014 is
 source-qualified and remains `fixed` until PR CI, merge, nightly publication,
 and installed-package qualification pass. The campaign-discovered TUI-040..043

@@ -380,3 +380,17 @@ Transport design:
   passed without creating state. PR CI, merge, nightly, and installed-package
   qualification remain separate subsequent evidence; only after all of them pass
   can TUI-014 move to `verified`.
+- 2026-08-10: PR #28's initial push and pull-request CI runs `31384328149`
+  and `31384386309` both passed Ubuntu, including the actual-product PTY smoke,
+  and macOS, but failed the Windows ConPTY step before its product smoke. The
+  harness's .NET Framework self-test child exited before its first token. The
+  relevant portability boundary was a .NET Framework child launched without
+  `SystemRoot`. A four-arm local bootstrap matrix produced nonzero loader exits
+  with neither variable and with `WINDIR` alone, while `SystemRoot` alone and
+  both variables exited 0. The candidate correction therefore allowlists only
+  validated `SystemRoot` in addition to the scenario variables, verifies the
+  exact evidence names, and records the observed child exit code on this failure
+  class. Both zero and intentional nonzero child exits have regression coverage.
+  Standalone and actual-product
+  Windows ConPTY runs pass locally after the correction; a new hosted Windows
+  run remains the acceptance boundary.

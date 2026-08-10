@@ -724,8 +724,14 @@ internal static class WindowsConptyScenarioHarness
 
                         if (waitOutput.Outcome == "child_exit")
                         {
+                            uint observedExitCode;
+                            CheckBool(
+                                Native.GetExitCodeProcess(process, out observedExitCode),
+                                "GetExitCodeProcess(WAIT_OUTPUT_UTF8 child exit)");
+                            evidence.ChildExitCode = observedExitCode;
                             throw new EndOfStreamException(
-                                "WAIT_OUTPUT_UTF8 child exited before token while the output pipe remained open");
+                                "WAIT_OUTPUT_UTF8 child exited before token while the output pipe remained open " +
+                                "(exit code " + observedExitCode.ToString(CultureInfo.InvariantCulture) + ")");
                         }
 
                         record.MatchStart = waitOutput.MatchStart;

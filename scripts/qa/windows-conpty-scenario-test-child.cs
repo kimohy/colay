@@ -9,6 +9,7 @@ internal static class WindowsConptyScenarioTestChild
 {
     private const string RequiredEnvironmentName = "COLAY_CONPTY_SELF_TEST";
     private const string ForbiddenEnvironmentName = "COLAY_CONPTY_FORBIDDEN_SENTINEL";
+    private const string SystemRootEnvironmentName = "SystemRoot";
 
     private static int Main(string[] args)
     {
@@ -78,6 +79,13 @@ internal static class WindowsConptyScenarioTestChild
         {
             Console.Error.WriteLine("clear environment leaked a forbidden sentinel");
             return 69;
+        }
+
+        string systemRoot = Environment.GetEnvironmentVariable(SystemRootEnvironmentName);
+        if (string.IsNullOrEmpty(systemRoot) || !Directory.Exists(systemRoot))
+        {
+            Console.Error.WriteLine("clear environment omitted a valid SystemRoot bootstrap path");
+            return 73;
         }
 
         Console.WriteLine("CLEAR_ENV_OK");
