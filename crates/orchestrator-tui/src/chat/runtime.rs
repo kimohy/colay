@@ -20,6 +20,7 @@ const SNAPSHOT_REFRESH_INTERVAL: Duration = Duration::from_millis(200);
 const INITIAL_REFRESH_PENDING_REASON: &str =
     "Initial workspace refresh is pending; controls are disabled until it completes";
 const REFRESH_PENDING_RETRY: &str = "workspace refresh is pending; retry after it completes";
+const OPERATION_PENDING_RETRY: &str = "workspace operation is pending; retry after it completes";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkspaceExit {
@@ -200,7 +201,7 @@ where
     let mut safety = RuntimeSafety::default();
 
     loop {
-        dirty |= drain_refresh_completion(
+        dirty |= drain_pending_completion(
             transport,
             &mut pending,
             &mut snapshot,
@@ -232,7 +233,7 @@ where
             INPUT_POLL_INTERVAL.min(remaining_refresh)
         };
         let event_ready = events.poll(poll_timeout)?;
-        dirty |= drain_refresh_completion(
+        dirty |= drain_pending_completion(
             transport,
             &mut pending,
             &mut snapshot,
@@ -272,13 +273,14 @@ where
                 let selection_checkpoint = state.selection_checkpoint();
                 let composer_checkpoint = state.composer_checkpoint();
                 let effect = state.handle_key(key, &snapshot, area);
+                let pending_retry = pending
+                    .as_ref()
+                    .map_or(REFRESH_PENDING_RETRY, PendingOperation::retry_message);
                 let runtime_effect = match effect {
                     UiEffect::PersistSelection(_) if pending.is_some() => {
                         state.restore_selection(selection_checkpoint);
                         RuntimeEffect::Continue(
-                            state.set_feedback_changed(ActionFeedback::warning(
-                                REFRESH_PENDING_RETRY,
-                            )),
+                            state.set_feedback_changed(ActionFeedback::warning(pending_retry)),
                         )
                     }
                     UiEffect::PersistSelection(prepared) => {
@@ -297,13 +299,15 @@ where
                         ..
                     }) if pending.is_some() => RuntimeEffect::Exit(WorkspaceExit::Quit),
                     UiEffect::Dispatch(_) if pending.is_some() => RuntimeEffect::Continue(
-                        state.set_feedback_changed(ActionFeedback::warning(REFRESH_PENDING_RETRY)),
+                        state.set_feedback_changed(ActionFeedback::warning(pending_retry)),
                     ),
                     effect => apply_runtime_effect(
                         effect,
                         transport,
+                        &mut pending,
                         &mut snapshot,
                         state,
+                        composer_checkpoint,
                         &mut last_refresh,
                         &mut safety,
                         events,
@@ -321,7 +325,6 @@ where
     }
 }
 
-#[derive(Clone, Copy)]
 enum PendingOperation {
     InitialRefresh {
         operation_id: super::WorkspaceOperationId,
@@ -329,19 +332,37 @@ enum PendingOperation {
     PeriodicRefresh {
         operation_id: super::WorkspaceOperationId,
     },
+    Dispatch {
+        operation_id: super::WorkspaceOperationId,
+        prepared: PreparedAction,
+        composer_checkpoint: ComposerCheckpoint,
+    },
+    PostDispatchRefresh {
+        operation_id: super::WorkspaceOperationId,
+    },
 }
 
 impl PendingOperation {
-    fn operation_id(self) -> super::WorkspaceOperationId {
+    fn operation_id(&self) -> super::WorkspaceOperationId {
         match self {
-            Self::InitialRefresh { operation_id } | Self::PeriodicRefresh { operation_id } => {
-                operation_id
-            }
+            Self::InitialRefresh { operation_id }
+            | Self::PeriodicRefresh { operation_id }
+            | Self::Dispatch { operation_id, .. }
+            | Self::PostDispatchRefresh { operation_id } => *operation_id,
         }
     }
 
-    fn is_initial(self) -> bool {
+    fn is_initial(&self) -> bool {
         matches!(self, Self::InitialRefresh { .. })
+    }
+
+    fn retry_message(&self) -> &'static str {
+        match self {
+            Self::Dispatch { .. } => OPERATION_PENDING_RETRY,
+            Self::InitialRefresh { .. }
+            | Self::PeriodicRefresh { .. }
+            | Self::PostDispatchRefresh { .. } => REFRESH_PENDING_RETRY,
+        }
     }
 }
 
@@ -368,7 +389,7 @@ fn tui_driver_error(error: DriverError) -> TuiError {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn drain_refresh_completion<T, F>(
+fn drain_pending_completion<T, F>(
     transport: &mut T,
     pending: &mut Option<PendingOperation>,
     snapshot: &mut WorkspaceSnapshot,
@@ -382,7 +403,7 @@ where
     T: WorkspaceTransport,
     F: FnOnce() -> Instant,
 {
-    let Some(pending_operation) = *pending else {
+    let Some(pending_operation) = pending.as_ref() else {
         return Ok(false);
     };
     let completion = match transport.try_completion() {
@@ -390,44 +411,122 @@ where
         Ok(None) => return Ok(false),
         Err(error) if pending_operation.is_initial() => return Err(tui_driver_error(error)),
         Err(error) => {
-            *pending = None;
-            let dirty = degrade_for_refresh(
-                snapshot,
-                state,
-                safety,
-                "workspace refresh failed",
-                &error.to_string(),
-            );
-            *last_refresh = completion_time();
-            return Ok(dirty);
+            let pending_operation = pending
+                .take()
+                .expect("a failed completion must still own pending authority");
+            return match pending_operation {
+                PendingOperation::InitialRefresh { .. } => unreachable!(
+                    "initial completion retrieval errors must remain fatal entry failures"
+                ),
+                PendingOperation::Dispatch { .. } => Ok(latch_mutation_uncertainty(
+                    snapshot,
+                    state,
+                    safety,
+                    "dispatch acceptance is uncertain",
+                    &error.to_string(),
+                )),
+                PendingOperation::PeriodicRefresh { .. }
+                | PendingOperation::PostDispatchRefresh { .. } => {
+                    let dirty = degrade_for_refresh(
+                        snapshot,
+                        state,
+                        safety,
+                        "workspace refresh failed",
+                        &error.to_string(),
+                    );
+                    *last_refresh = completion_time();
+                    Ok(dirty)
+                }
+            };
         }
     };
-    *pending = None;
-    let result = match completion {
-        WorkspaceCompletion::Refresh {
-            operation_id,
-            result,
-        } if operation_id == pending_operation.operation_id() => result.map(|candidate| *candidate),
-        _ => Err(DriverError::new(
-            "workspace transport returned a mismatched completion",
-        )),
-    };
-
-    if pending_operation.is_initial() {
-        let source_snapshot = result.map_err(tui_driver_error)?;
-        let presentation = presentation_workspace_snapshot(source_snapshot)
-            .map_err(|error| TuiError::InvalidControlInput(error.to_string()))?;
-        *snapshot = presentation.snapshot;
-        state.reconcile_presented_snapshot(snapshot, presentation.review_fingerprints);
-        let _ = clear_transient_refresh_feedback(state);
-        *initial_refresh_complete = true;
-        *last_refresh = completion_time();
-        return Ok(true);
+    let pending_operation = pending
+        .take()
+        .expect("a ready completion must still own pending authority");
+    let expected_operation_id = pending_operation.operation_id();
+    match pending_operation {
+        PendingOperation::InitialRefresh { .. } => {
+            let result = match completion {
+                WorkspaceCompletion::Refresh {
+                    operation_id,
+                    result,
+                } if operation_id == expected_operation_id => result.map(|candidate| *candidate),
+                _ => Err(DriverError::new(
+                    "workspace transport returned a mismatched completion",
+                )),
+            };
+            let source_snapshot = result.map_err(tui_driver_error)?;
+            let presentation = presentation_workspace_snapshot(source_snapshot)
+                .map_err(|error| TuiError::InvalidControlInput(error.to_string()))?;
+            *snapshot = presentation.snapshot;
+            state.reconcile_presented_snapshot(snapshot, presentation.review_fingerprints);
+            let _ = clear_transient_refresh_feedback(state);
+            *initial_refresh_complete = true;
+            *last_refresh = completion_time();
+            Ok(true)
+        }
+        PendingOperation::PeriodicRefresh { .. } | PendingOperation::PostDispatchRefresh { .. } => {
+            let result = match completion {
+                WorkspaceCompletion::Refresh {
+                    operation_id,
+                    result,
+                } if operation_id == expected_operation_id => result.map(|candidate| *candidate),
+                _ => Err(DriverError::new(
+                    "workspace transport returned a mismatched completion",
+                )),
+            };
+            let dirty = apply_refresh_result(result, snapshot, state, safety);
+            *last_refresh = completion_time();
+            Ok(dirty)
+        }
+        PendingOperation::Dispatch {
+            prepared,
+            composer_checkpoint,
+            ..
+        } => {
+            let result = match completion {
+                WorkspaceCompletion::Dispatch {
+                    operation_id,
+                    result,
+                } if operation_id == expected_operation_id => result,
+                _ => Err(DriverError::new(
+                    "workspace transport returned a mismatched completion",
+                )),
+            };
+            match result {
+                Ok(DispatchOutcome::Accepted(feedback)) => {
+                    let mut dirty = prepared.clear_composer_on_success
+                        && state.clear_composer_if_matches(&composer_checkpoint);
+                    dirty |= state.set_feedback_changed(feedback);
+                    match transport.submit(WorkspaceRequest::Refresh(snapshot.cursor.clone())) {
+                        Ok(operation_id) => {
+                            *pending = Some(PendingOperation::PostDispatchRefresh { operation_id });
+                            Ok(dirty)
+                        }
+                        Err(error) => {
+                            dirty |= degrade_for_refresh(
+                                snapshot,
+                                state,
+                                safety,
+                                "post-dispatch refresh admission failed",
+                                &error.to_string(),
+                            );
+                            *last_refresh = completion_time();
+                            Ok(dirty)
+                        }
+                    }
+                }
+                Ok(DispatchOutcome::Rejected(feedback)) => Ok(state.set_feedback_changed(feedback)),
+                Err(error) => Ok(latch_mutation_uncertainty(
+                    snapshot,
+                    state,
+                    safety,
+                    "dispatch acceptance is uncertain",
+                    &error.to_string(),
+                )),
+            }
+        }
     }
-
-    let dirty = apply_refresh_result(result, snapshot, state, safety);
-    *last_refresh = completion_time();
-    Ok(dirty)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -488,6 +587,7 @@ fn complete_request<T: WorkspaceTransport>(
     }
 }
 
+#[cfg(test)]
 fn refresh_from_transport<T: WorkspaceTransport>(
     transport: &mut T,
     cursor: WorkspaceCursor,
@@ -496,18 +596,6 @@ fn refresh_from_transport<T: WorkspaceTransport>(
         WorkspaceCompletion::Refresh { result, .. } => result.map(|snapshot| *snapshot),
         _ => Err(DriverError::new(
             "workspace transport returned a non-refresh completion",
-        )),
-    }
-}
-
-fn dispatch_from_transport<T: WorkspaceTransport>(
-    transport: &mut T,
-    action: WorkspaceAction,
-) -> Result<DispatchOutcome, DriverError> {
-    match complete_request(transport, WorkspaceRequest::Dispatch(action))? {
-        WorkspaceCompletion::Dispatch { result, .. } => result,
-        _ => Err(DriverError::new(
-            "workspace transport returned a non-dispatch completion",
         )),
     }
 }
@@ -572,8 +660,10 @@ fn apply_local_effect(effect: UiEffect, state: &mut WorkspaceState) -> bool {
 fn apply_runtime_effect<T: WorkspaceTransport, E: EventSource>(
     effect: UiEffect,
     transport: &mut T,
+    pending: &mut Option<PendingOperation>,
     snapshot: &mut WorkspaceSnapshot,
     state: &mut WorkspaceState,
+    composer_checkpoint: ComposerCheckpoint,
     last_refresh: &mut Instant,
     safety: &mut RuntimeSafety,
     events: &E,
@@ -604,36 +694,33 @@ fn apply_runtime_effect<T: WorkspaceTransport, E: EventSource>(
             }
             RuntimeEffect::Exit(WorkspaceExit::Administration { task_id, intent })
         }
-        UiEffect::Dispatch(prepared) => match dispatch_from_transport(transport, prepared.action) {
-            Ok(DispatchOutcome::Accepted(feedback)) => {
-                if prepared.clear_composer_on_success {
-                    state.clear_composer();
+        UiEffect::Dispatch(prepared) => {
+            let request = WorkspaceRequest::Dispatch(prepared.action.clone());
+            match transport.submit(request) {
+                Ok(operation_id) => {
+                    *pending = Some(PendingOperation::Dispatch {
+                        operation_id,
+                        prepared,
+                        composer_checkpoint,
+                    });
+                    RuntimeEffect::Continue(false)
                 }
-                state.set_feedback(feedback);
-                let _ = refresh_snapshot_with_completion(
-                    transport,
-                    snapshot,
-                    state,
-                    last_refresh,
-                    safety,
-                    |_, _| events.now(),
-                );
-                RuntimeEffect::Continue(true)
+                Err(error) => {
+                    *last_refresh = events.now();
+                    RuntimeEffect::Continue(degrade_for_refresh(
+                        snapshot,
+                        state,
+                        safety,
+                        "dispatch admission failed",
+                        &error.to_string(),
+                    ))
+                }
             }
-            Ok(DispatchOutcome::Rejected(feedback)) => {
-                RuntimeEffect::Continue(state.set_feedback_changed(feedback))
-            }
-            Err(error) => RuntimeEffect::Continue(latch_mutation_uncertainty(
-                snapshot,
-                state,
-                safety,
-                "dispatch acceptance is uncertain",
-                &error.to_string(),
-            )),
-        },
+        }
     }
 }
 
+#[cfg(test)]
 fn refresh_snapshot_with_completion<T, F>(
     transport: &mut T,
     snapshot: &mut WorkspaceSnapshot,
@@ -968,7 +1055,7 @@ mod tests {
     struct ManualTransport {
         clock: VirtualClock,
         operation_ids: crate::chat::WorkspaceOperationIdAllocator,
-        completions: VecDeque<(Duration, Duration, WorkspaceCompletion)>,
+        completions: VecDeque<(Duration, Duration, Result<WorkspaceCompletion, DriverError>)>,
         submissions: Vec<(Duration, WorkspaceOperationId, WorkspaceRequest)>,
     }
 
@@ -991,6 +1078,19 @@ mod tests {
             deadline: Duration,
             clock_advance: Duration,
             completion: WorkspaceCompletion,
+        ) {
+            self.schedule_result_at_with_clock_advance(deadline, clock_advance, Ok(completion));
+        }
+
+        fn schedule_error_at(&mut self, deadline: Duration, error: DriverError) {
+            self.schedule_result_at_with_clock_advance(deadline, Duration::ZERO, Err(error));
+        }
+
+        fn schedule_result_at_with_clock_advance(
+            &mut self,
+            deadline: Duration,
+            clock_advance: Duration,
+            completion: Result<WorkspaceCompletion, DriverError>,
         ) {
             assert!(
                 self.completions
@@ -1027,7 +1127,7 @@ mod tests {
                     unreachable!("ready completion disappeared")
                 };
                 self.clock.advance(clock_advance);
-                Ok(Some(completion))
+                completion.map(Some)
             } else {
                 Ok(None)
             }
@@ -1707,6 +1807,667 @@ mod tests {
             "frames: {frames:?}"
         );
         assert_eq!(terminal.get_frame().area(), Rect::new(0, 0, 80, 20));
+        Ok(())
+    }
+
+    #[test]
+    fn pending_dispatch_keeps_edit_resize_navigation_and_quit_live()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let clock = VirtualClock::new();
+        let mut transport = ManualTransport::new(clock.clone());
+        transport.schedule_at(
+            Duration::ZERO,
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(1),
+                result: Ok(Box::new(valid_snapshot())),
+            },
+        );
+        transport.schedule_at(
+            Duration::from_millis(500),
+            WorkspaceCompletion::Dispatch {
+                operation_id: WorkspaceOperationId::new(2),
+                result: Ok(DispatchOutcome::Accepted(ActionFeedback::info(
+                    "accepted after quit",
+                ))),
+            },
+        );
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let mut terminal = Terminal::with_options(
+            RecordingBackend::new(110, 30, clock.clone(), Arc::clone(&frames)),
+            TerminalOptions {
+                viewport: Viewport::Fixed(Rect::new(0, 0, 110, 30)),
+            },
+        )?;
+        let mut events = ScheduledEvents::with_clock(
+            clock.clone(),
+            [
+                (Duration::ZERO, key(KeyCode::Enter, KeyModifiers::NONE)),
+                (
+                    Duration::from_millis(25),
+                    key(KeyCode::Char('!'), KeyModifiers::NONE),
+                ),
+                (Duration::from_millis(25), Event::Resize(80, 20)),
+                (
+                    Duration::from_millis(25),
+                    key(KeyCode::Tab, KeyModifiers::NONE),
+                ),
+                (
+                    Duration::from_millis(25),
+                    key(KeyCode::Char('q'), KeyModifiers::NONE),
+                ),
+            ],
+        );
+        let mut state = WorkspaceState::default();
+        state.set_composer("send once");
+
+        assert_eq!(
+            run_loop_with_transport(&mut transport, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+
+        assert_eq!(clock.elapsed(), Duration::from_millis(100));
+        assert_eq!(state.composer(), "send once!");
+        assert_eq!(state.focus(), FocusPane::Tasks);
+        assert_eq!(terminal.get_frame().area(), Rect::new(0, 0, 80, 20));
+        let frames = frames
+            .lock()
+            .map_err(|_| io::Error::other("frame log was poisoned"))?;
+        assert!(
+            frames.iter().any(|(at, size)| {
+                *at == Duration::from_millis(50) && *size == Size::new(80, 20)
+            }),
+            "frames: {frames:?}"
+        );
+        assert_eq!(
+            transport.submissions,
+            [
+                (
+                    Duration::ZERO,
+                    WorkspaceOperationId::new(1),
+                    WorkspaceRequest::Refresh(WorkspaceCursor::default()),
+                ),
+                (
+                    Duration::ZERO,
+                    WorkspaceOperationId::new(2),
+                    WorkspaceRequest::Dispatch(WorkspaceAction::SubmitMessage {
+                        target: ComposerTarget::Orchestrator,
+                        content: "send once".to_owned(),
+                    }),
+                ),
+            ]
+        );
+        let output = terminal
+            .backend()
+            .inner
+            .buffer()
+            .content()
+            .iter()
+            .map(Cell::symbol)
+            .collect::<String>();
+        assert!(!output.contains("READ ONLY"), "{output}");
+        Ok(())
+    }
+
+    #[test]
+    fn repeat_enter_during_pending_dispatch_is_admitted_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let clock = VirtualClock::new();
+        let mut transport = ManualTransport::new(clock.clone());
+        transport.schedule_at(
+            Duration::ZERO,
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(1),
+                result: Ok(Box::new(valid_snapshot())),
+            },
+        );
+        transport.schedule_at(
+            Duration::from_millis(500),
+            WorkspaceCompletion::Dispatch {
+                operation_id: WorkspaceOperationId::new(2),
+                result: Ok(DispatchOutcome::Accepted(ActionFeedback::info(
+                    "accepted after quit",
+                ))),
+            },
+        );
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScheduledEvents::with_clock(
+            clock,
+            [
+                (Duration::ZERO, key(KeyCode::Enter, KeyModifiers::NONE)),
+                (
+                    Duration::from_millis(25),
+                    key(KeyCode::Enter, KeyModifiers::NONE),
+                ),
+                (
+                    Duration::from_millis(25),
+                    key(KeyCode::Tab, KeyModifiers::NONE),
+                ),
+                (
+                    Duration::from_millis(25),
+                    key(KeyCode::Char('q'), KeyModifiers::NONE),
+                ),
+            ],
+        );
+        let mut state = WorkspaceState::default();
+        state.set_composer("send once");
+
+        assert_eq!(
+            run_loop_with_transport(&mut transport, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+
+        assert_eq!(
+            transport.submissions,
+            [
+                (
+                    Duration::ZERO,
+                    WorkspaceOperationId::new(1),
+                    WorkspaceRequest::Refresh(WorkspaceCursor::default()),
+                ),
+                (
+                    Duration::ZERO,
+                    WorkspaceOperationId::new(2),
+                    WorkspaceRequest::Dispatch(WorkspaceAction::SubmitMessage {
+                        target: ComposerTarget::Orchestrator,
+                        content: "send once".to_owned(),
+                    }),
+                ),
+            ]
+        );
+        assert_eq!(state.composer(), "send once");
+        assert_eq!(
+            state.feedback(),
+            Some(&ActionFeedback::warning(
+                "workspace operation is pending; retry after it completes"
+            ))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn late_dispatch_acceptance_preserves_newer_composer_edits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let clock = VirtualClock::new();
+        let mut transport = ManualTransport::new(clock.clone());
+        transport.schedule_at(
+            Duration::ZERO,
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(1),
+                result: Ok(Box::new(valid_snapshot())),
+            },
+        );
+        transport.schedule_at(
+            Duration::from_millis(100),
+            WorkspaceCompletion::Dispatch {
+                operation_id: WorkspaceOperationId::new(2),
+                result: Ok(DispatchOutcome::Accepted(ActionFeedback::info(
+                    "accepted original",
+                ))),
+            },
+        );
+        transport.schedule_at(
+            Duration::from_millis(150),
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(3),
+                result: Ok(Box::new(valid_snapshot())),
+            },
+        );
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScheduledEvents::with_clock(
+            clock,
+            [
+                (Duration::ZERO, key(KeyCode::Enter, KeyModifiers::NONE)),
+                (
+                    Duration::from_millis(25),
+                    key(KeyCode::Char('!'), KeyModifiers::NONE),
+                ),
+                (Duration::from_millis(150), Event::FocusGained),
+                (Duration::ZERO, key(KeyCode::Tab, KeyModifiers::NONE)),
+                (Duration::ZERO, key(KeyCode::Char('q'), KeyModifiers::NONE)),
+            ],
+        );
+        let mut state = WorkspaceState::default();
+        state.set_composer("original");
+
+        assert_eq!(
+            run_loop_with_transport(&mut transport, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+
+        assert_eq!(state.composer(), "original!");
+        assert_eq!(
+            state.feedback(),
+            Some(&ActionFeedback::info("accepted original"))
+        );
+        assert_eq!(
+            transport
+                .submissions
+                .iter()
+                .map(|(_, _, request)| request.clone())
+                .collect::<Vec<_>>(),
+            [
+                WorkspaceRequest::Refresh(WorkspaceCursor::default()),
+                WorkspaceRequest::Dispatch(WorkspaceAction::SubmitMessage {
+                    target: ComposerTarget::Orchestrator,
+                    content: "original".to_owned(),
+                }),
+                WorkspaceRequest::Refresh(WorkspaceCursor::default()),
+            ]
+        );
+        assert!(!rendered(&terminal).contains("READ ONLY"));
+        Ok(())
+    }
+
+    #[test]
+    fn unchanged_composer_clears_only_after_acceptance() -> Result<(), Box<dyn std::error::Error>> {
+        let clock = VirtualClock::new();
+        let mut transport = ManualTransport::new(clock.clone());
+        transport.schedule_at(
+            Duration::ZERO,
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(1),
+                result: Ok(Box::new(valid_snapshot())),
+            },
+        );
+        transport.schedule_at(
+            Duration::from_millis(100),
+            WorkspaceCompletion::Dispatch {
+                operation_id: WorkspaceOperationId::new(2),
+                result: Ok(DispatchOutcome::Accepted(ActionFeedback::info("accepted"))),
+            },
+        );
+        transport.schedule_at(
+            Duration::from_millis(100),
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(3),
+                result: Ok(Box::new(valid_snapshot())),
+            },
+        );
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScheduledEvents::with_clock(
+            clock.clone(),
+            [
+                (Duration::ZERO, key(KeyCode::Enter, KeyModifiers::NONE)),
+                (
+                    Duration::from_millis(50),
+                    key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                ),
+                (
+                    Duration::from_millis(75),
+                    key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                ),
+            ],
+        );
+        let mut state = WorkspaceState::default();
+        state.set_composer("clear after acceptance");
+
+        assert_eq!(
+            run_loop_with_transport(&mut transport, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+
+        assert_eq!(clock.elapsed(), Duration::from_millis(125));
+        assert_eq!(state.composer(), "");
+        assert_eq!(transport.submissions.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn accepted_dispatch_keeps_mutations_blocked_through_post_refresh()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let clock = VirtualClock::new();
+        let mut transport = ManualTransport::new(clock.clone());
+        transport.schedule_at(
+            Duration::ZERO,
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(1),
+                result: Ok(Box::new(valid_snapshot())),
+            },
+        );
+        transport.schedule_at(
+            Duration::from_millis(50),
+            WorkspaceCompletion::Dispatch {
+                operation_id: WorkspaceOperationId::new(2),
+                result: Ok(DispatchOutcome::Accepted(ActionFeedback::info(
+                    "accepted first",
+                ))),
+            },
+        );
+        transport.schedule_at(
+            Duration::from_millis(200),
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(3),
+                result: Ok(Box::new(valid_snapshot())),
+            },
+        );
+        transport.schedule_at(
+            Duration::from_millis(500),
+            WorkspaceCompletion::Dispatch {
+                operation_id: WorkspaceOperationId::new(4),
+                result: Ok(DispatchOutcome::Accepted(ActionFeedback::info(
+                    "accepted second",
+                ))),
+            },
+        );
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScheduledEvents::with_clock(
+            clock,
+            [
+                (Duration::ZERO, key(KeyCode::Enter, KeyModifiers::NONE)),
+                (
+                    Duration::from_millis(75),
+                    key(KeyCode::Char('s'), KeyModifiers::NONE),
+                ),
+                (Duration::ZERO, key(KeyCode::Char('e'), KeyModifiers::NONE)),
+                (Duration::ZERO, key(KeyCode::Char('c'), KeyModifiers::NONE)),
+                (Duration::ZERO, key(KeyCode::Char('o'), KeyModifiers::NONE)),
+                (Duration::ZERO, key(KeyCode::Char('n'), KeyModifiers::NONE)),
+                (Duration::ZERO, key(KeyCode::Char('d'), KeyModifiers::NONE)),
+                (Duration::ZERO, key(KeyCode::Enter, KeyModifiers::NONE)),
+                (Duration::from_millis(150), Event::FocusGained),
+                (Duration::ZERO, key(KeyCode::Enter, KeyModifiers::NONE)),
+                (Duration::ZERO, key(KeyCode::Tab, KeyModifiers::NONE)),
+                (Duration::ZERO, key(KeyCode::Char('q'), KeyModifiers::NONE)),
+            ],
+        );
+        let mut state = WorkspaceState::default();
+        state.set_composer("first");
+
+        assert_eq!(
+            run_loop_with_transport(&mut transport, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+
+        assert_eq!(state.composer(), "second");
+        assert_eq!(
+            transport
+                .submissions
+                .iter()
+                .map(|(_, _, request)| request.clone())
+                .collect::<Vec<_>>(),
+            [
+                WorkspaceRequest::Refresh(WorkspaceCursor::default()),
+                WorkspaceRequest::Dispatch(WorkspaceAction::SubmitMessage {
+                    target: ComposerTarget::Orchestrator,
+                    content: "first".to_owned(),
+                }),
+                WorkspaceRequest::Refresh(WorkspaceCursor::default()),
+                WorkspaceRequest::Dispatch(WorkspaceAction::SubmitMessage {
+                    target: ComposerTarget::Orchestrator,
+                    content: "second".to_owned(),
+                }),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn post_accept_refresh_failure_degrades_before_another_submit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let clock = VirtualClock::new();
+        let mut transport = ManualTransport::new(clock.clone());
+        transport.schedule_at(
+            Duration::ZERO,
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(1),
+                result: Ok(Box::new(valid_snapshot())),
+            },
+        );
+        transport.schedule_at(
+            Duration::from_millis(50),
+            WorkspaceCompletion::Dispatch {
+                operation_id: WorkspaceOperationId::new(2),
+                result: Ok(DispatchOutcome::Accepted(ActionFeedback::info(
+                    "accepted first",
+                ))),
+            },
+        );
+        transport.schedule_at(
+            Duration::from_millis(100),
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(3),
+                result: Err(DriverError::new("post-accept projection unavailable")),
+            },
+        );
+        transport.schedule_at(
+            Duration::from_millis(325),
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(4),
+                result: Ok(Box::new(valid_snapshot())),
+            },
+        );
+        transport.schedule_at(
+            Duration::from_millis(500),
+            WorkspaceCompletion::Dispatch {
+                operation_id: WorkspaceOperationId::new(5),
+                result: Ok(DispatchOutcome::Accepted(ActionFeedback::info(
+                    "accepted second",
+                ))),
+            },
+        );
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScheduledEvents::with_clock(
+            clock,
+            [
+                (Duration::ZERO, key(KeyCode::Enter, KeyModifiers::NONE)),
+                (
+                    Duration::from_millis(125),
+                    key(KeyCode::Char('s'), KeyModifiers::NONE),
+                ),
+                (Duration::ZERO, key(KeyCode::Char('e'), KeyModifiers::NONE)),
+                (Duration::ZERO, key(KeyCode::Char('c'), KeyModifiers::NONE)),
+                (Duration::ZERO, key(KeyCode::Char('o'), KeyModifiers::NONE)),
+                (Duration::ZERO, key(KeyCode::Char('n'), KeyModifiers::NONE)),
+                (Duration::ZERO, key(KeyCode::Char('d'), KeyModifiers::NONE)),
+                (Duration::ZERO, key(KeyCode::Enter, KeyModifiers::NONE)),
+                (Duration::from_millis(225), Event::FocusGained),
+                (Duration::ZERO, key(KeyCode::Enter, KeyModifiers::NONE)),
+                (Duration::ZERO, key(KeyCode::Tab, KeyModifiers::NONE)),
+                (Duration::ZERO, key(KeyCode::Char('q'), KeyModifiers::NONE)),
+            ],
+        );
+        let mut state = WorkspaceState::default();
+        state.set_composer("first");
+
+        assert_eq!(
+            run_loop_with_transport(&mut transport, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+
+        assert_eq!(state.composer(), "second");
+        assert_eq!(
+            transport
+                .submissions
+                .iter()
+                .filter_map(|(at, _, request)| {
+                    matches!(request, WorkspaceRequest::Dispatch(_)).then_some(*at)
+                })
+                .collect::<Vec<_>>(),
+            [Duration::ZERO, Duration::from_millis(350)]
+        );
+        assert_eq!(
+            transport
+                .submissions
+                .iter()
+                .filter_map(|(_, _, request)| match request {
+                    WorkspaceRequest::Dispatch(action) => Some(action.clone()),
+                    WorkspaceRequest::Refresh(_) | WorkspaceRequest::SelectionChanged(_) => None,
+                })
+                .collect::<Vec<_>>(),
+            [
+                WorkspaceAction::SubmitMessage {
+                    target: ComposerTarget::Orchestrator,
+                    content: "first".to_owned(),
+                },
+                WorkspaceAction::SubmitMessage {
+                    target: ComposerTarget::Orchestrator,
+                    content: "second".to_owned(),
+                },
+            ]
+        );
+        assert!(!rendered(&terminal).contains("READ ONLY"));
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_dispatch_allows_an_explicit_retry() -> Result<(), Box<dyn std::error::Error>> {
+        let clock = VirtualClock::new();
+        let mut transport = ManualTransport::new(clock.clone());
+        transport.schedule_at(
+            Duration::ZERO,
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(1),
+                result: Ok(Box::new(valid_snapshot())),
+            },
+        );
+        transport.schedule_at(
+            Duration::from_millis(50),
+            WorkspaceCompletion::Dispatch {
+                operation_id: WorkspaceOperationId::new(2),
+                result: Ok(DispatchOutcome::Rejected(ActionFeedback::warning(
+                    "policy rejected",
+                ))),
+            },
+        );
+        transport.schedule_at(
+            Duration::from_millis(100),
+            WorkspaceCompletion::Dispatch {
+                operation_id: WorkspaceOperationId::new(3),
+                result: Ok(DispatchOutcome::Accepted(ActionFeedback::info(
+                    "accepted on retry",
+                ))),
+            },
+        );
+        transport.schedule_at(
+            Duration::from_millis(100),
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(4),
+                result: Ok(Box::new(valid_snapshot())),
+            },
+        );
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScheduledEvents::with_clock(
+            clock,
+            [
+                (Duration::ZERO, key(KeyCode::Enter, KeyModifiers::NONE)),
+                (
+                    Duration::from_millis(75),
+                    key(KeyCode::Enter, KeyModifiers::NONE),
+                ),
+                (Duration::from_millis(50), Event::FocusGained),
+                (Duration::ZERO, key(KeyCode::Tab, KeyModifiers::NONE)),
+                (Duration::ZERO, key(KeyCode::Char('q'), KeyModifiers::NONE)),
+            ],
+        );
+        let mut state = WorkspaceState::default();
+        state.set_composer("retry this exact draft");
+
+        assert_eq!(
+            run_loop_with_transport(&mut transport, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+
+        assert_eq!(state.composer(), "");
+        assert_eq!(
+            state.feedback(),
+            Some(&ActionFeedback::info("accepted on retry"))
+        );
+        assert_eq!(
+            transport
+                .submissions
+                .iter()
+                .filter_map(|(_, _, request)| match request {
+                    WorkspaceRequest::Dispatch(action) => Some(action.clone()),
+                    WorkspaceRequest::Refresh(_) | WorkspaceRequest::SelectionChanged(_) => None,
+                })
+                .collect::<Vec<_>>(),
+            [
+                WorkspaceAction::SubmitMessage {
+                    target: ComposerTarget::Orchestrator,
+                    content: "retry this exact draft".to_owned(),
+                },
+                WorkspaceAction::SubmitMessage {
+                    target: ComposerTarget::Orchestrator,
+                    content: "retry this exact draft".to_owned(),
+                },
+            ]
+        );
+        assert_eq!(transport.submissions.len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn dispatch_disconnect_is_sticky_across_valid_refreshes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let clock = VirtualClock::new();
+        let mut transport = ManualTransport::new(clock.clone());
+        transport.schedule_at(
+            Duration::ZERO,
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(1),
+                result: Ok(Box::new(valid_snapshot())),
+            },
+        );
+        transport.schedule_error_at(
+            Duration::from_millis(50),
+            DriverError::new("completion channel disconnected"),
+        );
+        transport.schedule_at(
+            Duration::from_millis(250),
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(3),
+                result: Ok(Box::new(valid_snapshot())),
+            },
+        );
+        transport.schedule_at(
+            Duration::from_millis(500),
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(4),
+                result: Ok(Box::new(valid_snapshot())),
+            },
+        );
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScheduledEvents::with_clock(
+            clock,
+            [
+                (Duration::ZERO, key(KeyCode::Enter, KeyModifiers::NONE)),
+                (
+                    Duration::from_millis(525),
+                    key(KeyCode::Enter, KeyModifiers::NONE),
+                ),
+                (Duration::ZERO, key(KeyCode::Tab, KeyModifiers::NONE)),
+                (Duration::ZERO, key(KeyCode::Char('q'), KeyModifiers::NONE)),
+            ],
+        );
+        let mut state = WorkspaceState::default();
+        state.set_composer("preserve this exact draft");
+
+        assert_eq!(
+            run_loop_with_transport(&mut transport, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+
+        assert_eq!(state.composer(), "preserve this exact draft");
+        assert_eq!(
+            transport
+                .submissions
+                .iter()
+                .map(|(_, _, request)| request.clone())
+                .collect::<Vec<_>>(),
+            [
+                WorkspaceRequest::Refresh(WorkspaceCursor::default()),
+                WorkspaceRequest::Dispatch(WorkspaceAction::SubmitMessage {
+                    target: ComposerTarget::Orchestrator,
+                    content: "preserve this exact draft".to_owned(),
+                }),
+                WorkspaceRequest::Refresh(WorkspaceCursor::default()),
+                WorkspaceRequest::Refresh(WorkspaceCursor::default()),
+            ]
+        );
+        assert!(state.feedback().is_some_and(|feedback| {
+            feedback.message.contains("completion channel disconnected")
+        }));
+        assert!(rendered(&terminal).contains("READ ONLY"));
         Ok(())
     }
 
