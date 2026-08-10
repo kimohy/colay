@@ -5817,6 +5817,24 @@ async fn tui(
     if !runtime.effective.config().features.orchestrator_tui {
         bail!("orchestrator TUI is disabled by configuration");
     }
+    #[cfg(feature = "test-fixtures")]
+    let driver = match crate::tui_transport_fixture::fixture_or_else(
+        crate::tui_transport_fixture::driver_from_environment()?,
+        || {
+            crate::chat_tui::SqliteWorkspaceDriver::connect(
+                repository,
+                runtime.effective.config(),
+                cli_config,
+                selector.task_id.as_deref(),
+            )
+        },
+    ) {
+        crate::tui_transport_fixture::FixtureOr::Fixture(driver) => {
+            return crate::tui_transport_fixture::run(driver);
+        }
+        crate::tui_transport_fixture::FixtureOr::Production(connect) => connect.await?,
+    };
+    #[cfg(not(feature = "test-fixtures"))]
     let driver = crate::chat_tui::SqliteWorkspaceDriver::connect(
         repository,
         runtime.effective.config(),

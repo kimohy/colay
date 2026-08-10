@@ -4,6 +4,8 @@ mod chat_tui;
 mod daemon;
 mod ipc_client;
 mod profile_config;
+#[cfg(feature = "test-fixtures")]
+mod tui_transport_fixture;
 mod worker_messages;
 mod workspace_transport;
 
