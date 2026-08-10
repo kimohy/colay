@@ -70,7 +70,7 @@ fn current_repository() -> Result<PathBuf> {
 mod tests {
     use std::{cell::RefCell, rc::Rc};
 
-    use anyhow::anyhow;
+    use anyhow::{Result, anyhow, bail, ensure};
 
     struct RuntimeProbe {
         events: Rc<RefCell<Vec<&'static str>>>,
@@ -83,7 +83,7 @@ mod tests {
     }
 
     #[test]
-    fn bootstrap_installs_hook_before_runtime_and_drops_runtime_before_return() {
+    fn bootstrap_installs_hook_before_runtime_and_drops_runtime_before_return() -> Result<()> {
         let events = Rc::new(RefCell::new(Vec::new()));
         let install_events = Rc::clone(&events);
         let build_events = Rc::clone(&events);
@@ -104,13 +104,19 @@ mod tests {
             },
         );
 
-        assert_eq!(
-            format!("{:#}", result.unwrap_err()),
-            "fixture execution failure"
+        let error = match result {
+            Ok(()) => bail!("bootstrap unexpectedly succeeded"),
+            Err(error) => error,
+        };
+        ensure!(
+            format!("{error:#}") == "fixture execution failure",
+            "bootstrap returned an unexpected error: {error:#}"
         );
-        assert_eq!(
-            events.borrow().as_slice(),
-            ["install", "build", "execute", "drop"]
+        let observed_events = events.borrow();
+        ensure!(
+            observed_events.as_slice() == ["install", "build", "execute", "drop"],
+            "unexpected bootstrap event order: {observed_events:?}"
         );
+        Ok(())
     }
 }
