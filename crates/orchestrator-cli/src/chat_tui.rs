@@ -136,17 +136,13 @@ impl SqliteWorkspaceDriver {
         let Some(client) = self.client.clone() else {
             return Err(DriverError::new("test driver has no daemon IPC client"));
         };
-        std::thread::spawn(move || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(anyhow::Error::from)?
-                .block_on(client.request(action, payload))
-                .map(|response| response.outcome["data"].clone())
-        })
-        .join()
-        .map_err(|_| DriverError::new("daemon IPC worker panicked"))?
-        .map_err(driver_error)
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(driver_error)?
+            .block_on(client.request(action, payload))
+            .map(|response| response.outcome["data"].clone())
+            .map_err(driver_error)
     }
 
     fn submit_ipc(

@@ -5817,16 +5817,20 @@ async fn tui(
     if !runtime.effective.config().features.orchestrator_tui {
         bail!("orchestrator TUI is disabled by configuration");
     }
-    let mut driver = crate::chat_tui::SqliteWorkspaceDriver::connect(
+    let driver = crate::chat_tui::SqliteWorkspaceDriver::connect(
         repository,
         runtime.effective.config(),
         cli_config,
         selector.task_id.as_deref(),
     )
     .await?;
+    let mut transport = crate::workspace_transport::WorkspaceTransportActor::spawn(driver)?;
     let mut workspace_state = orchestrator_tui::chat::WorkspaceState::default();
     loop {
-        match orchestrator_tui::chat::run_workspace_session(&mut driver, &mut workspace_state)? {
+        match orchestrator_tui::chat::run_workspace_session_with_transport(
+            &mut transport,
+            &mut workspace_state,
+        )? {
             orchestrator_tui::chat::WorkspaceExit::Quit => return Ok(()),
             orchestrator_tui::chat::WorkspaceExit::Administration { task_id, intent } => {
                 let exit = Box::pin(legacy_tui(

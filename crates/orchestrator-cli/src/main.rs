@@ -5,6 +5,7 @@ mod daemon;
 mod ipc_client;
 mod profile_config;
 mod worker_messages;
+mod workspace_transport;
 
 use std::path::PathBuf;
 

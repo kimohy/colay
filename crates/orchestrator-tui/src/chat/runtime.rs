@@ -130,7 +130,15 @@ pub fn run_workspace_session<D: WorkspaceDriver>(
     run_workspace_session_with_transport(&mut transport, state)
 }
 
-fn run_workspace_session_with_transport<T: WorkspaceTransport>(
+/// Runs one chat workspace session using an externally owned nonblocking transport.
+///
+/// The caller retains the transport across temporary administration exits. The
+/// terminal is fully restored before this function returns.
+///
+/// # Errors
+///
+/// Returns [`TuiError`] under the same conditions as [`run_workspace`].
+pub fn run_workspace_session_with_transport<T: WorkspaceTransport>(
     transport: &mut T,
     state: &mut WorkspaceState,
 ) -> Result<WorkspaceExit, TuiError> {

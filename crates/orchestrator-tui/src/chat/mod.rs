@@ -19,7 +19,9 @@ pub use composer::{ComposerBuffer, ComposerViewport, InsertOutcome, MAX_COMPOSER
 pub use layout::*;
 pub use model::*;
 pub use overlay::*;
-pub use runtime::{WorkspaceExit, run_workspace, run_workspace_session};
+pub use runtime::{
+    WorkspaceExit, run_workspace, run_workspace_session, run_workspace_session_with_transport,
+};
 pub use state::*;
 pub use transport::{
     DriverError, WorkspaceCompletion, WorkspaceDriver, WorkspaceOperationId,
