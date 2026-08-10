@@ -39,7 +39,7 @@ fn with_workspace_worker_panic_context<T>(operation: impl FnOnce() -> T) -> T {
     operation()
 }
 
-fn install_workspace_worker_panic_hook() {
+pub(crate) fn install_workspace_worker_panic_hook() {
     INSTALL_WORKSPACE_WORKER_PANIC_HOOK.call_once(|| {
         let previous_hook = panic::take_hook();
         panic::set_hook(Box::new(move |panic_info| {
@@ -97,6 +97,9 @@ pub(crate) struct WorkspaceTransportActor {
 impl WorkspaceTransportActor {
     /// Starts one detached named worker for `driver`.
     ///
+    /// The process bootstrap installs the workspace-worker panic hook before it
+    /// starts the Tokio runtime or constructs an actor.
+    ///
     /// # Errors
     ///
     /// Returns [`DriverError`] if the operating system cannot start the worker.
@@ -104,7 +107,6 @@ impl WorkspaceTransportActor {
     where
         D: WorkspaceDriver + Send + 'static,
     {
-        install_workspace_worker_panic_hook();
         let (request_sender, request_receiver) = mpsc::sync_channel(1);
         let (completion_sender, completion_receiver) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
@@ -513,6 +515,7 @@ mod tests {
 
     #[test]
     fn worker_panic_disconnects_without_blocking_the_caller() -> Result<()> {
+        super::install_workspace_worker_panic_hook();
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let mut actor = WorkspaceTransportActor::spawn(PanicDriver {
