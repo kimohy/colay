@@ -87,6 +87,51 @@ impl ReleaseOutcome {
     }
 }
 
+#[derive(Clone, Copy)]
+enum AuditEvent {
+    Invoked,
+    Complete(AuditOutcome),
+}
+
+impl AuditEvent {
+    const fn phase(self) -> &'static str {
+        match self {
+            Self::Invoked => "audit-invoked",
+            Self::Complete(_) => "audit-complete",
+        }
+    }
+
+    const fn outcome(self) -> AuditOutcome {
+        match self {
+            Self::Invoked => AuditOutcome::Pending,
+            Self::Complete(outcome) => outcome,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AuditOutcome {
+    Pending,
+    Accepted,
+    Persisted,
+    Rejected,
+    DriverError,
+    Panic,
+}
+
+impl AuditOutcome {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Accepted => "accepted",
+            Self::Persisted => "persisted",
+            Self::Rejected => "rejected",
+            Self::DriverError => "driver-error",
+            Self::Panic => "panic",
+        }
+    }
+}
+
 pub(crate) struct TuiTransportFixtureDriver {
     scenario: FixtureScenario,
     control_root: ControlRoot,
@@ -183,6 +228,37 @@ impl TuiTransportFixtureDriver {
         }
     }
 
+    fn apply_audited_barrier(&self, operation: Operation) -> Result<(), DriverError> {
+        let release = match self.wait_at_barrier(operation) {
+            Ok(release) => release,
+            Err(error) => {
+                self.create_audit_marker(
+                    operation,
+                    AuditEvent::Complete(AuditOutcome::DriverError),
+                )?;
+                return Err(error);
+            }
+        };
+        match release {
+            ReleaseOutcome::Ok => Ok(()),
+            ReleaseOutcome::DriverError => {
+                self.create_audit_marker(
+                    operation,
+                    AuditEvent::Complete(AuditOutcome::DriverError),
+                )?;
+                Err(DriverError::new(format!(
+                    "fixture requested driver error for {} operation {}",
+                    operation.kind.label(),
+                    operation.ordinal
+                )))
+            }
+            ReleaseOutcome::Panic => {
+                self.create_audit_marker(operation, AuditEvent::Complete(AuditOutcome::Panic))?;
+                intentional_fixture_panic()
+            }
+        }
+    }
+
     fn wait_at_barrier(&self, operation: Operation) -> Result<ReleaseOutcome, DriverError> {
         self.verify_control_root()?;
         self.create_marker(
@@ -252,6 +328,29 @@ impl TuiTransportFixtureDriver {
             .and_then(|()| marker.sync_all())
             .map_err(fixture_driver_error)?;
         validate_open_child(&self.control_root, &path, &marker, None).map_err(fixture_driver_error)
+    }
+
+    fn create_audit_marker(
+        &self,
+        operation: Operation,
+        event: AuditEvent,
+    ) -> Result<(), DriverError> {
+        // Mutation and selection calls are input-driven, so their inventory is
+        // deterministic. Refresh invocation counts are cadence-dependent and
+        // remain observable only through fixed barriers plus runtime cadence
+        // tests. No action, draft, target, task ID, or error detail enters this
+        // feature-only audit channel.
+        self.create_marker(
+            operation,
+            event.phase(),
+            &format!(
+                "{{\"operation_kind\":\"{}\",\"ordinal\":{},\"phase\":\"{}\",\"outcome\":\"{}\"}}\n",
+                operation.kind.label(),
+                operation.ordinal,
+                event.phase(),
+                event.outcome().label()
+            ),
+        )
     }
 
     fn read_release(&self, operation: Operation) -> Result<Option<ReleaseOutcome>, DriverError> {
@@ -364,6 +463,11 @@ impl WorkspaceDriver for TuiTransportFixtureDriver {
     fn dispatch(&mut self, _action: WorkspaceAction) -> Result<DispatchOutcome, DriverError> {
         self.verify_control_root()?;
         let ordinal = Self::next_ordinal(&mut self.dispatch_ordinal)?;
+        let operation = Operation {
+            kind: OperationKind::Dispatch,
+            ordinal,
+        };
+        self.create_audit_marker(operation, AuditEvent::Invoked)?;
         if matches!(
             (self.scenario, ordinal),
             (
@@ -371,11 +475,9 @@ impl WorkspaceDriver for TuiTransportFixtureDriver {
                 1
             )
         ) {
-            self.apply_barrier(Operation {
-                kind: OperationKind::Dispatch,
-                ordinal,
-            })?;
+            self.apply_audited_barrier(operation)?;
         }
+        self.create_audit_marker(operation, AuditEvent::Complete(AuditOutcome::Accepted))?;
         self.dispatch_accepted = true;
         self.post_dispatch_refresh_pending =
             self.scenario == FixtureScenario::DispatchPostRefreshDelay;
@@ -386,18 +488,22 @@ impl WorkspaceDriver for TuiTransportFixtureDriver {
 
     fn selection_changed(&mut self, task_id: Option<&str>) -> Result<(), DriverError> {
         self.verify_control_root()?;
+        let ordinal = Self::next_ordinal(&mut self.selection_ordinal)?;
+        let operation = Operation {
+            kind: OperationKind::Selection,
+            ordinal,
+        };
+        self.create_audit_marker(operation, AuditEvent::Invoked)?;
         if task_id.is_some_and(|task_id| !matches!(task_id, "task-alpha" | "task-beta")) {
+            self.create_audit_marker(operation, AuditEvent::Complete(AuditOutcome::Rejected))?;
             return Err(DriverError::new(
                 "fixture selection references an unknown task",
             ));
         }
-        let ordinal = Self::next_ordinal(&mut self.selection_ordinal)?;
         if self.scenario == FixtureScenario::SelectionDelay && ordinal == 1 {
-            self.apply_barrier(Operation {
-                kind: OperationKind::Selection,
-                ordinal,
-            })?;
+            self.apply_audited_barrier(operation)?;
         }
+        self.create_audit_marker(operation, AuditEvent::Complete(AuditOutcome::Persisted))?;
         self.selected_task = task_id.map(str::to_owned);
         Ok(())
     }
@@ -1091,6 +1197,123 @@ mod tests {
     }
 
     #[test]
+    fn ungated_mutation_and_selection_calls_emit_fixed_redacted_audit_evidence() -> Result<()> {
+        let directory = canonical_empty_directory()?;
+        let mut driver = activate("periodic-delay", directory.path())?;
+
+        driver.dispatch(WorkspaceAction::SubmitMessage {
+            target: ComposerTarget::Task("task-alpha".to_owned()),
+            content: "authorization=never-record-this".to_owned(),
+        })?;
+        driver.dispatch(WorkspaceAction::RequestIntegration)?;
+        driver.selection_changed(Some("task-beta"))?;
+        driver.selection_changed(None)?;
+        assert!(
+            driver
+                .selection_changed(Some("unknown-task-never-record-this"))
+                .is_err()
+        );
+
+        let expected = [
+            (
+                "dispatch-1.audit-invoked.json",
+                "{\"operation_kind\":\"dispatch\",\"ordinal\":1,\"phase\":\"audit-invoked\",\"outcome\":\"pending\"}\n",
+            ),
+            (
+                "dispatch-1.audit-complete.json",
+                "{\"operation_kind\":\"dispatch\",\"ordinal\":1,\"phase\":\"audit-complete\",\"outcome\":\"accepted\"}\n",
+            ),
+            (
+                "dispatch-2.audit-invoked.json",
+                "{\"operation_kind\":\"dispatch\",\"ordinal\":2,\"phase\":\"audit-invoked\",\"outcome\":\"pending\"}\n",
+            ),
+            (
+                "dispatch-2.audit-complete.json",
+                "{\"operation_kind\":\"dispatch\",\"ordinal\":2,\"phase\":\"audit-complete\",\"outcome\":\"accepted\"}\n",
+            ),
+            (
+                "selection-1.audit-invoked.json",
+                "{\"operation_kind\":\"selection\",\"ordinal\":1,\"phase\":\"audit-invoked\",\"outcome\":\"pending\"}\n",
+            ),
+            (
+                "selection-1.audit-complete.json",
+                "{\"operation_kind\":\"selection\",\"ordinal\":1,\"phase\":\"audit-complete\",\"outcome\":\"persisted\"}\n",
+            ),
+            (
+                "selection-2.audit-invoked.json",
+                "{\"operation_kind\":\"selection\",\"ordinal\":2,\"phase\":\"audit-invoked\",\"outcome\":\"pending\"}\n",
+            ),
+            (
+                "selection-2.audit-complete.json",
+                "{\"operation_kind\":\"selection\",\"ordinal\":2,\"phase\":\"audit-complete\",\"outcome\":\"persisted\"}\n",
+            ),
+            (
+                "selection-3.audit-invoked.json",
+                "{\"operation_kind\":\"selection\",\"ordinal\":3,\"phase\":\"audit-invoked\",\"outcome\":\"pending\"}\n",
+            ),
+            (
+                "selection-3.audit-complete.json",
+                "{\"operation_kind\":\"selection\",\"ordinal\":3,\"phase\":\"audit-complete\",\"outcome\":\"rejected\"}\n",
+            ),
+        ];
+        let mut evidence = String::new();
+        for (name, content) in expected {
+            let observed = fs::read_to_string(directory.path().join(name))?;
+            assert_eq!(observed, content);
+            evidence.push_str(&observed);
+        }
+        for forbidden in [
+            "authorization=never-record-this",
+            "task-alpha",
+            "task-beta",
+            "unknown-task-never-record-this",
+        ] {
+            assert!(!evidence.contains(forbidden), "leaked {forbidden}");
+        }
+        assert!(!directory.path().join("dispatch-1.entered.json").exists());
+        assert!(!directory.path().join("selection-1.entered.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn audit_evidence_reports_gated_failure_and_never_overwrites_a_collision() -> Result<()> {
+        let driver_error_directory = canonical_empty_directory()?;
+        let mut driver_error_driver =
+            activate("mutation-disconnect", driver_error_directory.path())?;
+        write_release(driver_error_directory.path(), "dispatch", 1, "driver-error")?;
+        assert!(
+            driver_error_driver
+                .dispatch(WorkspaceAction::RequestIntegration)
+                .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(
+                driver_error_directory
+                    .path()
+                    .join("dispatch-1.audit-complete.json")
+            )?,
+            "{\"operation_kind\":\"dispatch\",\"ordinal\":1,\"phase\":\"audit-complete\",\"outcome\":\"driver-error\"}\n"
+        );
+
+        let collision = canonical_empty_directory()?;
+        let mut collision_driver = activate("periodic-delay", collision.path())?;
+        fs::write(
+            collision.path().join("dispatch-1.audit-invoked.json"),
+            "occupied",
+        )?;
+        assert!(
+            collision_driver
+                .dispatch(WorkspaceAction::RequestIntegration)
+                .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(collision.path().join("dispatch-1.audit-invoked.json"))?,
+            "occupied"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn successful_selection_is_reflected_by_the_next_snapshot_inspector() -> Result<()> {
         let directory = canonical_empty_directory()?;
         let mut driver = activate("selection-delay", directory.path())?;
@@ -1148,6 +1371,10 @@ mod tests {
             "workspace transport worker disconnected"
         );
         assert!(directory.path().join("dispatch-1.complete.json").is_file());
+        assert_eq!(
+            fs::read_to_string(directory.path().join("dispatch-1.audit-complete.json"))?,
+            "{\"operation_kind\":\"dispatch\",\"ordinal\":1,\"phase\":\"audit-complete\",\"outcome\":\"panic\"}\n"
+        );
         Ok(())
     }
 

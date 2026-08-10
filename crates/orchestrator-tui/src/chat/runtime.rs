@@ -2154,16 +2154,31 @@ mod tests {
             [
                 (
                     Duration::from_millis(225),
-                    key(KeyCode::Tab, KeyModifiers::NONE),
+                    key(KeyCode::Enter, KeyModifiers::NONE),
                 ),
+                (
+                    Duration::ZERO,
+                    key_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat),
+                ),
+                (Duration::ZERO, key(KeyCode::Enter, KeyModifiers::NONE)),
+                (
+                    Duration::ZERO,
+                    key_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat),
+                ),
+                (Duration::ZERO, key(KeyCode::Tab, KeyModifiers::NONE)),
                 (Duration::from_millis(25), Event::Resize(80, 20)),
                 (
                     Duration::from_millis(25),
                     key(KeyCode::Char('c'), KeyModifiers::CONTROL),
                 ),
+                (
+                    Duration::ZERO,
+                    key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                ),
             ],
         );
         let mut state = WorkspaceState::default();
+        state.set_composer("never dispatch while refresh is pending");
         let initial_focus = state.focus();
 
         assert_eq!(
@@ -2173,6 +2188,8 @@ mod tests {
 
         assert_eq!(clock.elapsed(), Duration::from_millis(275));
         assert_ne!(state.focus(), initial_focus);
+        assert_eq!(state.composer(), "never dispatch while refresh is pending");
+        assert_eq!(transport.submission_attempts, 2);
         assert_eq!(transport.submissions.len(), 2);
         assert_eq!(transport.submissions[1].0, Duration::from_millis(200));
         let frames = frames
@@ -3242,6 +3259,16 @@ mod tests {
                 (Duration::ZERO, key(KeyCode::Enter, KeyModifiers::NONE)),
                 (Duration::ZERO, key(KeyCode::Down, KeyModifiers::NONE)),
                 (Duration::ZERO, key(KeyCode::Enter, KeyModifiers::NONE)),
+                (Duration::ZERO, key(KeyCode::Enter, KeyModifiers::NONE)),
+                (
+                    Duration::ZERO,
+                    key_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat),
+                ),
+                (Duration::ZERO, key(KeyCode::Enter, KeyModifiers::NONE)),
+                (
+                    Duration::ZERO,
+                    key_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat),
+                ),
                 (
                     Duration::from_millis(25),
                     key(KeyCode::Char('!'), KeyModifiers::NONE),
@@ -3272,6 +3299,7 @@ mod tests {
         assert_eq!(state.selected_task(), Some("task-b"));
         assert_eq!(state.composer(), "/tasks!");
         assert_eq!(terminal.get_frame().area(), Rect::new(0, 0, 80, 20));
+        assert_eq!(transport.submission_attempts, 2);
         assert_eq!(
             transport
                 .submissions
