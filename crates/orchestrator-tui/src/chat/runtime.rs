@@ -13,7 +13,7 @@ use crate::chat::{
     WorkspaceModelError, WorkspaceSnapshot, WorkspaceState,
 };
 use crate::terminal_text::escape_terminal_text;
-use crate::{CrosstermTerminalControl, TerminalGuard, TuiError, finish_with_terminal_restore};
+use crate::{CrosstermTerminalControl, TuiError};
 use crossterm::event::{self, Event, KeyEventKind};
 use ratatui::{Terminal, backend::Backend, backend::CrosstermBackend, layout::Rect};
 
@@ -168,14 +168,12 @@ pub fn run_workspace_session_with_transport<T: WorkspaceTransport>(
     transport: &mut T,
     state: &mut WorkspaceState,
 ) -> Result<WorkspaceExit, TuiError> {
-    let mut guard = TerminalGuard::enter(CrosstermTerminalControl)?;
-    let result = (|| {
-        let backend = CrosstermBackend::new(io::stdout());
-        let mut terminal = Terminal::new(backend)?;
+    let backend = CrosstermBackend::new(io::stdout());
+    let terminal = Terminal::new(backend)?;
+    crate::run_terminal_session(terminal, CrosstermTerminalControl, |terminal| {
         terminal.clear()?;
-        run_loop_with_transport(transport, &mut terminal, &mut CrosstermEvents, state)
-    })();
-    finish_with_terminal_restore(result, &mut guard)
+        run_loop_with_transport(transport, terminal, &mut CrosstermEvents, state)
+    })
 }
 
 #[cfg(test)]

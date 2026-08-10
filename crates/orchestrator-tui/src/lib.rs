@@ -377,6 +377,24 @@ fn finish_with_terminal_restore<T, C: TerminalControl>(
     }
 }
 
+fn run_terminal_session<T, B, C, F>(
+    mut terminal: Terminal<B>,
+    control: C,
+    operation: F,
+) -> Result<T, TuiError>
+where
+    B: Backend,
+    C: TerminalControl,
+    F: FnOnce(&mut Terminal<B>) -> Result<T, TuiError>,
+{
+    // `guard` must be declared after `terminal`: Rust drops locals in reverse
+    // order, so panic unwinding restores terminal modes before Ratatui's
+    // `Terminal` drop implementation makes the cursor visible again.
+    let mut guard = TerminalGuard::enter(control)?;
+    let result = operation(&mut terminal);
+    finish_with_terminal_restore(result, &mut guard)
+}
+
 /// Runs a read-mostly dashboard and returns the first requested control action.
 ///
 /// # Errors
@@ -405,9 +423,11 @@ pub fn run_with_intent(
     intent: AdministrationIntent,
 ) -> Result<LegacyTuiExit, TuiError> {
     let presentation = presentation_dashboard_snapshot(snapshot)?;
-    let mut guard = TerminalGuard::enter(CrosstermTerminalControl)?;
-    let result = run_with_intent_terminal(&presentation, intent);
-    finish_with_terminal_restore(result, &mut guard)
+    let backend = CrosstermBackend::new(io::stdout());
+    let terminal = Terminal::new(backend)?;
+    run_terminal_session(terminal, CrosstermTerminalControl, |terminal| {
+        run_with_intent_terminal(&presentation, intent, terminal)
+    })
 }
 
 fn presentation_dashboard_snapshot(
@@ -419,17 +439,16 @@ fn presentation_dashboard_snapshot(
     Ok(presentation)
 }
 
-fn run_with_intent_terminal(
+fn run_with_intent_terminal<B: Backend>(
     snapshot: &DashboardSnapshot,
     intent: AdministrationIntent,
+    terminal: &mut Terminal<B>,
 ) -> Result<LegacyTuiExit, TuiError> {
-    let backend = CrosstermBackend::new(io::stdout());
-    let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
 
     let mut state = InteractionState::for_intent(intent, snapshot);
     let mut events = CrosstermLegacyEventSource;
-    run_legacy_loop(snapshot, &mut state, &mut terminal, &mut events)
+    run_legacy_loop(snapshot, &mut state, terminal, &mut events)
 }
 
 trait LegacyEventSource {
@@ -2161,6 +2180,107 @@ mod tests {
         fn disable_bracketed_paste(&mut self) -> Result<(), io::Error> {
             self.operation("disable_bracketed_paste")
         }
+    }
+
+    struct RestoreOrderBackend {
+        inner: TestBackend,
+        calls: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl RestoreOrderBackend {
+        fn new(calls: Arc<Mutex<Vec<&'static str>>>) -> Self {
+            Self {
+                inner: TestBackend::new(80, 24),
+                calls,
+            }
+        }
+
+        fn record(&self, operation: &'static str) {
+            if let Ok(mut calls) = self.calls.lock() {
+                calls.push(operation);
+            }
+        }
+    }
+
+    impl Backend for RestoreOrderBackend {
+        fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
+        where
+            I: Iterator<Item = (u16, u16, &'a Cell)>,
+        {
+            self.inner.draw(content)
+        }
+
+        fn hide_cursor(&mut self) -> io::Result<()> {
+            self.record("hide_cursor");
+            self.inner.hide_cursor()
+        }
+
+        fn show_cursor(&mut self) -> io::Result<()> {
+            self.record("show_cursor");
+            self.inner.show_cursor()
+        }
+
+        fn get_cursor_position(&mut self) -> io::Result<Position> {
+            self.inner.get_cursor_position()
+        }
+
+        fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> io::Result<()> {
+            self.inner.set_cursor_position(position)
+        }
+
+        fn clear(&mut self) -> io::Result<()> {
+            self.inner.clear()
+        }
+
+        fn size(&self) -> io::Result<Size> {
+            self.inner.size()
+        }
+
+        fn window_size(&mut self) -> io::Result<WindowSize> {
+            self.inner.window_size()
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    #[test]
+    fn terminal_session_restores_modes_before_terminal_drop_shows_cursor()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let terminal = Terminal::new(RestoreOrderBackend::new(Arc::clone(&calls)))?;
+
+        run_terminal_session(
+            terminal,
+            FakeTerminalControl {
+                calls: Arc::clone(&calls),
+                fail_operations: Vec::new(),
+                apply_then_error_operations: Vec::new(),
+            },
+            |terminal| {
+                terminal.draw(|_| {})?;
+                Ok(())
+            },
+        )?;
+
+        assert_eq!(
+            calls
+                .lock()
+                .map_err(|_| io::Error::other("terminal restore call log was poisoned"))?
+                .as_slice(),
+            [
+                "enable_raw",
+                "enter_alternate",
+                "enable_bracketed_paste",
+                "hide_cursor",
+                "disable_bracketed_paste",
+                "leave_alternate",
+                "disable_raw",
+                "show_cursor",
+            ]
+        );
+        Ok(())
     }
 
     #[test]
