@@ -12,7 +12,11 @@ path = "src/main.rs"
 
 [features]
 default = []
-test-fixtures = ["dep:orchestrator-test-support", "orchestrator-state/test-fixtures"]
+test-fixtures = [
+    "dep:libc",
+    "dep:orchestrator-test-support",
+    "orchestrator-state/test-fixtures",
+]
 
 [[bin]]
 name = "colay-e2e-fake-provider"
@@ -31,6 +35,7 @@ chrono.workspace = true
 chrono-tz.workspace = true
 clap.workspace = true
 codex-compat = { path = "../codex-compat" }
+libc = { workspace = true, optional = true }
 orchestrator-domain = { path = "../orchestrator-domain" }
 orchestrator-daemon = { path = "../orchestrator-daemon" }
 orchestrator-engine = { path = "../orchestrator-engine" }

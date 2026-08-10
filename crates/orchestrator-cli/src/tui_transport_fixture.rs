@@ -89,7 +89,7 @@ impl ReleaseOutcome {
 
 pub(crate) struct TuiTransportFixtureDriver {
     scenario: FixtureScenario,
-    control_dir: PathBuf,
+    control_root: ControlRoot,
     watchdog: Duration,
     refresh_ordinal: u64,
     dispatch_ordinal: u64,
@@ -97,6 +97,20 @@ pub(crate) struct TuiTransportFixtureDriver {
     post_dispatch_refresh_pending: bool,
     dispatch_accepted: bool,
     selected_task: Option<String>,
+}
+
+struct ControlRoot {
+    path: PathBuf,
+    retained: File,
+    #[cfg(unix)]
+    identity: UnixFileIdentity,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UnixFileIdentity {
+    device: u64,
+    inode: u64,
 }
 
 pub(crate) enum FixtureOr<T> {
@@ -126,10 +140,10 @@ pub(crate) fn run(driver: TuiTransportFixtureDriver) -> Result<()> {
 }
 
 impl TuiTransportFixtureDriver {
-    fn new(scenario: FixtureScenario, control_dir: PathBuf) -> Self {
+    fn new(scenario: FixtureScenario, control_root: ControlRoot) -> Self {
         Self {
             scenario,
-            control_dir,
+            control_root,
             watchdog: BARRIER_WATCHDOG,
             refresh_ordinal: 0,
             dispatch_ordinal: 0,
@@ -141,24 +155,13 @@ impl TuiTransportFixtureDriver {
     }
 
     #[cfg(test)]
-    fn with_watchdog_for_test(
-        scenario: FixtureScenario,
-        control_dir: PathBuf,
-        watchdog: Duration,
-    ) -> Self {
-        let mut driver = Self::new(scenario, control_dir);
-        driver.watchdog = watchdog;
-        driver
-    }
-
-    #[cfg(test)]
     const fn scenario(&self) -> FixtureScenario {
         self.scenario
     }
 
     #[cfg(test)]
     fn control_dir(&self) -> &Path {
-        &self.control_dir
+        &self.control_root.path
     }
 
     fn next_ordinal(counter: &mut u64) -> Result<u64, DriverError> {
@@ -220,23 +223,11 @@ impl TuiTransportFixtureDriver {
     }
 
     fn verify_control_root(&self) -> Result<(), DriverError> {
-        orchestrator_state::reject_symlink_components(&self.control_dir)
-            .map_err(fixture_driver_error)?;
-        let metadata = fs::symlink_metadata(&self.control_dir).map_err(fixture_driver_error)?;
-        if !metadata.is_dir() || metadata.file_type().is_symlink() {
-            return Err(DriverError::new(
-                "fixture control root is no longer a non-link directory",
-            ));
-        }
-        let canonical = fs::canonicalize(&self.control_dir).map_err(fixture_driver_error)?;
-        if canonical != self.control_dir {
-            return Err(DriverError::new("fixture control root identity changed"));
-        }
-        Ok(())
+        self.control_root.verify().map_err(fixture_driver_error)
     }
 
     fn marker_path(&self, operation: Operation, suffix: &str) -> PathBuf {
-        self.control_dir.join(format!(
+        self.control_root.path.join(format!(
             "{}-{}.{}",
             operation.kind.label(),
             operation.ordinal,
@@ -253,15 +244,14 @@ impl TuiTransportFixtureDriver {
         self.verify_control_root()?;
         let path = self.marker_path(operation, &format!("{phase}.json"));
         orchestrator_state::reject_symlink_components(&path).map_err(fixture_driver_error)?;
-        let mut marker = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&path)
+        let mut marker = open_new_marker(&path).map_err(fixture_driver_error)?;
+        validate_open_child(&self.control_root, &path, &marker, None)
             .map_err(fixture_driver_error)?;
         marker
             .write_all(content.as_bytes())
             .and_then(|()| marker.sync_all())
-            .map_err(fixture_driver_error)
+            .map_err(fixture_driver_error)?;
+        validate_open_child(&self.control_root, &path, &marker, None).map_err(fixture_driver_error)
     }
 
     fn read_release(&self, operation: Operation) -> Result<Option<ReleaseOutcome>, DriverError> {
@@ -273,19 +263,31 @@ impl TuiTransportFixtureDriver {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(fixture_driver_error(error)),
         };
-        if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > 12 {
+        if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > 13 {
             return Err(DriverError::new(
                 "fixture release must be a small non-link regular file",
             ));
         }
-        let mut content = String::new();
-        File::open(&path)
-            .and_then(|mut release| release.read_to_string(&mut content))
+        let mut release = open_existing_child(&path).map_err(fixture_driver_error)?;
+        validate_open_child(&self.control_root, &path, &release, Some(&metadata))
             .map_err(fixture_driver_error)?;
-        match content.as_str() {
-            "ok" => Ok(Some(ReleaseOutcome::Ok)),
-            "driver-error" => Ok(Some(ReleaseOutcome::DriverError)),
-            "panic" => Ok(Some(ReleaseOutcome::Panic)),
+        let mut content = Vec::with_capacity(13);
+        (&mut release)
+            .take(13)
+            .read_to_end(&mut content)
+            .map_err(fixture_driver_error)?;
+        validate_open_child(&self.control_root, &path, &release, Some(&metadata))
+            .map_err(fixture_driver_error)?;
+        let opened_length = release.metadata().map_err(fixture_driver_error)?.len();
+        if opened_length > 13 || opened_length != u64::try_from(content.len()).unwrap_or(u64::MAX) {
+            return Err(DriverError::new(
+                "fixture release must remain an exact bounded token while open",
+            ));
+        }
+        match content.as_slice() {
+            b"ok" => Ok(Some(ReleaseOutcome::Ok)),
+            b"driver-error" => Ok(Some(ReleaseOutcome::DriverError)),
+            b"panic" => Ok(Some(ReleaseOutcome::Panic)),
             _ => Err(DriverError::new(
                 "fixture release content must be exactly ok, driver-error, or panic",
             )),
@@ -335,6 +337,7 @@ impl TuiTransportFixtureDriver {
 
 impl WorkspaceDriver for TuiTransportFixtureDriver {
     fn refresh(&mut self, cursor: &WorkspaceCursor) -> Result<WorkspaceSnapshot, DriverError> {
+        self.verify_control_root()?;
         let ordinal = Self::next_ordinal(&mut self.refresh_ordinal)?;
         let operation = Operation {
             kind: OperationKind::Refresh,
@@ -345,9 +348,9 @@ impl WorkspaceDriver for TuiTransportFixtureDriver {
         let gated = matches!(
             (self.scenario, ordinal),
             (
-                FixtureScenario::InitialDelay | FixtureScenario::ReadDisconnect,
-                1
-            ) | (FixtureScenario::PeriodicDelay, 2)
+                FixtureScenario::PeriodicDelay | FixtureScenario::ReadDisconnect,
+                2
+            ) | (FixtureScenario::InitialDelay, 1)
         ) || is_post_dispatch;
         if is_post_dispatch {
             self.post_dispatch_refresh_pending = false;
@@ -359,6 +362,7 @@ impl WorkspaceDriver for TuiTransportFixtureDriver {
     }
 
     fn dispatch(&mut self, _action: WorkspaceAction) -> Result<DispatchOutcome, DriverError> {
+        self.verify_control_root()?;
         let ordinal = Self::next_ordinal(&mut self.dispatch_ordinal)?;
         if matches!(
             (self.scenario, ordinal),
@@ -381,6 +385,7 @@ impl WorkspaceDriver for TuiTransportFixtureDriver {
     }
 
     fn selection_changed(&mut self, task_id: Option<&str>) -> Result<(), DriverError> {
+        self.verify_control_root()?;
         if task_id.is_some_and(|task_id| !matches!(task_id, "task-alpha" | "task-beta")) {
             return Err(DriverError::new(
                 "fixture selection references an unknown task",
@@ -428,11 +433,11 @@ fn activate_from_values(
         .parse()?;
     let control_dir =
         control_dir.context("deterministic TUI transport fixture control directory is missing")?;
-    let control_dir = validate_control_dir(Path::new(control_dir))?;
-    Ok(Some(TuiTransportFixtureDriver::new(scenario, control_dir)))
+    let control_root = pin_control_dir(Path::new(control_dir))?;
+    Ok(Some(TuiTransportFixtureDriver::new(scenario, control_root)))
 }
 
-fn validate_control_dir(path: &Path) -> Result<PathBuf> {
+fn pin_control_dir(path: &Path) -> Result<ControlRoot> {
     ensure!(
         path.is_absolute(),
         "deterministic TUI transport fixture control directory must be absolute"
@@ -447,15 +452,242 @@ fn validate_control_dir(path: &Path) -> Result<PathBuf> {
     let canonical = fs::canonicalize(path)
         .context("cannot canonicalize deterministic TUI transport fixture control directory")?;
     orchestrator_state::reject_symlink_components(&canonical)?;
+    let retained = open_control_root(&canonical)
+        .context("cannot pin deterministic TUI transport fixture control directory")?;
+    validate_directory_handle(&canonical, &retained)?;
+    #[cfg(unix)]
+    let identity = unix_file_identity(&retained.metadata()?);
+    let control_root = ControlRoot {
+        path: canonical,
+        retained,
+        #[cfg(unix)]
+        identity,
+    };
+    control_root.verify()?;
     ensure!(
-        fs::read_dir(&canonical)
+        fs::read_dir(&control_root.path)
             .context("cannot enumerate deterministic TUI transport fixture control directory")?
             .next()
             .transpose()?
             .is_none(),
         "deterministic TUI transport fixture control directory must be empty"
     );
-    Ok(canonical)
+    control_root.verify()?;
+    Ok(control_root)
+}
+
+impl ControlRoot {
+    fn verify(&self) -> Result<()> {
+        orchestrator_state::reject_symlink_components(&self.path)?;
+        let path_metadata = fs::symlink_metadata(&self.path)
+            .context("cannot inspect pinned TUI fixture control root")?;
+        ensure_directory_metadata(&path_metadata)?;
+        let observed = fs::canonicalize(&self.path)
+            .context("cannot canonicalize pinned TUI fixture control root")?;
+        ensure!(
+            observed == self.path,
+            "fixture control root identity changed"
+        );
+        validate_directory_handle(&self.path, &self.retained)?;
+
+        #[cfg(unix)]
+        ensure!(
+            unix_file_identity(&path_metadata) == self.identity
+                && unix_file_identity(&self.retained.metadata()?) == self.identity,
+            "fixture control root identity changed"
+        );
+
+        // This fixture channel is not a general filesystem sandbox: its private,
+        // empty parent is owned by the QA runner. Stable Rust has no portable
+        // handle-relative open API. We therefore retain and revalidate the root
+        // around every child open. Linux/macOS also reject a final symlink in the
+        // kernel and compare (device, inode); Windows keeps a directory handle
+        // without FILE_SHARE_DELETE, preventing replacement for its lifetime.
+        Ok(())
+    }
+}
+
+fn validate_directory_handle(path: &Path, directory: &File) -> Result<()> {
+    let metadata = directory
+        .metadata()
+        .with_context(|| format!("cannot inspect pinned directory handle: {}", path.display()))?;
+    ensure_directory_metadata(&metadata)
+}
+
+fn ensure_directory_metadata(metadata: &fs::Metadata) -> Result<()> {
+    ensure!(
+        metadata.is_dir() && !metadata.file_type().is_symlink(),
+        "fixture control root is not a non-link directory"
+    );
+    #[cfg(windows)]
+    ensure!(
+        !metadata_is_windows_reparse_point(metadata),
+        "fixture control root is a Windows reparse point"
+    );
+    Ok(())
+}
+
+fn validate_open_child(
+    root: &ControlRoot,
+    path: &Path,
+    file: &File,
+    before: Option<&fs::Metadata>,
+) -> Result<()> {
+    root.verify()?;
+    ensure!(
+        path.parent() == Some(root.path.as_path()),
+        "fixture child path escaped the pinned control root"
+    );
+    orchestrator_state::reject_symlink_components(path)?;
+    let path_metadata = fs::symlink_metadata(path)
+        .with_context(|| format!("cannot inspect fixture child: {}", path.display()))?;
+    let opened_metadata = file
+        .metadata()
+        .with_context(|| format!("cannot inspect opened fixture child: {}", path.display()))?;
+    ensure_regular_child_metadata(&path_metadata)?;
+    ensure_regular_child_metadata(&opened_metadata)?;
+    let canonical = fs::canonicalize(path)
+        .with_context(|| format!("cannot canonicalize fixture child: {}", path.display()))?;
+    ensure!(canonical == path, "fixture child identity changed");
+
+    #[cfg(unix)]
+    {
+        let opened_identity = unix_file_identity(&opened_metadata);
+        ensure!(
+            unix_file_identity(&path_metadata) == opened_identity
+                && before.is_none_or(|metadata| unix_file_identity(metadata) == opened_identity),
+            "fixture child identity changed"
+        );
+    }
+    #[cfg(not(unix))]
+    let _ = before;
+
+    // On Windows each child handle also excludes FILE_SHARE_DELETE and uses
+    // FILE_FLAG_OPEN_REPARSE_POINT, so the validated regular file cannot be
+    // replaced or redirected while it is read/written. On Unix/macOS, the
+    // opened handle is compared to both pre-open and post-open (device, inode).
+    root.verify()
+}
+
+fn ensure_regular_child_metadata(metadata: &fs::Metadata) -> Result<()> {
+    ensure!(
+        metadata.is_file() && !metadata.file_type().is_symlink(),
+        "fixture child is not a non-link regular file"
+    );
+    #[cfg(windows)]
+    ensure!(
+        !metadata_is_windows_reparse_point(metadata),
+        "fixture child is a Windows reparse point"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+fn unix_file_identity(metadata: &fs::Metadata) -> UnixFileIdentity {
+    use std::os::unix::fs::MetadataExt as _;
+
+    UnixFileIdentity {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+    }
+}
+
+#[cfg(windows)]
+fn metadata_is_windows_reparse_point(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn open_control_root(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    configure_no_follow(&mut options);
+    options.open(path)
+}
+
+#[cfg(windows)]
+fn open_control_root(path: &Path) -> std::io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
+    options.open(path)
+}
+
+#[cfg(not(windows))]
+fn open_new_marker(path: &Path) -> std::io::Result<File> {
+    // Rust's create_new contract is atomic and fails when the destination is an
+    // existing symlink, so it never follows a pre-existing link.
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    configure_no_follow(&mut options);
+    options.open(path)
+}
+
+#[cfg(windows)]
+fn open_new_marker(path: &Path) -> std::io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+    let mut options = OpenOptions::new();
+    options
+        .create_new(true)
+        .write(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    options.open(path)
+}
+
+#[cfg(not(windows))]
+fn open_existing_child(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    configure_no_follow(&mut options);
+    options.open(path)
+}
+
+#[cfg(unix)]
+fn configure_no_follow(options: &mut OpenOptions) {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    options.custom_flags(libc::O_NOFOLLOW);
+}
+
+#[cfg(all(not(windows), not(unix)))]
+fn configure_no_follow(_options: &mut OpenOptions) {
+    // Unix and Windows are the supported fixture QA hosts. Other targets retain
+    // the surrounding link and identity validation and fail closed when they
+    // observe a replacement.
+}
+
+#[cfg(windows)]
+fn open_existing_child(path: &Path) -> std::io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    options.open(path)
 }
 
 fn fixed_task_inspector(task_id: &str) -> TaskInspector {
@@ -506,6 +738,8 @@ mod tests {
         WorkspaceTransport,
     };
 
+    #[cfg(unix)]
+    use super::open_existing_child;
     use super::{
         FixtureOr, FixtureScenario, TuiTransportFixtureDriver, activate_from_values,
         fixture_or_else,
@@ -521,6 +755,7 @@ mod tests {
     }
 
     fn activate(scenario: &str, control_dir: &Path) -> Result<TuiTransportFixtureDriver> {
+        let control_dir = fs::canonicalize(control_dir)?;
         activate_from_values(
             Some(OsStr::new("1")),
             Some(OsStr::new(scenario)),
@@ -676,7 +911,51 @@ mod tests {
         let link = holder.path().join("link");
         fs::create_dir(&target)?;
         symlink(&target, &link)?;
-        assert!(activate("initial-delay", &link).is_err());
+        assert!(
+            activate_from_values(
+                Some(OsStr::new("1")),
+                Some(OsStr::new("initial-delay")),
+                Some(link.as_os_str()),
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_the_control_root_object_is_detected_before_an_ungated_operation() -> Result<()> {
+        let holder = canonical_empty_directory()?;
+        let control = holder.path().join("control");
+        let displaced = holder.path().join("displaced");
+        fs::create_dir(&control)?;
+        let mut driver = activate("periodic-delay", &control)?;
+
+        fs::rename(&control, &displaced)?;
+        fs::create_dir(&control)?;
+        let Err(error) = driver.refresh(&WorkspaceCursor::default()) else {
+            bail!("replacement control root unexpectedly retained fixture authority")
+        };
+        assert!(error.to_string().contains("identity changed"));
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn retained_control_root_handle_prevents_windows_path_replacement() -> Result<()> {
+        let holder = canonical_empty_directory()?;
+        let control = holder.path().join("control");
+        let displaced = holder.path().join("displaced");
+        fs::create_dir(&control)?;
+        let driver = activate("periodic-delay", &control)?;
+
+        if fs::rename(&control, &displaced).is_ok() {
+            drop(driver);
+            fs::rename(&displaced, &control)?;
+            bail!("pinned Windows control root was replaceable")
+        }
+        assert!(control.is_dir());
+        drop(driver);
         Ok(())
     }
 
@@ -720,6 +999,21 @@ mod tests {
         write_release(invalid.path(), "refresh", 1, "ok\n")?;
         assert!(invalid_driver.refresh(&WorkspaceCursor::default()).is_err());
 
+        let thirteen_bytes = canonical_empty_directory()?;
+        let mut thirteen_byte_driver = activate("initial-delay", thirteen_bytes.path())?;
+        write_release(thirteen_bytes.path(), "refresh", 1, "driver-errorX")?;
+        assert!(
+            thirteen_byte_driver
+                .refresh(&WorkspaceCursor::default())
+                .is_err()
+        );
+        assert!(
+            !thirteen_bytes
+                .path()
+                .join("refresh-1.complete.json")
+                .exists()
+        );
+
         let collision = canonical_empty_directory()?;
         let mut collision_driver = activate("initial-delay", collision.path())?;
         fs::write(collision.path().join("refresh-1.entered.json"), b"occupied")?;
@@ -739,11 +1033,8 @@ mod tests {
     #[test]
     fn barrier_watchdog_can_fail_closed_without_waiting_thirty_seconds() -> Result<()> {
         let directory = canonical_empty_directory()?;
-        let mut driver = TuiTransportFixtureDriver::with_watchdog_for_test(
-            FixtureScenario::InitialDelay,
-            fs::canonicalize(directory.path())?,
-            Duration::from_millis(1),
-        );
+        let mut driver = activate("initial-delay", directory.path())?;
+        driver.watchdog = Duration::from_millis(1);
         let Err(error) = driver.refresh(&WorkspaceCursor::default()) else {
             bail!("missing release unexpectedly succeeded")
         };
@@ -820,11 +1111,15 @@ mod tests {
     }
 
     #[test]
-    fn fixture_panic_is_observed_as_a_real_actor_disconnect() -> Result<()> {
+    fn read_disconnect_gates_the_periodic_refresh_and_disconnects_the_actor() -> Result<()> {
         install_workspace_worker_panic_hook();
         let directory = canonical_empty_directory()?;
-        let driver = activate("read-disconnect", directory.path())?;
-        write_release(directory.path(), "refresh", 1, "panic")?;
+        let mut driver = activate("read-disconnect", directory.path())?;
+        driver.watchdog = Duration::ZERO;
+        let initial = driver.refresh(&WorkspaceCursor::default())?;
+        assert_eq!(initial.repository, "fixture-workspace");
+
+        write_release(directory.path(), "refresh", 2, "panic")?;
         let mut actor = WorkspaceTransportActor::spawn(driver)?;
         actor.submit(WorkspaceRequest::Refresh(WorkspaceCursor::default()))?;
 
@@ -832,7 +1127,7 @@ mod tests {
             wait_for_actor_error(&mut actor)?,
             "workspace transport worker disconnected"
         );
-        assert!(directory.path().join("refresh-1.complete.json").is_file());
+        assert!(directory.path().join("refresh-2.complete.json").is_file());
         Ok(())
     }
 
@@ -853,6 +1148,53 @@ mod tests {
             "workspace transport worker disconnected"
         );
         assert!(directory.path().join("dispatch-1.complete.json").is_file());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_child_open_refuses_to_follow_a_final_symlink() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let directory = canonical_empty_directory()?;
+        let target = directory.path().join("target");
+        let link = directory.path().join("link");
+        fs::write(&target, "ok")?;
+        symlink(&target, &link)?;
+
+        assert!(open_existing_child(&link).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn marker_and_release_symlinks_are_never_followed() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let marker_directory = canonical_empty_directory()?;
+        let marker_target = marker_directory.path().join("marker-target");
+        fs::write(&marker_target, "outside-marker")?;
+        let marker_control = marker_directory.path().join("marker-control");
+        fs::create_dir(&marker_control)?;
+        let mut marker_driver = activate("initial-delay", &marker_control)?;
+        symlink(
+            &marker_target,
+            marker_control.join("refresh-1.entered.json"),
+        )?;
+        write_release(&marker_control, "refresh", 1, "ok")?;
+        assert!(marker_driver.refresh(&WorkspaceCursor::default()).is_err());
+        assert_eq!(fs::read_to_string(&marker_target)?, "outside-marker");
+
+        let release_directory = canonical_empty_directory()?;
+        let release_target = release_directory.path().join("release-target");
+        fs::write(&release_target, "ok")?;
+        let release_control = release_directory.path().join("release-control");
+        fs::create_dir(&release_control)?;
+        let mut release_driver = activate("initial-delay", &release_control)?;
+        symlink(&release_target, release_control.join("refresh-1.release"))?;
+        assert!(release_driver.refresh(&WorkspaceCursor::default()).is_err());
+        assert_eq!(fs::read_to_string(&release_target)?, "ok");
+        assert!(!release_control.join("refresh-1.complete.json").exists());
         Ok(())
     }
 }
