@@ -353,6 +353,10 @@ impl<C: TerminalControl> TerminalGuard<C> {
         }
         first_error.map_or(Ok(()), Err)
     }
+
+    fn is_restored(&self) -> bool {
+        !self.raw_mode_enabled && !self.alternate_screen_entered && !self.bracketed_paste_enabled
+    }
 }
 
 impl<C: TerminalControl> Drop for TerminalGuard<C> {
@@ -387,12 +391,37 @@ where
     C: TerminalControl,
     F: FnOnce(&mut Terminal<B>) -> Result<T, TuiError>,
 {
-    // `guard` must be declared after `terminal`: Rust drops locals in reverse
-    // order, so panic unwinding restores terminal modes before Ratatui's
-    // `Terminal` drop implementation makes the cursor visible again.
+    // `guard` must be declared after `terminal` so it remains the first
+    // fallback during unwinding. Normal, error, and unwind paths explicitly
+    // hide the cursor before restoring modes and show it only afterwards.
     let mut guard = TerminalGuard::enter(control)?;
-    let result = operation(&mut terminal);
-    finish_with_terminal_restore(result, &mut guard)
+    let operation_result =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| operation(&mut terminal)));
+    let result = match operation_result {
+        Ok(result) => result,
+        Err(payload) => {
+            let _ = terminal.hide_cursor();
+            let _ = guard.restore();
+            if guard.is_restored() {
+                let _ = terminal.show_cursor();
+            }
+            std::panic::resume_unwind(payload)
+        }
+    };
+    let result = match (result, terminal.hide_cursor()) {
+        (Err(error), _) => Err(error),
+        (Ok(value), Ok(())) => Ok(value),
+        (Ok(_), Err(error)) => Err(TuiError::Io(error)),
+    };
+    let result = finish_with_terminal_restore(result, &mut guard);
+    if !guard.is_restored() {
+        return result;
+    }
+    match (result, terminal.show_cursor()) {
+        (Err(error), _) => Err(error),
+        (Ok(value), Ok(())) => Ok(value),
+        (Ok(_), Err(error)) => Err(TuiError::Io(error)),
+    }
 }
 
 /// Runs a read-mostly dashboard and returns the first requested control action.
@@ -2260,6 +2289,7 @@ mod tests {
             },
             |terminal| {
                 terminal.draw(|_| {})?;
+                terminal.show_cursor()?;
                 Ok(())
             },
         )?;
@@ -2273,6 +2303,8 @@ mod tests {
                 "enable_raw",
                 "enter_alternate",
                 "enable_bracketed_paste",
+                "hide_cursor",
+                "show_cursor",
                 "hide_cursor",
                 "disable_bracketed_paste",
                 "leave_alternate",

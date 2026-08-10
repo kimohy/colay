@@ -1013,7 +1013,7 @@ fn apply_refresh_result(
                     state.reconcile_presented_snapshot(snapshot, presentation.review_fingerprints);
                 }
                 if let Some(degradation) = safety.mutation_uncertain.as_ref() {
-                    reapply_mutation_degradation(snapshot, state, degradation);
+                    reapply_degradation_preserving_dirty_quit(snapshot, state, degradation);
                 } else if let Some(degradation) = safety.refresh_degradation.take() {
                     clear_recovered_feedback(state, &degradation);
                 }
@@ -1199,7 +1199,11 @@ fn degrade_for_refresh(
     }
     revoke_runtime_transient_feedback(safety);
     let degradation = LocalDegradation::recoverable_refresh(context, detail);
-    let dirty = apply_degradation(snapshot, state, &degradation);
+    let dirty = if safety.refresh_degradation.is_some() {
+        reapply_degradation_preserving_dirty_quit(snapshot, state, &degradation)
+    } else {
+        apply_degradation(snapshot, state, &degradation)
+    };
     safety.refresh_degradation = Some(degradation);
     dirty
 }
@@ -1217,7 +1221,7 @@ fn apply_degradation(
     *snapshot != previous_snapshot || *state != previous_state
 }
 
-fn reapply_mutation_degradation(
+fn reapply_degradation_preserving_dirty_quit(
     snapshot: &mut WorkspaceSnapshot,
     state: &mut WorkspaceState,
     degradation: &LocalDegradation,
@@ -3284,6 +3288,60 @@ mod tests {
         assert!(state.dirty_draft_quit_confirmation_armed());
 
         assert!(!degrade_for_refresh(
+            &mut snapshot,
+            &mut state,
+            &mut safety,
+            "workspace refresh failed",
+            "workspace transport is unavailable",
+        ));
+        assert_eq!(state.feedback(), Some(&warning));
+        assert!(state.dirty_draft_quit_confirmation_armed());
+        assert!(matches!(
+            state.handle_key(
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &snapshot,
+                Rect::new(0, 0, 110, 30),
+            ),
+            UiEffect::Dispatch(super::PreparedAction {
+                action: WorkspaceAction::Quit,
+                ..
+            })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_recoverable_refresh_failure_cannot_starve_dirty_draft_quit_warning()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut snapshot = valid_snapshot();
+        let mut state = WorkspaceState::default();
+        state.set_composer("preserve this offline draft");
+        let mut safety = RuntimeSafety::default();
+
+        assert!(degrade_for_refresh(
+            &mut snapshot,
+            &mut state,
+            &mut safety,
+            "workspace refresh failed",
+            "completion channel disconnected",
+        ));
+        let first_quit = state.handle_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &snapshot,
+            Rect::new(0, 0, 110, 30),
+        );
+        let UiEffect::Feedback(warning) = first_quit else {
+            return Err(
+                io::Error::other("first dirty-draft quit press did not produce a warning").into(),
+            );
+        };
+        assert!(set_authoritative_feedback(
+            &mut state,
+            &mut safety,
+            warning.clone()
+        ));
+
+        assert!(degrade_for_refresh(
             &mut snapshot,
             &mut state,
             &mut safety,
