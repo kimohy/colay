@@ -181,18 +181,15 @@ where
     B: Backend,
     E: EventSource,
 {
-    let source_snapshot =
-        refresh_from_transport(transport, WorkspaceCursor::default()).map_err(|error| {
-            let mut message = error.to_string();
-            if let std::borrow::Cow::Owned(escaped) = escape_terminal_text(&message) {
-                message = escaped;
-            }
-            TuiError::Driver(message)
-        })?;
-    let presentation = presentation_workspace_snapshot(source_snapshot)
-        .map_err(|error| TuiError::InvalidControlInput(error.to_string()))?;
-    let mut snapshot = presentation.snapshot;
-    state.reconcile_presented_snapshot(&snapshot, presentation.review_fingerprints);
+    let initial_request = WorkspaceRequest::Refresh(WorkspaceCursor::default());
+    let initial_operation_id = transport
+        .submit(initial_request)
+        .map_err(tui_driver_error)?;
+    let mut pending = Some(PendingOperation::InitialRefresh {
+        operation_id: initial_operation_id,
+    });
+    let mut snapshot = initial_loading_snapshot();
+    let mut initial_refresh_complete = false;
     let mut last_refresh = events.now();
     let mut area = terminal.get_frame().area();
     state.reconcile_layout(area);
@@ -200,33 +197,48 @@ where
     let mut safety = RuntimeSafety::default();
 
     loop {
-        if events.now().saturating_duration_since(last_refresh) >= SNAPSHOT_REFRESH_INTERVAL {
-            dirty |= refresh_snapshot_with_completion(
-                transport,
-                &mut snapshot,
-                state,
-                &mut last_refresh,
-                &mut safety,
-                |_, _| events.now(),
-            );
-        }
+        dirty |= drain_refresh_completion(
+            transport,
+            &mut pending,
+            &mut snapshot,
+            state,
+            &mut last_refresh,
+            &mut initial_refresh_complete,
+            &mut safety,
+            events.now(),
+        )?;
+        dirty |= start_due_periodic_refresh(
+            transport,
+            &mut pending,
+            &mut snapshot,
+            state,
+            &mut last_refresh,
+            initial_refresh_complete,
+            &mut safety,
+            events.now(),
+        );
         if dirty {
             terminal.draw(|frame| render_workspace(frame, &snapshot, state))?;
             dirty = false;
         }
-        let remaining_refresh = SNAPSHOT_REFRESH_INTERVAL
-            .saturating_sub(events.now().saturating_duration_since(last_refresh));
-        let event_ready = events.poll(INPUT_POLL_INTERVAL.min(remaining_refresh))?;
-        if events.now().saturating_duration_since(last_refresh) >= SNAPSHOT_REFRESH_INTERVAL {
-            dirty |= refresh_snapshot_with_completion(
-                transport,
-                &mut snapshot,
-                state,
-                &mut last_refresh,
-                &mut safety,
-                |_, _| events.now(),
-            );
-        }
+        let poll_timeout = if pending.is_some() || !initial_refresh_complete {
+            INPUT_POLL_INTERVAL
+        } else {
+            let remaining_refresh = SNAPSHOT_REFRESH_INTERVAL
+                .saturating_sub(events.now().saturating_duration_since(last_refresh));
+            INPUT_POLL_INTERVAL.min(remaining_refresh)
+        };
+        let event_ready = events.poll(poll_timeout)?;
+        dirty |= start_due_periodic_refresh(
+            transport,
+            &mut pending,
+            &mut snapshot,
+            state,
+            &mut last_refresh,
+            initial_refresh_complete,
+            &mut safety,
+            events.now(),
+        );
         if !event_ready {
             continue;
         }
@@ -248,6 +260,14 @@ where
                 let composer_checkpoint = state.composer_checkpoint();
                 let effect = state.handle_key(key, &snapshot, area);
                 let runtime_effect = match effect {
+                    UiEffect::PersistSelection(_) if pending.is_some() => {
+                        state.restore_selection(selection_checkpoint);
+                        RuntimeEffect::Continue(state.set_feedback_changed(
+                            ActionFeedback::warning(
+                                "workspace refresh is pending; retry after it completes",
+                            ),
+                        ))
+                    }
                     UiEffect::PersistSelection(prepared) => {
                         RuntimeEffect::Continue(persist_selection(
                             prepared,
@@ -259,6 +279,15 @@ where
                             &mut safety,
                         ))
                     }
+                    UiEffect::Dispatch(PreparedAction {
+                        action: WorkspaceAction::Quit,
+                        ..
+                    }) if pending.is_some() => RuntimeEffect::Exit(WorkspaceExit::Quit),
+                    UiEffect::Dispatch(_) if pending.is_some() => RuntimeEffect::Continue(
+                        state.set_feedback_changed(ActionFeedback::warning(
+                            "workspace refresh is pending; retry after it completes",
+                        )),
+                    ),
                     effect => apply_runtime_effect(
                         effect,
                         transport,
@@ -277,6 +306,148 @@ where
                 }
             }
             Event::FocusGained | Event::FocusLost | Event::Mouse(_) | Event::Key(_) => {}
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PendingOperation {
+    InitialRefresh {
+        operation_id: super::WorkspaceOperationId,
+    },
+    PeriodicRefresh {
+        operation_id: super::WorkspaceOperationId,
+    },
+}
+
+impl PendingOperation {
+    fn operation_id(self) -> super::WorkspaceOperationId {
+        match self {
+            Self::InitialRefresh { operation_id } | Self::PeriodicRefresh { operation_id } => {
+                operation_id
+            }
+        }
+    }
+
+    fn is_initial(self) -> bool {
+        matches!(self, Self::InitialRefresh { .. })
+    }
+}
+
+fn initial_loading_snapshot() -> WorkspaceSnapshot {
+    let snapshot = WorkspaceSnapshot {
+        repository: "Loading workspace".to_owned(),
+        session_id: "loading".to_owned(),
+        session_title: "Loading workspace".to_owned(),
+        session_state: "loading".to_owned(),
+        daemon: crate::chat::DaemonConnectivity::Offline,
+        read_only_reason: Some(
+            "Initial workspace refresh is pending; controls are disabled until it completes"
+                .to_owned(),
+        ),
+        ..WorkspaceSnapshot::default()
+    };
+    debug_assert!(snapshot.validate().is_ok());
+    snapshot
+}
+
+fn tui_driver_error(error: DriverError) -> TuiError {
+    let mut message = error.to_string();
+    if let std::borrow::Cow::Owned(escaped) = escape_terminal_text(&message) {
+        message = escaped;
+    }
+    TuiError::Driver(message)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drain_refresh_completion<T: WorkspaceTransport>(
+    transport: &mut T,
+    pending: &mut Option<PendingOperation>,
+    snapshot: &mut WorkspaceSnapshot,
+    state: &mut WorkspaceState,
+    last_refresh: &mut Instant,
+    initial_refresh_complete: &mut bool,
+    safety: &mut RuntimeSafety,
+    completion_time: Instant,
+) -> Result<bool, TuiError> {
+    let Some(pending_operation) = *pending else {
+        return Ok(false);
+    };
+    let completion = match transport.try_completion() {
+        Ok(Some(completion)) => completion,
+        Ok(None) => return Ok(false),
+        Err(error) if pending_operation.is_initial() => return Err(tui_driver_error(error)),
+        Err(error) => {
+            *pending = None;
+            *last_refresh = completion_time;
+            return Ok(degrade_for_refresh(
+                snapshot,
+                state,
+                safety,
+                "workspace refresh failed",
+                &error.to_string(),
+            ));
+        }
+    };
+    *pending = None;
+    let result = match completion {
+        WorkspaceCompletion::Refresh {
+            operation_id,
+            result,
+        } if operation_id == pending_operation.operation_id() => result.map(|candidate| *candidate),
+        _ => Err(DriverError::new(
+            "workspace transport returned a mismatched completion",
+        )),
+    };
+
+    if pending_operation.is_initial() {
+        let source_snapshot = result.map_err(tui_driver_error)?;
+        let presentation = presentation_workspace_snapshot(source_snapshot)
+            .map_err(|error| TuiError::InvalidControlInput(error.to_string()))?;
+        *snapshot = presentation.snapshot;
+        state.reconcile_presented_snapshot(snapshot, presentation.review_fingerprints);
+        *initial_refresh_complete = true;
+        *last_refresh = completion_time;
+        return Ok(true);
+    }
+
+    let dirty = apply_refresh_result(result, snapshot, state, safety);
+    *last_refresh = completion_time;
+    Ok(dirty)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_due_periodic_refresh<T: WorkspaceTransport>(
+    transport: &mut T,
+    pending: &mut Option<PendingOperation>,
+    snapshot: &mut WorkspaceSnapshot,
+    state: &mut WorkspaceState,
+    last_refresh: &mut Instant,
+    initial_refresh_complete: bool,
+    safety: &mut RuntimeSafety,
+    now: Instant,
+) -> bool {
+    if pending.is_some()
+        || !initial_refresh_complete
+        || now.saturating_duration_since(*last_refresh) < SNAPSHOT_REFRESH_INTERVAL
+    {
+        return false;
+    }
+
+    match transport.submit(WorkspaceRequest::Refresh(snapshot.cursor.clone())) {
+        Ok(operation_id) => {
+            *pending = Some(PendingOperation::PeriodicRefresh { operation_id });
+            false
+        }
+        Err(error) => {
+            *last_refresh = now;
+            degrade_for_refresh(
+                snapshot,
+                state,
+                safety,
+                "workspace refresh failed",
+                &error.to_string(),
+            )
         }
     }
 }
@@ -462,7 +633,18 @@ where
     F: FnOnce(&WorkspaceSnapshot, &WorkspaceState) -> Instant,
 {
     let result = refresh_from_transport(transport, snapshot.cursor.clone());
-    let dirty = match result {
+    let dirty = apply_refresh_result(result, snapshot, state, safety);
+    *last_refresh = completion_time(snapshot, state);
+    dirty
+}
+
+fn apply_refresh_result(
+    result: Result<WorkspaceSnapshot, DriverError>,
+    snapshot: &mut WorkspaceSnapshot,
+    state: &mut WorkspaceState,
+    safety: &mut RuntimeSafety,
+) -> bool {
+    match result {
         Ok(candidate) => match presentation_workspace_snapshot(candidate) {
             Ok(presentation) => {
                 let previous_snapshot = snapshot.clone();
@@ -501,9 +683,7 @@ where
             "workspace refresh failed",
             &error.to_string(),
         ),
-    };
-    *last_refresh = completion_time(snapshot, state);
-    dirty
+    }
 }
 
 struct PresentationWorkspaceSnapshot {
@@ -622,7 +802,7 @@ mod tests {
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
     use ratatui::{
         Terminal, TerminalOptions, Viewport,
-        backend::{Backend, CrosstermBackend, TestBackend, WindowSize},
+        backend::{Backend, ClearType, CrosstermBackend, TestBackend, WindowSize},
         buffer::Cell,
         layout::{Position, Rect, Size},
     };
@@ -630,7 +810,7 @@ mod tests {
     use super::{
         EventSource, INPUT_POLL_INTERVAL, ImmediateTransport, LocalDegradation, RuntimeSafety,
         WorkspaceExit, apply_local_effect, presentation_workspace_snapshot,
-        refresh_snapshot_with_completion, run_loop, run_loop_with_state,
+        refresh_snapshot_with_completion, run_loop, run_loop_with_state, run_loop_with_transport,
     };
     use crate::chat::DriverError;
     use crate::chat::{
@@ -638,7 +818,8 @@ mod tests {
         FeedbackLevel, FocusPane, IntegrationApprovalCard, IntegrationSourceSummary,
         PlanApprovalCard, PlanNodeSummary, TaskPrimaryControl, TaskSummary, TimelineEntry,
         UiEffect, WorkspaceAction, WorkspaceCompletion, WorkspaceCursor, WorkspaceDriver,
-        WorkspaceRequest, WorkspaceSnapshot, WorkspaceState, WorkspaceTransport,
+        WorkspaceOperationId, WorkspaceRequest, WorkspaceSnapshot, WorkspaceState,
+        WorkspaceTransport,
     };
 
     const HOSTILE_DRIVER_TEXT: &str = "driver \u{1b}]52;c;secret\u{7}\u{9b}\u{202e}\u{2066}\u{206a}\u{206b}\u{206c}\u{206d}\u{206e}\u{206f}";
@@ -669,7 +850,6 @@ mod tests {
 
     struct ScriptedEvents {
         events: VecDeque<Event>,
-        initial_delay: Option<Duration>,
     }
 
     struct ScriptedDispatchDriver {
@@ -761,6 +941,7 @@ mod tests {
         clock: VirtualClock,
         operation_ids: crate::chat::WorkspaceOperationIdAllocator,
         completions: VecDeque<(Duration, WorkspaceCompletion)>,
+        submissions: Vec<(Duration, WorkspaceOperationId, WorkspaceRequest)>,
     }
 
     impl ManualTransport {
@@ -769,6 +950,7 @@ mod tests {
                 clock,
                 operation_ids: crate::chat::WorkspaceOperationIdAllocator::default(),
                 completions: VecDeque::new(),
+                submissions: Vec::new(),
             }
         }
 
@@ -786,11 +968,15 @@ mod tests {
     impl WorkspaceTransport for ManualTransport {
         fn submit(
             &mut self,
-            _request: WorkspaceRequest,
+            request: WorkspaceRequest,
         ) -> Result<crate::chat::WorkspaceOperationId, DriverError> {
-            self.operation_ids
+            let operation_id = self
+                .operation_ids
                 .allocate()
-                .ok_or_else(|| DriverError::new("workspace operation ID space exhausted"))
+                .ok_or_else(|| DriverError::new("workspace operation ID space exhausted"))?;
+            self.submissions
+                .push((self.clock.elapsed(), operation_id, request));
+            Ok(operation_id)
         }
 
         fn try_completion(&mut self) -> Result<Option<WorkspaceCompletion>, DriverError> {
@@ -865,6 +1051,13 @@ mod tests {
         frames: Arc<Mutex<usize>>,
     }
 
+    struct RecordingBackend {
+        inner: TestBackend,
+        clock: VirtualClock,
+        frames: Arc<Mutex<Vec<(Duration, Size)>>>,
+        draw_size: Size,
+    }
+
     struct SizeFailingBackend {
         inner: TestBackend,
     }
@@ -875,6 +1068,80 @@ mod tests {
                 inner: TestBackend::new(width, height),
                 frames,
             }
+        }
+    }
+
+    impl RecordingBackend {
+        fn new(
+            width: u16,
+            height: u16,
+            clock: VirtualClock,
+            frames: Arc<Mutex<Vec<(Duration, Size)>>>,
+        ) -> Self {
+            Self {
+                inner: TestBackend::new(width, height),
+                clock,
+                frames,
+                draw_size: Size::new(width, height),
+            }
+        }
+    }
+
+    impl Backend for RecordingBackend {
+        fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
+        where
+            I: Iterator<Item = (u16, u16, &'a Cell)>,
+        {
+            let mut draw_size = Size::new(0, 0);
+            let inspected = content.inspect(|(x, y, _)| {
+                draw_size.width = draw_size.width.max(x.saturating_add(1));
+                draw_size.height = draw_size.height.max(y.saturating_add(1));
+            });
+            self.inner.draw(inspected)?;
+            if draw_size.width > 0 && draw_size.height > 0 {
+                self.draw_size = draw_size;
+            }
+            Ok(())
+        }
+
+        fn hide_cursor(&mut self) -> io::Result<()> {
+            self.inner.hide_cursor()
+        }
+
+        fn show_cursor(&mut self) -> io::Result<()> {
+            self.inner.show_cursor()
+        }
+
+        fn get_cursor_position(&mut self) -> io::Result<Position> {
+            self.inner.get_cursor_position()
+        }
+
+        fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> io::Result<()> {
+            self.inner.set_cursor_position(position)
+        }
+
+        fn clear(&mut self) -> io::Result<()> {
+            self.inner.clear()
+        }
+
+        fn clear_region(&mut self, clear_type: ClearType) -> io::Result<()> {
+            self.inner.clear_region(clear_type)
+        }
+
+        fn size(&self) -> io::Result<Size> {
+            self.inner.size()
+        }
+
+        fn window_size(&mut self) -> io::Result<WindowSize> {
+            self.inner.window_size()
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.frames
+                .lock()
+                .map_err(|_| io::Error::other("frame log was poisoned"))?
+                .push((self.clock.elapsed(), self.draw_size));
+            self.inner.flush()
         }
     }
 
@@ -982,9 +1249,6 @@ mod tests {
 
     impl EventSource for ScriptedEvents {
         fn poll(&mut self, _timeout: Duration) -> io::Result<bool> {
-            if self.initial_delay.take().is_some() {
-                return Ok(false);
-            }
             Ok(!self.events.is_empty())
         }
 
@@ -1144,7 +1408,6 @@ mod tests {
             ]
             .into_iter()
             .collect(),
-            initial_delay: None,
         }
     }
 
@@ -1270,6 +1533,302 @@ mod tests {
     }
 
     #[test]
+    fn pending_initial_refresh_renders_resizes_and_quits_without_waiting()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let clock = VirtualClock::new();
+        let mut transport = ManualTransport::new(clock.clone());
+        transport.schedule_at(
+            Duration::from_millis(500),
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(1),
+                result: Ok(Box::new(valid_snapshot())),
+            },
+        );
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let mut terminal = Terminal::with_options(
+            RecordingBackend::new(110, 30, clock.clone(), Arc::clone(&frames)),
+            TerminalOptions {
+                viewport: Viewport::Fixed(Rect::new(0, 0, 110, 30)),
+            },
+        )?;
+        let mut events = ScheduledEvents::with_clock(
+            clock.clone(),
+            [
+                (Duration::from_millis(100), Event::Resize(80, 20)),
+                (
+                    Duration::from_millis(25),
+                    key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                ),
+                (
+                    Duration::from_millis(25),
+                    key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                ),
+            ],
+        );
+        let mut state = WorkspaceState::default();
+        state.set_composer("retained draft");
+
+        assert_eq!(
+            run_loop_with_transport(&mut transport, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+
+        assert_eq!(clock.elapsed(), Duration::from_millis(150));
+        assert_eq!(state.composer(), "retained draft");
+        assert_eq!(transport.submissions.len(), 1);
+        assert_eq!(
+            transport.submissions[0],
+            (
+                Duration::ZERO,
+                WorkspaceOperationId::new(1),
+                WorkspaceRequest::Refresh(WorkspaceCursor::default()),
+            )
+        );
+        let frames = frames
+            .lock()
+            .map_err(|_| io::Error::other("frame log was poisoned"))?;
+        assert!(
+            frames.iter().any(|(at, size)| {
+                *at == Duration::from_millis(100) && *size == Size::new(80, 20)
+            }),
+            "frames: {frames:?}"
+        );
+        assert_eq!(terminal.get_frame().area(), Rect::new(0, 0, 80, 20));
+        let output = terminal
+            .backend()
+            .inner
+            .buffer()
+            .content()
+            .iter()
+            .map(Cell::symbol)
+            .collect::<String>();
+        assert!(output.contains("Loading workspace"), "{output}");
+        Ok(())
+    }
+
+    #[test]
+    fn pending_periodic_refresh_keeps_focus_resize_and_redraw_live()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let clock = VirtualClock::new();
+        let mut transport = ManualTransport::new(clock.clone());
+        transport.schedule_at(
+            Duration::ZERO,
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(1),
+                result: Ok(Box::new(valid_snapshot())),
+            },
+        );
+        transport.schedule_at(
+            Duration::from_millis(500),
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(2),
+                result: Ok(Box::new(valid_snapshot())),
+            },
+        );
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let mut terminal = Terminal::with_options(
+            RecordingBackend::new(110, 30, clock.clone(), Arc::clone(&frames)),
+            TerminalOptions {
+                viewport: Viewport::Fixed(Rect::new(0, 0, 110, 30)),
+            },
+        )?;
+        let mut events = ScheduledEvents::with_clock(
+            clock.clone(),
+            [
+                (
+                    Duration::from_millis(225),
+                    key(KeyCode::Tab, KeyModifiers::NONE),
+                ),
+                (Duration::from_millis(25), Event::Resize(80, 20)),
+                (
+                    Duration::from_millis(25),
+                    key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                ),
+            ],
+        );
+        let mut state = WorkspaceState::default();
+        let initial_focus = state.focus();
+
+        assert_eq!(
+            run_loop_with_transport(&mut transport, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+
+        assert_eq!(clock.elapsed(), Duration::from_millis(275));
+        assert_ne!(state.focus(), initial_focus);
+        assert_eq!(transport.submissions.len(), 2);
+        assert_eq!(transport.submissions[1].0, Duration::from_millis(200));
+        let frames = frames
+            .lock()
+            .map_err(|_| io::Error::other("frame log was poisoned"))?;
+        assert!(
+            frames.iter().any(|(at, size)| {
+                *at == Duration::from_millis(250) && *size == Size::new(80, 20)
+            }),
+            "frames: {frames:?}"
+        );
+        assert_eq!(terminal.get_frame().area(), Rect::new(0, 0, 80, 20));
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_ticks_are_single_flight_and_restart_from_completion_time()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let clock = VirtualClock::new();
+        let mut transport = ManualTransport::new(clock.clone());
+        transport.schedule_at(
+            Duration::ZERO,
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(1),
+                result: Ok(Box::new(valid_snapshot())),
+            },
+        );
+        transport.schedule_at(
+            Duration::from_millis(350),
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(2),
+                result: Ok(Box::new(valid_snapshot())),
+            },
+        );
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScheduledEvents::with_clock(
+            clock.clone(),
+            [
+                (Duration::from_millis(551), Event::FocusGained),
+                (
+                    Duration::ZERO,
+                    key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                ),
+            ],
+        );
+
+        assert_eq!(
+            run_loop_with_transport(
+                &mut transport,
+                &mut terminal,
+                &mut events,
+                &mut WorkspaceState::default(),
+            )?,
+            WorkspaceExit::Quit
+        );
+        assert_eq!(
+            transport
+                .submissions
+                .iter()
+                .map(|(at, _, _)| *at)
+                .collect::<Vec<_>>(),
+            [
+                Duration::ZERO,
+                Duration::from_millis(200),
+                Duration::from_millis(550),
+            ]
+        );
+        assert!(
+            transport
+                .submissions
+                .iter()
+                .all(|(_, _, request)| matches!(request, WorkspaceRequest::Refresh(_)))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn initial_refresh_error_is_escaped_after_terminal_progress()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let clock = VirtualClock::new();
+        let mut transport = ManualTransport::new(clock.clone());
+        transport.schedule_at(
+            Duration::from_millis(100),
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(1),
+                result: Err(DriverError::new(HOSTILE_DRIVER_TEXT)),
+            },
+        );
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let mut terminal = Terminal::with_options(
+            RecordingBackend::new(110, 30, clock.clone(), Arc::clone(&frames)),
+            TerminalOptions {
+                viewport: Viewport::Fixed(Rect::new(0, 0, 110, 30)),
+            },
+        )?;
+        let mut events = ScheduledEvents::with_clock(
+            clock.clone(),
+            [(Duration::from_millis(50), Event::Resize(80, 20))],
+        );
+
+        let error = run_loop_with_transport(
+            &mut transport,
+            &mut terminal,
+            &mut events,
+            &mut WorkspaceState::default(),
+        )
+        .expect_err("initial refresh error must fail session entry");
+
+        assert_eq!(clock.elapsed(), Duration::from_millis(100));
+        let displayed = error.to_string();
+        assert!(displayed.contains(ESCAPED_DRIVER_TEXT), "{displayed}");
+        assert!(!displayed.contains("\u{1b}]52;"));
+        assert!(!displayed.contains('\u{7}'));
+        let frames = frames
+            .lock()
+            .map_err(|_| io::Error::other("frame log was poisoned"))?;
+        assert!(
+            frames.iter().any(|(at, size)| {
+                *at == Duration::from_millis(50) && *size == Size::new(80, 20)
+            }),
+            "frames: {frames:?}"
+        );
+        assert_eq!(terminal.get_frame().area(), Rect::new(0, 0, 80, 20));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_periodic_completion_degrades_the_last_valid_snapshot()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let clock = VirtualClock::new();
+        let mut invalid = valid_snapshot();
+        invalid.repository.clear();
+        let mut transport = ManualTransport::new(clock.clone());
+        transport.schedule_at(
+            Duration::ZERO,
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(1),
+                result: Ok(Box::new(valid_snapshot())),
+            },
+        );
+        transport.schedule_at(
+            Duration::from_millis(250),
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(2),
+                result: Ok(Box::new(invalid)),
+            },
+        );
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScheduledEvents::with_clock(
+            clock,
+            [(
+                Duration::from_millis(300),
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            )],
+        );
+        let mut state = WorkspaceState::default();
+
+        assert_eq!(
+            run_loop_with_transport(&mut transport, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+        let output = rendered(&terminal);
+        assert!(output.contains("session: chat"), "{output}");
+        assert!(output.contains("READ ONLY"), "{output}");
+        assert!(state.feedback().is_some_and(|feedback| {
+            feedback
+                .message
+                .contains("refreshed workspace validation failed")
+        }));
+        Ok(())
+    }
+
+    #[test]
     fn fixed_viewport_runtime_does_not_requery_the_host_terminal_size()
     -> Result<(), Box<dyn std::error::Error>> {
         let backend = SizeFailingBackend {
@@ -1291,7 +1850,6 @@ mod tests {
             events: [key(KeyCode::Char('c'), KeyModifiers::CONTROL)]
                 .into_iter()
                 .collect(),
-            initial_delay: None,
         };
 
         assert_eq!(
@@ -1327,7 +1885,6 @@ mod tests {
             ]
             .into_iter()
             .collect(),
-            initial_delay: None,
         };
 
         assert_eq!(
@@ -1502,7 +2059,6 @@ mod tests {
             ]
             .into_iter()
             .collect(),
-            initial_delay: None,
         };
         assert_eq!(
             run_loop(&mut driver, &mut terminal, &mut events)?,
@@ -1557,7 +2113,6 @@ mod tests {
             events: [key(KeyCode::Char('c'), KeyModifiers::CONTROL)]
                 .into_iter()
                 .collect(),
-            initial_delay: None,
         };
 
         assert_eq!(
@@ -1726,7 +2281,6 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
         let mut events = ScriptedEvents {
             events: VecDeque::new(),
-            initial_delay: None,
         };
 
         let Err(error) = run_loop(&mut driver, &mut terminal, &mut events) else {
@@ -1747,7 +2301,6 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
         let mut events = ScriptedEvents {
             events: VecDeque::new(),
-            initial_delay: None,
         };
 
         let Err(error) = run_loop(&mut driver, &mut terminal, &mut events) else {
@@ -1945,7 +2498,6 @@ mod tests {
             ]
             .into_iter()
             .collect(),
-            initial_delay: None,
         };
 
         run_loop_with_state(&mut driver, &mut terminal, &mut events, &mut state)?;
@@ -1991,7 +2543,6 @@ mod tests {
                 ]
                 .into_iter()
                 .collect(),
-                initial_delay: None,
             };
 
             run_loop_with_state(&mut driver, &mut terminal, &mut events, &mut state)?;
@@ -2022,7 +2573,6 @@ mod tests {
             ]
             .into_iter()
             .collect(),
-            initial_delay: None,
         };
         assert_eq!(
             run_loop(&mut driver, &mut terminal, &mut events)?,
@@ -2054,7 +2604,6 @@ mod tests {
             ]
             .into_iter()
             .collect(),
-            initial_delay: None,
         };
         run_loop_with_state(&mut driver, &mut terminal, &mut events, &mut state)?;
         assert!(driver.actions.is_empty());
@@ -2085,7 +2634,6 @@ mod tests {
             ]
             .into_iter()
             .collect(),
-            initial_delay: None,
         };
 
         run_loop_with_state(&mut driver, &mut terminal, &mut events, &mut state)?;
@@ -2212,7 +2760,6 @@ mod tests {
             ]
             .into_iter()
             .collect(),
-            initial_delay: None,
         };
 
         run_loop_with_state(&mut driver, &mut terminal, &mut events, &mut state)?;
@@ -2246,7 +2793,6 @@ mod tests {
             ]
             .into_iter()
             .collect(),
-            initial_delay: None,
         };
 
         assert_eq!(
@@ -2313,7 +2859,6 @@ mod tests {
             ]
             .into_iter()
             .collect(),
-            initial_delay: None,
         };
 
         assert_eq!(
@@ -2357,7 +2902,6 @@ mod tests {
             ]
             .into_iter()
             .collect(),
-            initial_delay: None,
         };
 
         assert_eq!(
@@ -2390,7 +2934,6 @@ mod tests {
             ]
             .into_iter()
             .collect(),
-            initial_delay: None,
         };
 
         assert_eq!(
@@ -2423,7 +2966,6 @@ mod tests {
             ]
             .into_iter()
             .collect(),
-            initial_delay: None,
         };
 
         assert_eq!(
@@ -2577,7 +3119,6 @@ mod tests {
             ]
             .into_iter()
             .collect(),
-            initial_delay: None,
         };
 
         run_loop_with_state(&mut driver, &mut terminal, &mut events, &mut state)?;
@@ -2707,7 +3248,6 @@ mod tests {
             ]
             .into_iter()
             .collect(),
-            initial_delay: None,
         };
 
         run_loop_with_state(&mut driver, &mut terminal, &mut events, &mut state)?;
@@ -2733,7 +3273,6 @@ mod tests {
             ]
             .into_iter()
             .collect(),
-            initial_delay: None,
         };
 
         assert_eq!(
@@ -2861,7 +3400,6 @@ mod tests {
             ]
             .into_iter()
             .collect(),
-            initial_delay: None,
         };
 
         assert_eq!(
@@ -2902,7 +3440,6 @@ mod tests {
             ]
             .into_iter()
             .collect(),
-            initial_delay: None,
         };
 
         assert_eq!(
@@ -2949,7 +3486,6 @@ mod tests {
             ]
             .into_iter()
             .collect(),
-            initial_delay: None,
         };
 
         run_loop_with_state(&mut driver, &mut terminal, &mut events, &mut state)?;
@@ -3015,7 +3551,6 @@ mod tests {
             ]
             .into_iter()
             .collect(),
-            initial_delay: None,
         };
 
         run_loop_with_state(&mut driver, &mut terminal, &mut events, &mut state)?;
@@ -3046,7 +3581,6 @@ mod tests {
             ]
             .into_iter()
             .collect(),
-            initial_delay: None,
         };
 
         assert_eq!(
@@ -3097,7 +3631,6 @@ mod tests {
             ]
             .into_iter()
             .collect(),
-            initial_delay: None,
         };
         assert_eq!(
             run_loop_with_state(&mut driver, &mut terminal, &mut administration, &mut state)?,
@@ -3117,7 +3650,6 @@ mod tests {
             ]
             .into_iter()
             .collect(),
-            initial_delay: None,
         };
         assert_eq!(
             run_loop_with_state(&mut driver, &mut terminal, &mut quit, &mut state)?,
@@ -3149,7 +3681,6 @@ mod tests {
                 events: [key(KeyCode::Enter, KeyModifiers::NONE)]
                     .into_iter()
                     .collect(),
-                initial_delay: None,
             };
 
             assert_eq!(
