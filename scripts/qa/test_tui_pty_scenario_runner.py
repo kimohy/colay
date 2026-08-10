@@ -1634,6 +1634,174 @@ class TuiPtyScenarioRunnerTests(unittest.TestCase):
             metadata = json.loads((evidence / "meta.json").read_text(encoding="utf-8"))
             self.assertLess(metadata["duration_ns"], 2_000_000_000)
 
+    def test_product_fixture_remains_responsive_during_blocked_initial_refresh(
+        self,
+    ) -> None:
+        binary_value = os.environ.get("COLAY_TUI_PRODUCT_BINARY")
+        if binary_value is None:
+            self.skipTest("absolute COLAY_TUI_PRODUCT_BINARY is required")
+
+        binary = Path(binary_value)
+        self.assertTrue(
+            binary.is_absolute(),
+            "COLAY_TUI_PRODUCT_BINARY must be absolute",
+        )
+        self.assertTrue(binary.is_file(), f"missing product binary: {binary}")
+        self.assertTrue(
+            os.access(binary, os.X_OK),
+            f"product binary is not executable: {binary}",
+        )
+
+        with tempfile.TemporaryDirectory(
+            prefix="colay-tui-product-smoke-"
+        ) as temporary:
+            root = Path(temporary).resolve()
+            workspace = root / "workspace"
+            control = root / "control"
+            home = root / "home"
+            colay_home = root / "colay-home"
+            for directory in (workspace, control, home, colay_home):
+                directory.mkdir()
+            self.assertEqual(list(control.iterdir()), [])
+
+            marker = control / "refresh-1.entered.json"
+            child_environment = {
+                "COLAY_HOME": str(colay_home),
+                "COLAY_TEST_FAKE_PROVIDERS_ONLY": "1",
+                "COLAY_TEST_TUI_TRANSPORT_CONTROL_DIR": str(control),
+                "COLAY_TEST_TUI_TRANSPORT_SCENARIO": "initial-delay",
+                "HOME": str(home),
+                "LANG": "C.UTF-8",
+                "LC_ALL": "C.UTF-8",
+                "PATH": "/usr/bin:/bin",
+                "TERM": "xterm-256color",
+            }
+            action_types = [
+                "wait_path",
+                "wait_screen",
+                "assert_alive",
+                "write_base64",
+                "wait_exit",
+            ]
+            scenario = {
+                "schema_version": "colay.tui-pty-scenario.v1",
+                "name": "product-initial-refresh-smoke",
+                "executable": str(binary),
+                "args": ["tui"],
+                "cwd": str(workspace),
+                "environment": child_environment,
+                "environment_allowlist": sorted(child_environment),
+                "path_allowlist": [str(control)],
+                "terminal": {"columns": 110, "rows": 30},
+                "default_timeout_ms": 10_000,
+                "overall_timeout_ms": 20_000,
+                "max_output_bytes": 16_777_216,
+                "actions": [
+                    {
+                        "type": "wait_path",
+                        "path": str(marker),
+                        "condition": "nonempty",
+                        "timeout_ms": 10_000,
+                    },
+                    {
+                        "type": "wait_screen",
+                        "contains": [
+                            "Loading workspace",
+                            "Initial workspace refresh is pending",
+                        ],
+                        "fresh": True,
+                        "timeout_ms": 10_000,
+                        "save_as": "loading.txt",
+                    },
+                    {"type": "assert_alive"},
+                    {
+                        "type": "write_base64",
+                        "data": base64.b64encode(b"\x03").decode("ascii"),
+                    },
+                    {"type": "wait_exit", "exit_code": 0, "timeout_ms": 10_000},
+                ],
+                "required_terminal_evidence": terminal_requirements(True),
+            }
+
+            completed, evidence = self.run_payload(
+                root,
+                json.dumps(scenario).encode(),
+                timeout=30,
+            )
+
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            metadata = json.loads((evidence / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(json.loads(completed.stdout), metadata)
+            self.assertEqual(metadata["status"], "passed")
+            self.assertEqual(metadata["exit_code"], 0)
+            self.assertEqual(metadata["command"]["executable"], str(binary))
+            self.assertEqual(metadata["command"]["argument_count"], 1)
+            self.assertEqual(metadata["command"]["cwd"], str(workspace))
+            self.assertEqual(
+                metadata["command"]["environment_keys"], sorted(child_environment)
+            )
+            self.assertEqual(
+                [action["type"] for action in metadata["actions"]], action_types
+            )
+            self.assertTrue(
+                all(action["status"] == "passed" for action in metadata["actions"])
+            )
+
+            loading = (evidence / "screens" / "loading.txt").read_text(encoding="utf-8")
+            self.assertIn("Loading workspace", loading)
+            self.assertIn("Initial workspace refresh is pending", loading)
+            self.assertEqual((evidence / "screen-final.txt").read_bytes(), b"")
+
+            expected_marker = (
+                b'{"operation_kind":"refresh","ordinal":1,"phase":"entered"}\n'
+            )
+            self.assertEqual(marker.read_bytes(), expected_marker)
+            self.assertEqual(
+                sorted(path.name for path in control.iterdir()),
+                ["refresh-1.entered.json"],
+            )
+            self.assertEqual(list(control.glob("*.release")), [])
+
+            terminal = metadata["terminal_evidence"]
+            for requirement in terminal_requirements(True):
+                self.assertTrue(terminal[requirement], requirement)
+            self.assertEqual(terminal["termios_before"], terminal["termios_after"])
+            self.assertNotEqual(terminal["termios_before"], terminal["termios_raw"])
+            self.assertEqual(
+                terminal["final_state"],
+                {
+                    "alternate_screen": False,
+                    "bracketed_paste": False,
+                    "cursor_visible": True,
+                },
+            )
+            cleanup = terminal["transitions"][-4:]
+            self.assertEqual(
+                [
+                    (transition["feature"], transition["state"])
+                    for transition in cleanup
+                ],
+                [
+                    ("cursor", "hidden"),
+                    ("bracketed_paste", "disabled"),
+                    ("alternate_screen", "left"),
+                    ("cursor", "shown"),
+                ],
+            )
+            raw = (evidence / "raw.bin").read_bytes()
+            self.assertEqual(
+                raw[cleanup[0]["raw_start"] : cleanup[-1]["raw_end"]],
+                b"\x1b[?25l\x1b[?2004l\x1b[?1049l\x1b[?25h",
+            )
+
+            process_cleanup = metadata["cleanup"]
+            self.assertTrue(process_cleanup["fds_closed"])
+            self.assertTrue(process_cleanup["group_gone"])
+            self.assertTrue(process_cleanup["reaped"])
+            self.assertEqual(list(workspace.iterdir()), [])
+            self.assertEqual(list(home.iterdir()), [])
+            self.assertEqual(list(colay_home.iterdir()), [])
+
     def test_real_pty_tty_resize_one_clock_and_raw_partition_contract(self) -> None:
         with tempfile.TemporaryDirectory(prefix="colay-tui-pty-self-test-") as temporary:
             root = Path(temporary).resolve()

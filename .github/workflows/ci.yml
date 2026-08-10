@@ -31,15 +31,21 @@ jobs:
         run: python scripts/generate_codex_matrix.py --check
       - name: Test release asset preparation
         run: python -m unittest discover -s scripts -p "test_*.py" -v
+      - name: Build deterministic TUI product fixture
+        if: runner.os == 'Linux' || runner.os == 'Windows'
+        timeout-minutes: 10
+        run: cargo build --locked -p colay --bin colay --features test-fixtures
       - name: Test Linux PTY scenario harness
         if: runner.os == 'Linux'
         timeout-minutes: 5
+        env:
+          COLAY_TUI_PRODUCT_BINARY: ${{ github.workspace }}/target/debug/colay
         run: python scripts/qa/test_tui_pty_scenario_runner.py -v
       - name: Test Windows ConPTY scenario harness
         if: runner.os == 'Windows'
         timeout-minutes: 5
         shell: powershell
-        run: ./scripts/qa/test-windows-conpty-scenario-harness.ps1
+        run: ./scripts/qa/test-windows-conpty-scenario-harness.ps1 -ProductBinary (Resolve-Path ./target/debug/colay.exe).Path
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy

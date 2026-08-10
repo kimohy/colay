@@ -1,13 +1,35 @@
 #requires -Version 5.1
 
 [CmdletBinding()]
-param()
+param(
+    [Parameter()]
+    [ValidateScript({
+        $candidate = [string]$_
+        $root = [IO.Path]::GetPathRoot($candidate)
+        if (-not [IO.Path]::IsPathRooted($candidate) -or
+            [string]::IsNullOrEmpty($root) -or
+            $root -eq [IO.Path]::DirectorySeparatorChar.ToString() -or
+            $root -eq [IO.Path]::AltDirectorySeparatorChar.ToString() -or
+            $root.EndsWith(':')) {
+            throw 'ProductBinary must be an absolute path'
+        }
+        if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+            throw 'ProductBinary must name an existing file'
+        }
+        return $true
+    })]
+    [string]$ProductBinary
+)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 if ($env:OS -ne 'Windows_NT') {
     throw 'windows-conpty-scenario-harness self-test requires Windows'
+}
+
+if (-not [string]::IsNullOrEmpty($ProductBinary)) {
+    $ProductBinary = [IO.Path]::GetFullPath((Get-Item -LiteralPath $ProductBinary).FullName)
 }
 
 $scriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -44,6 +66,123 @@ function Assert-Equal {
 
     if ($Actual -ne $Expected) {
         throw "$Label mismatch: expected '$Expected', got '$Actual'"
+    }
+}
+
+function Get-ExactExecutableProcesses {
+    param([Parameter(Mandatory = $true)][string]$Executable)
+
+    return @(Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($Executable)) -ErrorAction SilentlyContinue |
+        Where-Object {
+            try { [string]::Equals($_.Path, $Executable, [StringComparison]::OrdinalIgnoreCase) }
+            catch { $false }
+        })
+}
+
+function Assert-TestFixtureProductBinary {
+    param([Parameter(Mandatory = $true)][string]$Executable)
+
+    $bytes = [IO.File]::ReadAllBytes($Executable)
+    $ascii = [Text.Encoding]::ASCII.GetString($bytes)
+    foreach ($token in @(
+        'COLAY_TEST_FAKE_PROVIDERS_ONLY',
+        'COLAY_TEST_TUI_TRANSPORT_CONTROL_DIR',
+        'COLAY_TEST_TUI_TRANSPORT_SCENARIO'
+    )) {
+        if (-not $ascii.Contains($token)) {
+            throw "ProductBinary is not the test-fixtures colay binary; missing sentinel: $token"
+        }
+    }
+
+    return (Get-Sha256Hex $bytes)
+}
+
+function Assert-TerminalCleanupState {
+    param([Parameter(Mandatory = $true)][byte[]]$CaptureBytes)
+
+    $escape = [string][char]27
+    $enterAlternateScreen = $escape + '[?1049h'
+    $leaveAlternateScreen = $escape + '[?1049l'
+    $enableBracketedPaste = $escape + '[?2004h'
+    $disableBracketedPaste = $escape + '[?2004l'
+    $hideCursor = $escape + '[?25l'
+    $showCursor = $escape + '[?25h'
+    $pattern = [regex]::Escape($escape) + '\[\?(?:1049|2004|25)[hl]'
+    $captureText = [Text.Encoding]::UTF8.GetString($CaptureBytes)
+    $matches = [regex]::Matches($captureText, $pattern)
+
+    $alternateScreen = $false
+    $bracketedPaste = $false
+    $cursorVisible = $true
+    $enterCount = 0
+    $enableCount = 0
+    $disableCount = 0
+    $leaveCount = 0
+    $showAfterLeaveCount = 0
+    $leaveOffset = -1
+    $lastCursorCommand = $null
+    $lastCursorOffset = -1
+
+    foreach ($match in $matches) {
+        $sequence = $match.Value
+        if ($sequence -eq $enterAlternateScreen) {
+            $alternateScreen = $true
+            $enterCount++
+        }
+        elseif ($sequence -eq $enableBracketedPaste) {
+            $bracketedPaste = $true
+            $enableCount++
+        }
+        elseif ($sequence -eq $hideCursor) {
+            $cursorVisible = $false
+            $lastCursorCommand = $hideCursor
+            $lastCursorOffset = $match.Index
+        }
+        elseif ($sequence -eq $showCursor) {
+            $cursorVisible = $true
+            $lastCursorCommand = $showCursor
+            $lastCursorOffset = $match.Index
+            if ($leaveCount -gt 0) {
+                $showAfterLeaveCount++
+            }
+        }
+        elseif ($sequence -eq $disableBracketedPaste) {
+            $bracketedPaste = $false
+            $disableCount++
+        }
+        elseif ($sequence -eq $leaveAlternateScreen) {
+            if (-not $alternateScreen) {
+                throw 'terminal cleanup left alternate screen without entering it'
+            }
+            if ($bracketedPaste) {
+                throw 'terminal cleanup left alternate screen while bracketed paste was enabled'
+            }
+            if ($cursorVisible -or $lastCursorCommand -ne $hideCursor) {
+                throw 'terminal cleanup did not keep the cursor hidden through alternate-screen leave'
+            }
+            $alternateScreen = $false
+            $leaveCount++
+            $leaveOffset = $match.Index
+        }
+    }
+
+    Assert-Equal $enterCount 1 'product terminal enter count'
+    Assert-Equal $enableCount 1 'product bracketed-paste enable count'
+    Assert-Equal $disableCount 1 'product bracketed-paste disable count'
+    Assert-Equal $leaveCount 1 'product terminal leave count'
+    Assert-Equal $showAfterLeaveCount 1 'product terminal final-show count'
+    if ($alternateScreen -or $bracketedPaste -or -not $cursorVisible) {
+        throw 'product terminal modes were not fully restored'
+    }
+    if ($lastCursorCommand -ne $showCursor -or $lastCursorOffset -le $leaveOffset) {
+        throw 'product terminal did not emit its final cursor show after leaving alternate screen'
+    }
+
+    return [pscustomobject]@{
+        EnterCount = $enterCount
+        DisableCount = $disableCount
+        LeaveCount = $leaveCount
+        FinalShowCount = $showAfterLeaveCount
     }
 }
 
@@ -1131,6 +1270,192 @@ try {
         if ((Test-Path -LiteralPath $parserCase.Capture) -or (Test-Path -LiteralPath $parserCase.Evidence)) {
             throw "$($parserCase.Label) created output artifacts before parsing completed"
         }
+    }
+
+    $escape = [string][char]27
+    $duplicateFinalShowCapture = [Text.Encoding]::UTF8.GetBytes(
+        $escape + '[?1049h' +
+        $escape + '[?2004h' +
+        $escape + '[?25l' +
+        $escape + '[?2004l' +
+        $escape + '[?1049l' +
+        $escape + '[?25h' +
+        $escape + '[?25h')
+    $duplicateFinalShowRejected = $false
+    try {
+        Assert-TerminalCleanupState -CaptureBytes $duplicateFinalShowCapture | Out-Null
+    }
+    catch {
+        if ($_.Exception.Message -notmatch 'final-show count') {
+            throw
+        }
+        $duplicateFinalShowRejected = $true
+    }
+    if (-not $duplicateFinalShowRejected) {
+        throw 'terminal cleanup validator accepted a duplicate final cursor show'
+    }
+
+    if (-not [string]::IsNullOrEmpty($ProductBinary)) {
+        $existingProductProcesses = @(Get-ExactExecutableProcesses -Executable $ProductBinary)
+        Assert-Equal $existingProductProcesses.Count 0 'pre-existing exact product process count'
+        $productSha256 = Assert-TestFixtureProductBinary -Executable $ProductBinary
+
+        $productRoot = Join-Path $temporaryRoot 'product smoke with spaces'
+        $productWorkingDirectory = Join-Path $productRoot 'working directory'
+        $productHome = Join-Path $productRoot 'colay home'
+        $productControlDirectory = Join-Path $productWorkingDirectory 'transport control'
+        foreach ($directory in @($productRoot, $productWorkingDirectory, $productHome, $productControlDirectory)) {
+            New-Item -ItemType Directory -Path $directory | Out-Null
+        }
+        $productWorkingDirectory = [IO.Path]::GetFullPath($productWorkingDirectory)
+        $productHome = [IO.Path]::GetFullPath($productHome)
+        $productControlDirectory = [IO.Path]::GetFullPath($productControlDirectory)
+        Assert-Equal @(Get-ChildItem -LiteralPath $productControlDirectory -Force).Count 0 'initial product control item count'
+
+        $productEnvironmentPath = Join-Path $productRoot 'environment.tsv'
+        $productScenarioPath = Join-Path $productRoot 'scenario.tsv'
+        $productCapturePath = Join-Path $productRoot 'capture.vt'
+        $productEvidencePath = Join-Path $productRoot 'evidence.json'
+        $productMarkerPath = Join-Path $productControlDirectory 'refresh-1.entered.json'
+        $productEnvironmentNames = @(
+            'COLAY_HOME',
+            'COLAY_TEST_FAKE_PROVIDERS_ONLY',
+            'COLAY_TEST_TUI_TRANSPORT_CONTROL_DIR',
+            'COLAY_TEST_TUI_TRANSPORT_SCENARIO'
+        )
+        $productEnvironmentValues = @{
+            COLAY_HOME = $productHome
+            COLAY_TEST_FAKE_PROVIDERS_ONLY = '1'
+            COLAY_TEST_TUI_TRANSPORT_CONTROL_DIR = $productControlDirectory
+            COLAY_TEST_TUI_TRANSPORT_SCENARIO = 'initial-delay'
+        }
+        $productEnvironmentLines = @('COLAY_CONPTY_ENV_V1')
+        foreach ($name in $productEnvironmentNames) {
+            $productEnvironmentLines += $name + "`t" + (ConvertTo-Base64Utf8 ([string]$productEnvironmentValues[$name]))
+        }
+        [IO.File]::WriteAllLines(
+            $productEnvironmentPath,
+            $productEnvironmentLines,
+            [Text.UTF8Encoding]::new($false))
+
+        $productScenarioLines = @(
+            'COLAY_CONPTY_SCENARIO_V1',
+            ('WAIT_PATH' + "`t10000`t" + (ConvertTo-Base64Utf8 $productMarkerPath)),
+            ('WAIT_OUTPUT_UTF8' + "`t10000`t" + (ConvertTo-Base64Utf8 'Loading workspace')),
+            'ASSERT_ALIVE',
+            ('WRITE_BASE64' + "`tAw=="),
+            ('WAIT_EXIT' + "`t10000`t0")
+        )
+        [IO.File]::WriteAllLines(
+            $productScenarioPath,
+            $productScenarioLines,
+            [Text.UTF8Encoding]::new($false))
+
+        $productHarnessArguments = @(
+            '--executable', $ProductBinary,
+            '--working-directory', $productWorkingDirectory,
+            '--scenario', $productScenarioPath,
+            '--capture', $productCapturePath,
+            '--evidence', $productEvidencePath,
+            '--environment', 'clear',
+            '--environment-file', $productEnvironmentPath,
+            '--initial-columns', '110',
+            '--initial-rows', '30',
+            '--maximum-watchdog-ms', '12000'
+        )
+        foreach ($name in $productEnvironmentNames) {
+            $productHarnessArguments += @('--allow-environment', $name)
+        }
+        $productHarnessArguments += @('--argument-base64', (ConvertTo-Base64Utf8 'tui'))
+
+        $productResult = Invoke-NativeBounded `
+            -Executable $harness `
+            -Arguments $productHarnessArguments `
+            -WatchdogMs 30000 `
+            -CleanupChildExecutable $ProductBinary
+        if ($productResult.ExitCode -ne 0) {
+            throw "product ConPTY smoke failed with exit $($productResult.ExitCode): $($productResult.StandardError)$($productResult.StandardOutput)"
+        }
+        if (-not [string]::IsNullOrWhiteSpace($productResult.StandardOutput) -or
+            -not [string]::IsNullOrWhiteSpace($productResult.StandardError)) {
+            throw 'successful product ConPTY smoke produced unexpected harness output'
+        }
+
+        foreach ($artifact in @($productCapturePath, $productEvidencePath, $productMarkerPath)) {
+            if (-not (Test-Path -LiteralPath $artifact -PathType Leaf)) {
+                throw "product ConPTY smoke artifact is missing: $artifact"
+            }
+        }
+
+        $expectedMarkerBytes = [Text.Encoding]::UTF8.GetBytes(
+            '{"operation_kind":"refresh","ordinal":1,"phase":"entered"}' + "`n")
+        $actualMarkerBytes = [IO.File]::ReadAllBytes($productMarkerPath)
+        Assert-Equal `
+            ([Convert]::ToBase64String($actualMarkerBytes)) `
+            ([Convert]::ToBase64String($expectedMarkerBytes)) `
+            'product entered marker bytes'
+
+        $productControlItems = @(Get-ChildItem -LiteralPath $productControlDirectory -Force)
+        Assert-Equal $productControlItems.Count 1 'final product control item count'
+        Assert-Equal $productControlItems[0].Name 'refresh-1.entered.json' 'product control item name'
+        if ($productControlItems[0].PSIsContainer -or
+            ($productControlItems[0].Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'product control marker is not a regular non-reparse file'
+        }
+
+        $productHomeItems = @(Get-ChildItem -LiteralPath $productHome -Force -Recurse)
+        $productWorkingResidue = @(Get-ChildItem -LiteralPath $productWorkingDirectory -Force -Recurse |
+            Where-Object {
+                -not [string]::Equals($_.FullName, $productControlDirectory, [StringComparison]::OrdinalIgnoreCase) -and
+                -not [string]::Equals($_.FullName, $productMarkerPath, [StringComparison]::OrdinalIgnoreCase)
+            })
+        Assert-Equal $productHomeItems.Count 0 'product COLAY_HOME residue count'
+        Assert-Equal $productWorkingResidue.Count 0 'product working-directory mutation residue count'
+
+        $productCaptureBytes = [IO.File]::ReadAllBytes($productCapturePath)
+        $productCaptureText = [Text.Encoding]::UTF8.GetString($productCaptureBytes)
+        if (-not $productCaptureText.Contains('Loading workspace')) {
+            throw 'product ConPTY capture is missing the stable loading token'
+        }
+        $terminalState = Assert-TerminalCleanupState -CaptureBytes $productCaptureBytes
+
+        $productEvidence = Get-Content -Raw -LiteralPath $productEvidencePath | ConvertFrom-Json
+        Assert-Equal $productEvidence.schema_version 1 'product evidence schema version'
+        Assert-Equal $productEvidence.status 'success' 'product evidence status'
+        Assert-Equal $productEvidence.executable $ProductBinary 'product evidence executable'
+        Assert-Equal $productEvidence.argument_count 1 'product argument count'
+        Assert-Equal $productEvidence.environment_mode 'clear' 'product environment mode'
+        Assert-Equal $productEvidence.maximum_watchdog_ms 12000 'product maximum watchdog'
+        Assert-Equal $productEvidence.child_exit_code 0 'product child exit code'
+        Assert-Equal $productEvidence.capture_bytes $productCaptureBytes.Length 'product capture byte count'
+        Assert-Equal $productEvidence.capture_sha256 (Get-Sha256Hex $productCaptureBytes) 'product capture SHA-256'
+        Assert-Equal $productEvidence.environment_override_names.Count $productEnvironmentNames.Count 'product environment override count'
+        for ($index = 0; $index -lt $productEnvironmentNames.Count; $index++) {
+            Assert-Equal `
+                $productEvidence.environment_override_names[$index] `
+                $productEnvironmentNames[$index] `
+                "product environment override[$index]"
+        }
+
+        $productEventKinds = @('wait_path', 'wait_output_utf8', 'assert_alive', 'write_base64', 'wait_exit')
+        Assert-Equal $productEvidence.events.Count $productEventKinds.Count 'product event count'
+        for ($index = 0; $index -lt $productEventKinds.Count; $index++) {
+            Assert-Equal $productEvidence.events[$index].index $index "product event[$index] index"
+            Assert-Equal $productEvidence.events[$index].kind $productEventKinds[$index] "product event[$index] kind"
+            Assert-Equal $productEvidence.events[$index].status 'success' "product event[$index] status"
+        }
+        Assert-Equal $productEvidence.events[3].byte_count 1 'product Ctrl+C byte count'
+
+        $remainingProductProcesses = @(Get-ExactExecutableProcesses -Executable $ProductBinary)
+        Assert-Equal $remainingProductProcesses.Count 0 'remaining exact product process count'
+        Write-Output (
+            'windows-conpty product smoke passed: ' +
+            "product_sha256=$productSha256 " +
+            "capture_sha256=$($productEvidence.capture_sha256) " +
+            "events=$($productEvidence.events.Count) control_items=$($productControlItems.Count) " +
+            "home_items=$($productHomeItems.Count) work_residue=$($productWorkingResidue.Count) " +
+            "terminal=$($terminalState.EnterCount)/$($terminalState.DisableCount)/$($terminalState.LeaveCount)/$($terminalState.FinalShowCount) " +
+            "elapsed_ms=$($productResult.ElapsedMilliseconds)")
     }
 
     $newChildProcesses = @(Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($child)) -ErrorAction SilentlyContinue |
