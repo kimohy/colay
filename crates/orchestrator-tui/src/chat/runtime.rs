@@ -52,11 +52,12 @@ impl EventSource for CrosstermEvents {
     }
 }
 
-/// A synchronous adapter retained until the CLI-owned worker transport is wired.
+/// A synchronous compatibility adapter for the public [`WorkspaceDriver`] entry
+/// points and focused driver-backed tests.
 ///
-/// The runtime only depends on [`WorkspaceTransport`]. This adapter deliberately
-/// preserves the current synchronous production behavior while allowing tests to
-/// inject deterministic transports.
+/// The production CLI passes an externally owned [`WorkspaceTransport`] actor to
+/// the runtime instead. This adapter lets existing callers retain the synchronous
+/// driver API while deterministic runtime tests inject their own transports.
 struct ImmediateTransport<'a, D> {
     driver: &'a mut D,
     operation_ids: WorkspaceOperationIdAllocator,
