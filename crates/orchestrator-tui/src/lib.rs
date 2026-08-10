@@ -337,9 +337,12 @@ impl TerminalControl for CrosstermTerminalControl {
     fn restore_output_modes_for_cleanup(&mut self) -> Result<(), io::Error> {
         // A session that enabled bracketed paste already proved that its
         // terminal accepts ANSI control sequences. Emit Hide, DisablePaste,
-        // and LeaveAlternateScreen under one stdout lock and one flushed write
-        // so Windows ConPTY cannot observe a later mode write before the
-        // cleanup cursor hide.
+        // and LeaveAlternateScreen under one stdout lock and one flushed
+        // write_all call so no other application write can interleave with
+        // the cleanup batch. Windows ConPTY may canonicalize these mode
+        // transitions when it serializes its output; external QA therefore
+        // verifies the terminal state at LeaveAlternateScreen in addition to
+        // this source-level atomicity contract.
         let mut stdout = self.stdout.lock();
         write_ansi_output_mode_cleanup(&mut stdout)
     }

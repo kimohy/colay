@@ -1,7 +1,7 @@
 # TUI Nonblocking Workspace Transport Design
 
-**Date:** 2026-08-10  
-**Status:** Approved for implementation under the operator's standing instruction to continue the TUI defect campaign without additional approval prompts  
+**Date:** 2026-08-10
+**Status:** Approved for implementation under the operator's standing instruction to continue the TUI defect campaign without additional approval prompts
 **Tracker:** TUI-014
 
 ## Problem
@@ -328,7 +328,10 @@ All automated tests remain fake-only as required by repository policy.
 - Actor ingress is bounded, single-flight, FIFO, and non-retrying.
 - Composer, selection, validation, degradation, and terminal restoration contracts
   above are covered by deterministic tests.
+- Linux PTY and Windows ConPTY CI execute the actual `colay` test-fixture binary
+  through a blocked initial refresh; harness self-tests alone are not acceptance
+  evidence for the product path.
 - TUI-014 is changed from `deferred` to `verified` only after focused Windows
-  tests, repository fmt/Clippy/full-workspace gates, Linux CI, and WSL PTY/nightly
-  evidence pass.
+  source tests, repository fmt/Clippy/full-workspace gates, supported-runner PR
+  CI, merge, nightly publication, and clean-installed WSL PTY evidence pass.
 - TUI-017, TUI-019, TUI-020, and TUI-025 remain accurately deferred.

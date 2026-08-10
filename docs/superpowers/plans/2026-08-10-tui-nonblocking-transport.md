@@ -296,7 +296,12 @@ Use narrowly scoped messages. Retain useful RED/GREEN history through review.
 
 ### Task 9: Windows and WSL Source QA
 
-**Files:** modify `docs/qa/tui-error-tracker.md` and `docs/qa/tui-windows-wsl-verification-2026-08-08.md`.
+**Files:** modify `.github/workflows/ci.yml`,
+`crates/orchestrator-tui/src/lib.rs`,
+`scripts/qa/test_tui_pty_scenario_runner.py`,
+`scripts/qa/test-windows-conpty-scenario-harness.ps1`,
+`docs/qa/tui-error-tracker.md`, and
+`docs/qa/tui-windows-wsl-verification-2026-08-08.md`.
 
 - [ ] **Step 1: Run Windows focused PTY/manual scenarios**
 
@@ -306,15 +311,30 @@ Build the exact branch binary and exercise fake delayed initial projection, peri
 
 Use an isolated WSL QA root and a real PTY. Repeat the delayed fake scenarios and verify raw mode, alternate screen, bracketed paste, socket/process cleanup, and zero worktree/lease/task residue.
 
-- [ ] **Step 3: Update tracker truthfully**
+- [ ] **Step 3: Keep a real product smoke in CI**
 
-Keep TUI-014 `deferred` until both platforms and full gates pass. Then set only TUI-014 to `verified`, add exact evidence, and retain TUI-017, TUI-019, TUI-020, and TUI-025 as deferred.
+Build the `colay` binary with `test-fixtures` on Linux and Windows, then pass its
+absolute path to the platform PTY harness. Block the initial refresh with the
+deterministic transport fixture and prove that the loading screen renders, the
+process remains responsive to `Ctrl+C`, terminal modes restore, and no product
+process or state residue remains. Preserve each harness's standalone self-tests
+and keep every automated path fake-only.
 
-- [ ] **Step 4: Commit source QA evidence**
+- [ ] **Step 4: Update tracker truthfully**
+
+Keep TUI-014 `deferred` until both platforms and full gates pass. Then set only
+TUI-014 to source-qualified `fixed`, add exact evidence, and retain TUI-017,
+TUI-019, TUI-020, and TUI-025 as deferred. Move TUI-014 to `verified` only after
+all Task 10 PR, CI, merge, nightly, and clean-install steps pass.
+
+- [ ] **Step 5: Commit source QA evidence**
 
 ```powershell
+git add .github/workflows/ci.yml scripts/qa/test_tui_pty_scenario_runner.py scripts/qa/test-windows-conpty-scenario-harness.ps1
+git commit -m "test(qa): exercise TUI product transport in CI"
+git add crates/orchestrator-tui/src/lib.rs docs/superpowers/plans/2026-08-10-tui-nonblocking-transport.md docs/superpowers/specs/2026-08-10-tui-nonblocking-transport-design.md
 git add docs/qa/tui-error-tracker.md docs/qa/tui-windows-wsl-verification-2026-08-08.md
-git commit -m "docs(qa): verify nonblocking TUI transport"
+git commit -m "docs(qa): qualify nonblocking TUI transport"
 ```
 
 ### Task 10: PR, CI, Merge, Nightly, and Clean-Install WSL Verification
