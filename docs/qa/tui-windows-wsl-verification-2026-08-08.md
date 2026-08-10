@@ -78,10 +78,33 @@ exited nonzero with neither variable and with `WINDIR` alone, while
 only validated `SystemRoot` through the same explicit allowlist used by the
 scenario variables. Evidence proves the exact two self-test environment names
 and records both zero and intentional nonzero child exit codes for future
-early-exit diagnostics. Local
-standalone and actual-product ConPTY runs pass after the correction. Neither
-failed run nor the local correction is relabeled as green PR CI; the replacement
-hosted run remains required.
+early-exit diagnostics. The first local standalone and actual-product ConPTY
+reruns passed after that correction. Replacement push and pull-request runs
+`31386201302` and `31386205040` then reached the input phase but failed with
+observed child exit `66`, the exact `Console.ReadLine` Unicode mismatch branch.
+The harness writes UTF-8 Korean input while the managed child had inherited the
+hosted runner's input code page. The candidate now selects the .NET Framework
+Unicode console-input path before its first read and validates the complete
+expected `INPUT_OK=<sha256>` token, so the client no longer depends on a
+host-default code page while the ConPTY wire remains UTF-8.
+
+The subsequent local soak exposed a separate `CREATE_RELEASE_FILE` race through
+child exit `70` and an exact sharing-violation diagnostic for `release.signal`.
+The producer had atomically moved the file while retaining a writable handle,
+allowing a normal reader to lose the Windows share-access race. The candidate now
+flushes and closes that writer, anchors identity with an attribute-only handle,
+then holds a read-only handle that denies write sharing across the move, validates
+the exact length and bytes, and synchronously proves an ordinary read-only opener
+sees the same identity. Child diagnostics are reported without replacing the
+original harness exception. The protected-publication C# candidate passed 8/8
+sequential standalone runs in 148.595 seconds with zero new process or
+temporary-directory residue. After diagnostic finalization, the current
+PowerShell path passed another full self-test. The same C# candidate
+actual-product run exited 0, used product SHA-256
+`33e5cd7b2dbb283935e5c624ca362fbd48b23a4f7f8812a3c1b66489690a1a64`,
+restored terminal state as `1/1/1/1`, and left zero home/workspace residue.
+Neither the four failed hosted runs nor these local passes are relabeled as green
+PR CI; a replacement hosted Windows run remains required.
 
 An independent source review reported no blocker or high finding. TUI-014 is
 source-qualified and remains `fixed` until PR CI, merge, nightly publication,

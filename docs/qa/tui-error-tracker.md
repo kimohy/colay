@@ -373,24 +373,43 @@ Transport design:
   an exact source batch with terminal state at LeaveAlternateScreen. Windows and
   WSL each passed 7 of 7 with zero owned residue; formatting, warning-denied
   workspace Clippy, and the 904.8-second all-feature workspace test suite passed.
-  Local CI-path qualification now also passes an actual fixture-product smoke on
+  Local CI-path qualification also passes an actual fixture-product smoke on
   Windows ConPTY and Linux PTY, in addition to both harnesses' self-tests. The
-  workflow builds and injects that fixture on those two runners; the corresponding
-  GitHub PR jobs have not yet run. A default-feature production release smoke also
-  passed without creating state. PR CI, merge, nightly, and installed-package
-  qualification remain separate subsequent evidence; only after all of them pass
-  can TUI-014 move to `verified`.
+  workflow builds and injects that fixture on those two runners; hosted outcomes
+  and follow-up defects are recorded below. A default-feature production release
+  smoke also passed without creating state. PR CI, merge, nightly, and
+  installed-package qualification remain separate subsequent evidence; only after
+  all of them pass can TUI-014 move to `verified`.
 - 2026-08-10: PR #28's initial push and pull-request CI runs `31384328149`
   and `31384386309` both passed Ubuntu, including the actual-product PTY smoke,
   and macOS, but failed the Windows ConPTY step before its product smoke. The
   harness's .NET Framework self-test child exited before its first token. The
-  relevant portability boundary was a .NET Framework child launched without
+  first portability boundary was a .NET Framework child launched without
   `SystemRoot`. A four-arm local bootstrap matrix produced nonzero loader exits
   with neither variable and with `WINDIR` alone, while `SystemRoot` alone and
   both variables exited 0. The candidate correction therefore allowlists only
   validated `SystemRoot` in addition to the scenario variables, verifies the
   exact evidence names, and records the observed child exit code on this failure
   class. Both zero and intentional nonzero child exits have regression coverage.
-  Standalone and actual-product
-  Windows ConPTY runs pass locally after the correction; a new hosted Windows
-  run remains the acceptance boundary.
+  Replacement push and pull-request runs `31386201302` and `31386205040` then
+  advanced through bootstrap but failed with child exit `66`, the exact Unicode
+  input mismatch branch. The harness writes UTF-8 Korean input while the managed
+  child had inherited the runner's input code page. The candidate now selects the
+  .NET Framework Unicode console-input path before the first read and requires the
+  exact expected input SHA-256 token, avoiding host-default code pages while
+  retaining the UTF-8 ConPTY wire contract.
+- 2026-08-10: The local post-correction soak exposed another independent harness
+  defect instead of treating an intermittent pass as acceptance. The child exited
+  `70` because `CREATE_RELEASE_FILE` moved `release.signal` while its writable
+  handle was still open, so an ordinary reader could lose a Windows share-access
+  race. The candidate now flushes and closes the writer, anchors identity with an
+  attribute-only handle, then holds a read-only handle that denies write sharing
+  across the atomic move, validates the exact length and bytes, and synchronously
+  proves an ordinary read-only opener sees the same file identity. Child
+  exception diagnostics are emitted without masking the original failure. The
+  protected-publication C# candidate passed 8/8 sequential standalone runs with
+  zero new process or temporary-directory residue. After diagnostic finalization,
+  the current PowerShell path passed another full self-test. The same C# candidate
+  actual-product run exited 0, restored terminal state as `1/1/1/1`, and left zero
+  home/workspace residue. A replacement hosted Windows run remains the acceptance
+  boundary; none of the four failed hosted runs is relabeled as green.

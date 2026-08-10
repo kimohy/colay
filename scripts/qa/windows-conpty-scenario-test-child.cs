@@ -68,6 +68,7 @@ internal static class WindowsConptyScenarioTestChild
             return 64;
         }
 
+        Console.InputEncoding = Encoding.Unicode;
         Console.OutputEncoding = new UTF8Encoding(false);
         if (!string.Equals(Environment.GetEnvironmentVariable(RequiredEnvironmentName), "\ud658\uacbd", StringComparison.Ordinal))
         {

@@ -2173,43 +2173,130 @@ internal static class WindowsConptyScenarioHarness
                     pin.ParentPath,
                     ".colay-release-" + Guid.NewGuid().ToString("N") + ".tmp");
                 bool moved = false;
+                SafeFileHandle temporaryNode = null;
+                FileStream publishedReader = null;
                 try
                 {
                     using (FileStream release = new FileStream(
                         temporary,
                         FileMode.CreateNew,
-                        FileAccess.ReadWrite,
+                        FileAccess.Write,
                         FileShare.Read | FileShare.Delete))
                     {
                         release.Write(content, 0, content.Length);
                         release.Flush(true);
                         FileIdentity temporaryIdentity = Identity(release.SafeFileHandle, label + " temporary file");
-                        pin.Verify();
-                        EnsureTargetMissing(path, label);
-                        File.Move(temporary, path);
-                        moved = true;
-                        pin.Verify();
-
-                        using (SafeFileHandle destination = OpenExistingNode(path, false))
+                        temporaryNode = OpenExistingNode(temporary, false);
+                        ByHandleFileInformation temporaryInformation =
+                            GetInformation(temporaryNode, label + " temporary node");
+                        RejectReparse(temporaryInformation, label + " temporary node");
+                        if ((temporaryInformation.FileAttributes & Native.FileAttributeDirectory) != 0)
                         {
-                            ByHandleFileInformation destinationInformation = GetInformation(destination, label + " destination");
-                            RejectReparse(destinationInformation, label + " destination");
-                            if ((destinationInformation.FileAttributes & Native.FileAttributeDirectory) != 0)
+                            throw new IOException(label + " temporary node became a directory");
+                        }
+
+                        if (!temporaryIdentity.Equals(Identity(temporaryNode, label + " temporary node")))
+                        {
+                            throw new IOException(label + " temporary identity changed before atomic move");
+                        }
+
+                        RequireCanonicalContained(
+                            CanonicalPath(temporaryNode, label + " temporary node"),
+                            pin.RootCanonical,
+                            label);
+                    }
+
+                    publishedReader = new FileStream(
+                        temporary,
+                        FileMode.Open,
+                        FileAccess.Read,
+                        FileShare.Read | FileShare.Delete);
+                    FileIdentity publishedIdentity = Identity(publishedReader.SafeFileHandle, label + " published reader");
+                    if (!publishedIdentity.Equals(Identity(temporaryNode, label + " temporary node after write")))
+                    {
+                        throw new IOException(label + " temporary identity changed after closing the writer");
+                    }
+
+                    if (publishedReader.Length != content.Length)
+                    {
+                        throw new IOException(label + " published reader observed an incomplete file");
+                    }
+
+                    byte[] actualContent = new byte[content.Length];
+                    int contentOffset = 0;
+                    while (contentOffset < actualContent.Length)
+                    {
+                        int read = publishedReader.Read(
+                            actualContent,
+                            contentOffset,
+                            actualContent.Length - contentOffset);
+                        if (read == 0)
+                        {
+                            throw new EndOfStreamException(label + " published reader reached EOF before the expected content");
+                        }
+
+                        contentOffset = checked(contentOffset + read);
+                    }
+
+                    for (int index = 0; index < content.Length; index++)
+                    {
+                        if (actualContent[index] != content[index])
+                        {
+                            throw new IOException(label + " published reader observed modified content");
+                        }
+                    }
+
+                    pin.Verify();
+                    EnsureTargetMissing(path, label);
+                    File.Move(temporary, path);
+                    moved = true;
+                    pin.Verify();
+
+                    using (SafeFileHandle destination = OpenExistingNode(path, false))
+                    {
+                        ByHandleFileInformation destinationInformation = GetInformation(destination, label + " destination");
+                        RejectReparse(destinationInformation, label + " destination");
+                        if ((destinationInformation.FileAttributes & Native.FileAttributeDirectory) != 0)
+                        {
+                            throw new IOException(label + " destination became a directory");
+                        }
+
+                        if (!publishedIdentity.Equals(Identity(destination, label + " destination")))
+                        {
+                            throw new IOException(label + " destination identity changed during atomic move");
+                        }
+
+                        RequireCanonicalContained(CanonicalPath(destination, label + " destination"), pin.RootCanonical, label);
+                        using (FileStream reader = new FileStream(
+                            path,
+                            FileMode.Open,
+                            FileAccess.Read,
+                            FileShare.Read))
+                        {
+                            if (!publishedIdentity.Equals(Identity(reader.SafeFileHandle, label + " ordinary reader")))
                             {
-                                throw new IOException(label + " destination became a directory");
+                                throw new IOException(label + " ordinary reader opened a different file identity");
                             }
 
-                            if (!temporaryIdentity.Equals(Identity(destination, label + " destination")))
+                            if (reader.Length != content.Length)
                             {
-                                throw new IOException(label + " destination identity changed during atomic move");
+                                throw new IOException(label + " ordinary reader observed an incomplete file");
                             }
-
-                            RequireCanonicalContained(CanonicalPath(destination, label + " destination"), pin.RootCanonical, label);
                         }
                     }
                 }
                 finally
                 {
+                    if (publishedReader != null)
+                    {
+                        publishedReader.Dispose();
+                    }
+
+                    if (temporaryNode != null)
+                    {
+                        temporaryNode.Dispose();
+                    }
+
                     if (!moved && pin.StillMatches() && File.Exists(temporary))
                     {
                         File.Delete(temporary);

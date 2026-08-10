@@ -329,6 +329,7 @@ try {
     $inputPrefix = ([string][char]0xc785) + [char]0xb825 + ' '
     $inputSuffix = 'base64-ok "quoted" trail\'
     $inputText = $inputPrefix + $inputSuffix
+    $inputOkToken = 'INPUT_OK=' + (Get-Sha256Hex ([Text.Encoding]::UTF8.GetBytes($inputText)))
     $releaseBytes = [byte[]](0, 1, 2, 27, 91, 65, 255)
     $releaseBase64 = [Convert]::ToBase64String($releaseBytes)
 
@@ -387,7 +388,7 @@ try {
 
     $captureBytes = [IO.File]::ReadAllBytes($capturePath)
     $captureText = [Text.Encoding]::UTF8.GetString($captureBytes)
-    foreach ($token in @($readyToken, 'CLEAR_ENV_OK', 'INPUT_OK=', 'RELEASE_OK=')) {
+    foreach ($token in @($readyToken, 'CLEAR_ENV_OK', $inputOkToken, 'RELEASE_OK=')) {
         if (-not $captureText.Contains($token)) {
             throw "raw ConPTY capture is missing token: $token"
         }
@@ -1542,6 +1543,22 @@ try {
 
     Write-Output "windows-conpty-scenario-harness self-test passed: capture_sha256=$($evidence.capture_sha256)"
     $global:LASTEXITCODE = 0
+}
+catch {
+    foreach ($childDiagnostic in @(Get-ChildItem -LiteralPath $temporaryRoot -Recurse -File -Filter 'child-error.txt' -ErrorAction SilentlyContinue)) {
+        try {
+            $childDiagnosticText = [IO.File]::ReadAllText($childDiagnostic.FullName, [Text.Encoding]::UTF8)
+            Write-Warning `
+                ('ConPTY child diagnostic: ' + ($childDiagnosticText -replace "`r?`n", ': ')) `
+                -WarningAction Continue
+        }
+        catch {
+            Write-Warning `
+                ('ConPTY child diagnostic could not be read: ' + $_.Exception.GetType().FullName) `
+                -WarningAction Continue
+        }
+    }
+    throw
 }
 finally {
     [Environment]::SetEnvironmentVariable($forbiddenEnvironmentName, $previousForbiddenEnvironment)
