@@ -17,6 +17,9 @@ use ratatui::{Terminal, backend::Backend, backend::CrosstermBackend, layout::Rec
 
 const INPUT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const SNAPSHOT_REFRESH_INTERVAL: Duration = Duration::from_millis(200);
+const INITIAL_REFRESH_PENDING_REASON: &str =
+    "Initial workspace refresh is pending; controls are disabled until it completes";
+const REFRESH_PENDING_RETRY: &str = "workspace refresh is pending; retry after it completes";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkspaceExit {
@@ -205,7 +208,7 @@ where
             &mut last_refresh,
             &mut initial_refresh_complete,
             &mut safety,
-            events.now(),
+            || events.now(),
         )?;
         dirty |= start_due_periodic_refresh(
             transport,
@@ -229,6 +232,16 @@ where
             INPUT_POLL_INTERVAL.min(remaining_refresh)
         };
         let event_ready = events.poll(poll_timeout)?;
+        dirty |= drain_refresh_completion(
+            transport,
+            &mut pending,
+            &mut snapshot,
+            state,
+            &mut last_refresh,
+            &mut initial_refresh_complete,
+            &mut safety,
+            || events.now(),
+        )?;
         dirty |= start_due_periodic_refresh(
             transport,
             &mut pending,
@@ -262,11 +275,11 @@ where
                 let runtime_effect = match effect {
                     UiEffect::PersistSelection(_) if pending.is_some() => {
                         state.restore_selection(selection_checkpoint);
-                        RuntimeEffect::Continue(state.set_feedback_changed(
-                            ActionFeedback::warning(
-                                "workspace refresh is pending; retry after it completes",
-                            ),
-                        ))
+                        RuntimeEffect::Continue(
+                            state.set_feedback_changed(ActionFeedback::warning(
+                                REFRESH_PENDING_RETRY,
+                            )),
+                        )
                     }
                     UiEffect::PersistSelection(prepared) => {
                         RuntimeEffect::Continue(persist_selection(
@@ -284,9 +297,7 @@ where
                         ..
                     }) if pending.is_some() => RuntimeEffect::Exit(WorkspaceExit::Quit),
                     UiEffect::Dispatch(_) if pending.is_some() => RuntimeEffect::Continue(
-                        state.set_feedback_changed(ActionFeedback::warning(
-                            "workspace refresh is pending; retry after it completes",
-                        )),
+                        state.set_feedback_changed(ActionFeedback::warning(REFRESH_PENDING_RETRY)),
                     ),
                     effect => apply_runtime_effect(
                         effect,
@@ -341,10 +352,7 @@ fn initial_loading_snapshot() -> WorkspaceSnapshot {
         session_title: "Loading workspace".to_owned(),
         session_state: "loading".to_owned(),
         daemon: crate::chat::DaemonConnectivity::Offline,
-        read_only_reason: Some(
-            "Initial workspace refresh is pending; controls are disabled until it completes"
-                .to_owned(),
-        ),
+        read_only_reason: Some(INITIAL_REFRESH_PENDING_REASON.to_owned()),
         ..WorkspaceSnapshot::default()
     };
     debug_assert!(snapshot.validate().is_ok());
@@ -360,7 +368,7 @@ fn tui_driver_error(error: DriverError) -> TuiError {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn drain_refresh_completion<T: WorkspaceTransport>(
+fn drain_refresh_completion<T, F>(
     transport: &mut T,
     pending: &mut Option<PendingOperation>,
     snapshot: &mut WorkspaceSnapshot,
@@ -368,8 +376,12 @@ fn drain_refresh_completion<T: WorkspaceTransport>(
     last_refresh: &mut Instant,
     initial_refresh_complete: &mut bool,
     safety: &mut RuntimeSafety,
-    completion_time: Instant,
-) -> Result<bool, TuiError> {
+    completion_time: F,
+) -> Result<bool, TuiError>
+where
+    T: WorkspaceTransport,
+    F: FnOnce() -> Instant,
+{
     let Some(pending_operation) = *pending else {
         return Ok(false);
     };
@@ -379,14 +391,15 @@ fn drain_refresh_completion<T: WorkspaceTransport>(
         Err(error) if pending_operation.is_initial() => return Err(tui_driver_error(error)),
         Err(error) => {
             *pending = None;
-            *last_refresh = completion_time;
-            return Ok(degrade_for_refresh(
+            let dirty = degrade_for_refresh(
                 snapshot,
                 state,
                 safety,
                 "workspace refresh failed",
                 &error.to_string(),
-            ));
+            );
+            *last_refresh = completion_time();
+            return Ok(dirty);
         }
     };
     *pending = None;
@@ -406,13 +419,14 @@ fn drain_refresh_completion<T: WorkspaceTransport>(
             .map_err(|error| TuiError::InvalidControlInput(error.to_string()))?;
         *snapshot = presentation.snapshot;
         state.reconcile_presented_snapshot(snapshot, presentation.review_fingerprints);
+        let _ = clear_transient_refresh_feedback(state);
         *initial_refresh_complete = true;
-        *last_refresh = completion_time;
+        *last_refresh = completion_time();
         return Ok(true);
     }
 
     let dirty = apply_refresh_result(result, snapshot, state, safety);
-    *last_refresh = completion_time;
+    *last_refresh = completion_time();
     Ok(dirty)
 }
 
@@ -666,6 +680,7 @@ fn apply_refresh_result(
                 } else if let Some(degradation) = safety.refresh_degradation.take() {
                     clear_recovered_feedback(state, &degradation);
                 }
+                let _ = clear_transient_refresh_feedback(state);
                 *snapshot != previous_snapshot || *state != previous_state
             }
             Err(error) => degrade_for_refresh(
@@ -683,6 +698,19 @@ fn apply_refresh_result(
             "workspace refresh failed",
             &error.to_string(),
         ),
+    }
+}
+
+fn clear_transient_refresh_feedback(state: &mut WorkspaceState) -> bool {
+    let Some(feedback) = state.feedback().cloned() else {
+        return false;
+    };
+    if feedback == ActionFeedback::warning(REFRESH_PENDING_RETRY)
+        || feedback == ActionFeedback::info(INITIAL_REFRESH_PENDING_REASON)
+    {
+        state.clear_feedback_if(&feedback)
+    } else {
+        false
     }
 }
 
@@ -940,7 +968,7 @@ mod tests {
     struct ManualTransport {
         clock: VirtualClock,
         operation_ids: crate::chat::WorkspaceOperationIdAllocator,
-        completions: VecDeque<(Duration, WorkspaceCompletion)>,
+        completions: VecDeque<(Duration, Duration, WorkspaceCompletion)>,
         submissions: Vec<(Duration, WorkspaceOperationId, WorkspaceRequest)>,
     }
 
@@ -955,13 +983,23 @@ mod tests {
         }
 
         fn schedule_at(&mut self, deadline: Duration, completion: WorkspaceCompletion) {
+            self.schedule_at_with_clock_advance(deadline, Duration::ZERO, completion);
+        }
+
+        fn schedule_at_with_clock_advance(
+            &mut self,
+            deadline: Duration,
+            clock_advance: Duration,
+            completion: WorkspaceCompletion,
+        ) {
             assert!(
                 self.completions
                     .back()
-                    .is_none_or(|(previous_deadline, _)| *previous_deadline <= deadline),
+                    .is_none_or(|(previous_deadline, _, _)| *previous_deadline <= deadline),
                 "manual completions must be scheduled in deadline order"
             );
-            self.completions.push_back((deadline, completion));
+            self.completions
+                .push_back((deadline, clock_advance, completion));
         }
     }
 
@@ -983,12 +1021,13 @@ mod tests {
             if self
                 .completions
                 .front()
-                .is_some_and(|(deadline, _)| *deadline <= self.clock.elapsed())
+                .is_some_and(|(deadline, _, _)| *deadline <= self.clock.elapsed())
             {
-                Ok(self
-                    .completions
-                    .pop_front()
-                    .map(|(_, completion)| completion))
+                let Some((_, clock_advance, completion)) = self.completions.pop_front() else {
+                    unreachable!("ready completion disappeared")
+                };
+                self.clock.advance(clock_advance);
+                Ok(Some(completion))
             } else {
                 Ok(None)
             }
@@ -1668,6 +1707,272 @@ mod tests {
             "frames: {frames:?}"
         );
         assert_eq!(terminal.get_frame().area(), Rect::new(0, 0, 80, 20));
+        Ok(())
+    }
+
+    #[test]
+    fn initial_error_ready_with_quit_is_applied_before_the_event()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let clock = VirtualClock::new();
+        let mut transport = ManualTransport::new(clock.clone());
+        transport.schedule_at(
+            Duration::from_millis(50),
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(1),
+                result: Err(DriverError::new("initial refresh failed")),
+            },
+        );
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScheduledEvents::with_clock(
+            clock.clone(),
+            [(
+                Duration::from_millis(50),
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            )],
+        );
+
+        let error = run_loop_with_transport(
+            &mut transport,
+            &mut terminal,
+            &mut events,
+            &mut WorkspaceState::default(),
+        )
+        .expect_err("ready initial error must win over simultaneous Quit");
+
+        assert!(error.to_string().contains("initial refresh failed"));
+        assert_eq!(clock.elapsed(), Duration::from_millis(50));
+        Ok(())
+    }
+
+    #[test]
+    fn initial_success_ready_with_action_is_applied_before_the_event()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let clock = VirtualClock::new();
+        let mut transport = ManualTransport::new(clock.clone());
+        transport.schedule_at(
+            Duration::from_millis(50),
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(1),
+                result: Ok(Box::new(valid_snapshot())),
+            },
+        );
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScheduledEvents::with_clock(
+            clock.clone(),
+            [
+                (
+                    Duration::from_millis(50),
+                    key(KeyCode::Enter, KeyModifiers::NONE),
+                ),
+                (
+                    Duration::from_millis(25),
+                    key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                ),
+                (
+                    Duration::ZERO,
+                    key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                ),
+            ],
+        );
+        let mut state = WorkspaceState::default();
+        state.set_composer("/admin");
+
+        assert_eq!(
+            run_loop_with_transport(&mut transport, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Administration {
+                task_id: None,
+                intent: AdministrationIntent::Dashboard,
+            }
+        );
+        assert_eq!(clock.elapsed(), Duration::from_millis(50));
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_cadence_starts_after_completion_processing_clock_advance()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let clock = VirtualClock::new();
+        let mut transport = ManualTransport::new(clock.clone());
+        transport.schedule_at(
+            Duration::ZERO,
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(1),
+                result: Ok(Box::new(valid_snapshot())),
+            },
+        );
+        transport.schedule_at_with_clock_advance(
+            Duration::from_millis(250),
+            Duration::from_millis(100),
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(2),
+                result: Ok(Box::new(valid_snapshot())),
+            },
+        );
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScheduledEvents::with_clock(
+            clock,
+            [(
+                Duration::from_millis(551),
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            )],
+        );
+
+        assert_eq!(
+            run_loop_with_transport(
+                &mut transport,
+                &mut terminal,
+                &mut events,
+                &mut WorkspaceState::default(),
+            )?,
+            WorkspaceExit::Quit
+        );
+        assert_eq!(
+            transport
+                .submissions
+                .iter()
+                .map(|(at, _, _)| *at)
+                .collect::<Vec<_>>(),
+            [
+                Duration::ZERO,
+                Duration::from_millis(200),
+                Duration::from_millis(550),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn identical_periodic_success_clears_pending_feedback_and_redraws()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let clock = VirtualClock::new();
+        let snapshot = valid_snapshot();
+        let mut transport = ManualTransport::new(clock.clone());
+        transport.schedule_at(
+            Duration::ZERO,
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(1),
+                result: Ok(Box::new(snapshot.clone())),
+            },
+        );
+        transport.schedule_at(
+            Duration::from_millis(250),
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(2),
+                result: Ok(Box::new(snapshot)),
+            },
+        );
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let mut terminal = Terminal::with_options(
+            RecordingBackend::new(110, 30, clock.clone(), Arc::clone(&frames)),
+            TerminalOptions {
+                viewport: Viewport::Fixed(Rect::new(0, 0, 110, 30)),
+            },
+        )?;
+        let mut events = ScheduledEvents::with_clock(
+            clock,
+            [
+                (
+                    Duration::from_millis(225),
+                    key(KeyCode::Enter, KeyModifiers::NONE),
+                ),
+                (Duration::ZERO, key(KeyCode::Tab, KeyModifiers::NONE)),
+                (Duration::from_millis(25), Event::FocusGained),
+                (
+                    Duration::from_millis(25),
+                    key(KeyCode::Char('q'), KeyModifiers::NONE),
+                ),
+            ],
+        );
+        let mut state = WorkspaceState::default();
+        state.set_composer("/admin");
+
+        assert_eq!(
+            run_loop_with_transport(&mut transport, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+        assert_eq!(state.feedback(), None);
+        let frames = frames
+            .lock()
+            .map_err(|_| io::Error::other("frame log was poisoned"))?;
+        assert!(
+            frames
+                .iter()
+                .any(|(at, _)| *at == Duration::from_millis(250)),
+            "frames: {frames:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn initial_success_clears_loading_feedback() -> Result<(), Box<dyn std::error::Error>> {
+        let clock = VirtualClock::new();
+        let mut transport = ManualTransport::new(clock.clone());
+        transport.schedule_at(
+            Duration::from_millis(50),
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(1),
+                result: Ok(Box::new(valid_snapshot())),
+            },
+        );
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScheduledEvents::with_clock(
+            clock,
+            [
+                (
+                    Duration::from_millis(25),
+                    key(KeyCode::Enter, KeyModifiers::NONE),
+                ),
+                (Duration::ZERO, key(KeyCode::Tab, KeyModifiers::NONE)),
+                (Duration::from_millis(25), Event::FocusGained),
+                (
+                    Duration::from_millis(25),
+                    key(KeyCode::Char('q'), KeyModifiers::NONE),
+                ),
+            ],
+        );
+        let mut state = WorkspaceState::default();
+        state.set_composer("blocked while loading");
+
+        assert_eq!(
+            run_loop_with_transport(&mut transport, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+        assert_eq!(state.feedback(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn successful_refresh_preserves_unrelated_feedback() -> Result<(), Box<dyn std::error::Error>> {
+        let clock = VirtualClock::new();
+        let mut transport = ManualTransport::new(clock.clone());
+        transport.schedule_at(
+            Duration::from_millis(50),
+            WorkspaceCompletion::Refresh {
+                operation_id: WorkspaceOperationId::new(1),
+                result: Ok(Box::new(valid_snapshot())),
+            },
+        );
+        let mut terminal = Terminal::new(TestBackend::new(110, 30))?;
+        let mut events = ScheduledEvents::with_clock(
+            clock,
+            [
+                (Duration::from_millis(50), Event::FocusGained),
+                (
+                    Duration::from_millis(25),
+                    key(KeyCode::Char('q'), KeyModifiers::NONE),
+                ),
+            ],
+        );
+        let unrelated = ActionFeedback::warning("keep unrelated feedback");
+        let mut state = WorkspaceState::default();
+        state.set_focus(FocusPane::Tasks);
+        state.set_feedback(unrelated.clone());
+
+        assert_eq!(
+            run_loop_with_transport(&mut transport, &mut terminal, &mut events, &mut state)?,
+            WorkspaceExit::Quit
+        );
+        assert_eq!(state.feedback(), Some(&unrelated));
         Ok(())
     }
 
