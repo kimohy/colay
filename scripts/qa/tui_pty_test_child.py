@@ -26,6 +26,34 @@ ENTER_TERMINAL = b"\x1b[?1049h\x1b[?2004h\x1b[?25l\x1b[2J\x1b[H"
 RESTORE_TERMINAL = b"\x1b[?2004l\x1b[?1049l\x1b[?25h"
 
 
+def termios_mask(names: tuple[str, ...]) -> int:
+    mask = 0
+    for name in names:
+        mask |= int(getattr(termios, name, 0))
+    return mask
+
+
+def make_raw(attributes: list[object]) -> None:
+    attributes[0] &= ~termios_mask(
+        (
+            "IGNBRK",
+            "BRKINT",
+            "PARMRK",
+            "ISTRIP",
+            "INLCR",
+            "IGNCR",
+            "ICRNL",
+            "IXON",
+        )
+    )
+    attributes[1] &= ~termios.OPOST
+    attributes[2] &= ~(termios.CSIZE | termios.PARENB)
+    attributes[2] |= termios.CS8
+    attributes[3] &= ~termios_mask(("ECHO", "ECHONL", "ICANON", "ISIG", "IEXTEN"))
+    attributes[6][termios.VMIN] = 1
+    attributes[6][termios.VTIME] = 0
+
+
 def emit(row: int, text: str) -> None:
     os.write(sys.stdout.fileno(), f"\x1b[{row};1H\x1b[2K{text}".encode())
 
@@ -58,10 +86,13 @@ def run_special_mode(mode: str, descriptor: int) -> int | None:
     if mode not in {
         "bad-transitions",
         "changed-not-raw",
+        "partial-raw",
+        "partial-then-raw",
         "no-paste-mode",
         "duplex",
         "hang",
         "hang-ignore-term",
+        "leader-exits-descendant",
         "swap-parent",
         "swap-root",
     }:
@@ -70,9 +101,11 @@ def run_special_mode(mode: str, descriptor: int) -> int | None:
     tty = termios.tcgetattr(descriptor)
     if mode == "changed-not-raw":
         tty[0] ^= termios.IXON
-    else:
+    elif mode in {"partial-raw", "partial-then-raw"}:
         tty[3] &= ~(termios.ECHO | termios.ICANON | termios.ISIG | termios.IEXTEN)
         tty[0] &= ~(termios.IXON | termios.ICRNL)
+    else:
+        make_raw(tty)
     termios.tcsetattr(descriptor, termios.TCSANOW, tty)
     try:
         if mode == "bad-transitions":
@@ -85,10 +118,48 @@ def run_special_mode(mode: str, descriptor: int) -> int | None:
             )
             time.sleep(0.1)
             return 0
-        if mode == "changed-not-raw":
+        if mode in {"changed-not-raw", "partial-raw"}:
             os.write(sys.stdout.fileno(), ENTER_TERMINAL + b"READY")
             time.sleep(0.15)
             os.write(sys.stdout.fileno(), RESTORE_TERMINAL)
+            return 0
+        if mode == "partial-then-raw":
+            os.write(sys.stdout.fileno(), ENTER_TERMINAL + b"PARTIAL")
+            time.sleep(0.15)
+            fully_raw = termios.tcgetattr(descriptor)
+            make_raw(fully_raw)
+            termios.tcsetattr(descriptor, termios.TCSANOW, fully_raw)
+            os.write(sys.stdout.fileno(), b"\x1b[2;1HFULL_RAW")
+            time.sleep(0.15)
+            os.write(sys.stdout.fileno(), RESTORE_TERMINAL)
+            return 0
+        if mode == "leader-exits-descendant":
+            ready_reader, ready_writer = os.pipe()
+            descendant = os.fork()
+            if descendant == 0:
+                os.close(ready_reader)
+                signal.signal(signal.SIGHUP, signal.SIG_IGN)
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                signal.signal(signal.SIGINT, signal.SIG_IGN)
+                os.write(ready_writer, b"1")
+                os.close(ready_writer)
+                while True:
+                    signal.pause()
+            os.close(ready_writer)
+            try:
+                if os.read(ready_reader, 1) != b"1":
+                    return 99
+            finally:
+                os.close(ready_reader)
+            observation = {
+                "descendant_pid": descendant,
+                "leader_pid": os.getpid(),
+                "process_group": os.getpgrp(),
+            }
+            Path(os.environ["QA_OBSERVATION_PATH"]).write_text(
+                json.dumps(observation), encoding="utf-8"
+            )
+            os.write(sys.stdout.fileno(), ENTER_TERMINAL + b"READY")
             return 0
         if mode in {"swap-parent", "swap-root"}:
             os.write(sys.stdout.fileno(), ENTER_TERMINAL + b"READY")
@@ -122,6 +193,7 @@ def run_special_mode(mode: str, descriptor: int) -> int | None:
         if mode in {"hang", "hang-ignore-term"}:
             if mode == "hang-ignore-term":
                 signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                signal.signal(signal.SIGHUP, signal.SIG_IGN)
             write_process_observation(descriptor)
             os.write(sys.stdout.fileno(), ENTER_TERMINAL + b"READY")
             while True:
@@ -160,6 +232,7 @@ def run_special_mode(mode: str, descriptor: int) -> int | None:
             "duplex",
             "hang",
             "hang-ignore-term",
+            "leader-exits-descendant",
             "swap-parent",
             "swap-root",
         }:
@@ -190,10 +263,7 @@ def main() -> int:
     signal.signal(signal.SIGWINCH, observe_sigwinch)
     try:
         tty = termios.tcgetattr(descriptor)
-        tty[3] &= ~(termios.ECHO | termios.ICANON | termios.ISIG | termios.IEXTEN)
-        tty[0] &= ~(termios.IXON | termios.ICRNL)
-        tty[6][termios.VMIN] = 0
-        tty[6][termios.VTIME] = 0
+        make_raw(tty)
         termios.tcsetattr(descriptor, termios.TCSANOW, tty)
         os.write(sys.stdout.fileno(), ENTER_TERMINAL)
         emit(1, "READY")

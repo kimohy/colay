@@ -4,6 +4,10 @@
 The child receives only the environment explicitly present in the scenario.
 Commands are always passed as an executable plus a separated argument vector;
 this module never invokes a shell.
+
+``overall_timeout_ms`` starts immediately before the scenario file is opened.
+The deadline covers scenario loading and action execution; fail-closed process
+cleanup and evidence publication have their own fixed, bounded work budgets.
 """
 
 from __future__ import annotations
@@ -46,7 +50,13 @@ MAX_ACTIONS = 256
 MAX_TIMEOUT_MS = 600_000
 MAX_OUTPUT_BYTES = 64 * 1024 * 1024
 MAX_OVERALL_TIMEOUT_MS = 600_000
+SCENARIO_READ_CHUNK_BYTES = 64 * 1024
+MAX_TERMINAL_TRANSITION_RECORDS = 4_096
+MAX_RAW_CHUNK_RECORDS_BEFORE_COALESCING = 3_840
+MAX_RAW_CHUNK_EVIDENCE_RECORDS = MAX_RAW_CHUNK_RECORDS_BEFORE_COALESCING + MAX_ACTIONS
 NANOSECONDS_PER_SECOND = 1_000_000_000
+PR_SET_CHILD_SUBREAPER = 36
+PR_GET_CHILD_SUBREAPER = 37
 
 
 class ScenarioError(RuntimeError):
@@ -96,8 +106,8 @@ def sha256_bytes(payload: bytes) -> str:
 class ScenarioClock:
     """Single monotonic origin and overall deadline for one scenario."""
 
-    def __init__(self, overall_timeout_ms: int) -> None:
-        self.started_ns = time.monotonic_ns()
+    def __init__(self, overall_timeout_ms: int, *, started_ns: int | None = None) -> None:
+        self.started_ns = time.monotonic_ns() if started_ns is None else started_ns
         self.overall_deadline_ns = self.started_ns + overall_timeout_ms * 1_000_000
 
     @staticmethod
@@ -327,15 +337,49 @@ def validate_action(
     return action
 
 
-def load_scenario(path: Path) -> tuple[dict[str, Any], str]:
+def read_scenario_payload(path: Path) -> bytes:
     if not path.is_absolute():
         raise ScenarioError("--scenario must be an absolute path")
+    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
     try:
-        payload = path.read_bytes()
+        descriptor = os.open(path, flags)
     except OSError as error:
-        raise ScenarioError(f"cannot read scenario: {error}") from error
-    if len(payload) > MAX_SCENARIO_BYTES:
-        raise ScenarioError("scenario exceeds the 1 MiB limit")
+        raise ScenarioError(f"cannot open scenario: {error}") from error
+    try:
+        try:
+            status = os.fstat(descriptor)
+        except OSError as error:
+            raise ScenarioError(f"cannot inspect scenario: {error}") from error
+        if not stat.S_ISREG(status.st_mode):
+            raise ScenarioError("scenario must be a regular file")
+        if status.st_size > MAX_SCENARIO_BYTES:
+            raise ScenarioError("scenario exceeds the 1 MiB limit")
+        payload = bytearray()
+        while len(payload) <= MAX_SCENARIO_BYTES:
+            request = min(
+                SCENARIO_READ_CHUNK_BYTES,
+                MAX_SCENARIO_BYTES + 1 - len(payload),
+            )
+            try:
+                chunk = os.read(descriptor, request)
+            except InterruptedError:
+                continue
+            except OSError as error:
+                raise ScenarioError(f"cannot read scenario: {error}") from error
+            if not chunk:
+                break
+            payload.extend(chunk)
+        if len(payload) > MAX_SCENARIO_BYTES:
+            raise ScenarioError("scenario exceeds the 1 MiB limit")
+        return bytes(payload)
+    finally:
+        os.close(descriptor)
+
+
+def load_scenario(path: Path) -> tuple[dict[str, Any], str]:
+    payload = read_scenario_payload(path)
     try:
         text = payload.decode("utf-8")
         raw = json.loads(
@@ -343,9 +387,11 @@ def load_scenario(path: Path) -> tuple[dict[str, Any], str]:
             object_pairs_hook=strict_json_object,
             parse_constant=reject_json_constant,
         )
+        reject_lone_surrogates(raw)
+    except RecursionError as error:
+        raise ScenarioError("scenario JSON nesting is too deep") from error
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise ScenarioError(f"scenario is not valid UTF-8 JSON: {error}") from error
-    reject_lone_surrogates(raw)
     scenario = require_object(
         raw,
         allowed={
@@ -611,14 +657,18 @@ class TerminalScreen:
         self.alternate_screen = False
 
     def _scroll_up(self, count: int = 1) -> None:
-        for _ in range(max(1, count)):
-            del self.grid[self.scroll_top]
-            self.grid.insert(self.scroll_bottom, [" " for _ in range(self.columns)])
+        height = self.scroll_bottom - self.scroll_top + 1
+        bounded = min(max(1, count), height)
+        region = self.grid[self.scroll_top : self.scroll_bottom + 1]
+        blanks = [[" " for _ in range(self.columns)] for _ in range(bounded)]
+        self.grid[self.scroll_top : self.scroll_bottom + 1] = region[bounded:] + blanks
 
     def _scroll_down(self, count: int = 1) -> None:
-        for _ in range(max(1, count)):
-            del self.grid[self.scroll_bottom]
-            self.grid.insert(self.scroll_top, [" " for _ in range(self.columns)])
+        height = self.scroll_bottom - self.scroll_top + 1
+        bounded = min(max(1, count), height)
+        region = self.grid[self.scroll_top : self.scroll_bottom + 1]
+        blanks = [[" " for _ in range(self.columns)] for _ in range(bounded)]
+        self.grid[self.scroll_top : self.scroll_bottom + 1] = blanks + region[: height - bounded]
 
     def _line_feed(self) -> None:
         if self.row == self.scroll_bottom:
@@ -663,6 +713,10 @@ class TerminalScreen:
                 values.append(0)
         return values
 
+    @staticmethod
+    def _bounded_repeat(value: int, maximum: int) -> int:
+        return min(max(1, value), max(1, maximum))
+
     def _csi(self, raw: str, final: str) -> None:
         private = raw.startswith("?")
         values = self._parameters(raw)
@@ -673,18 +727,27 @@ class TerminalScreen:
             self.row = min(self.rows - 1, max(0, row - 1))
             self.column = min(self.columns - 1, max(0, column - 1))
         elif final == "A":
-            self.row = max(0, self.row - first)
+            self.row = max(0, self.row - self._bounded_repeat(first, self.rows))
         elif final == "B":
-            self.row = min(self.rows - 1, self.row + first)
+            self.row = min(
+                self.rows - 1, self.row + self._bounded_repeat(first, self.rows)
+            )
         elif final == "C":
-            self.column = min(self.columns - 1, self.column + first)
+            self.column = min(
+                self.columns - 1,
+                self.column + self._bounded_repeat(first, self.columns),
+            )
         elif final == "D":
-            self.column = max(0, self.column - first)
+            self.column = max(
+                0, self.column - self._bounded_repeat(first, self.columns)
+            )
         elif final == "E":
-            self.row = min(self.rows - 1, self.row + first)
+            self.row = min(
+                self.rows - 1, self.row + self._bounded_repeat(first, self.rows)
+            )
             self.column = 0
         elif final == "F":
-            self.row = max(0, self.row - first)
+            self.row = max(0, self.row - self._bounded_repeat(first, self.rows))
             self.column = 0
         elif final in ("G", "`"):
             self.column = min(self.columns - 1, max(0, first - 1))
@@ -716,13 +779,13 @@ class TerminalScreen:
             for column in range(start, end):
                 self.grid[self.row][column] = " "
         elif final == "P":
-            count = min(first, self.columns - self.column)
+            count = self._bounded_repeat(first, self.columns - self.column)
             line = self.grid[self.row]
             self.grid[self.row] = (
                 line[: self.column] + line[self.column + count :] + [" " for _ in range(count)]
             )[: self.columns]
         elif final == "@":
-            count = min(first, self.columns - self.column)
+            count = self._bounded_repeat(first, self.columns - self.column)
             line = self.grid[self.row]
             self.grid[self.row] = (
                 line[: self.column]
@@ -730,18 +793,27 @@ class TerminalScreen:
                 + line[self.column : self.columns - count]
             )[: self.columns]
         elif final == "X":
-            for column in range(self.column, min(self.columns, self.column + first)):
+            count = self._bounded_repeat(first, self.columns - self.column)
+            for column in range(self.column, self.column + count):
                 self.grid[self.row][column] = " "
         elif final == "L":
-            for _ in range(first):
-                if self.scroll_top <= self.row <= self.scroll_bottom:
-                    self.grid.insert(self.row, [" " for _ in range(self.columns)])
-                    del self.grid[self.scroll_bottom + 1]
+            if self.scroll_top <= self.row <= self.scroll_bottom:
+                height = self.scroll_bottom - self.row + 1
+                bounded = self._bounded_repeat(first, height)
+                region = self.grid[self.row : self.scroll_bottom + 1]
+                blanks = [[" " for _ in range(self.columns)] for _ in range(bounded)]
+                self.grid[self.row : self.scroll_bottom + 1] = (
+                    blanks + region[: height - bounded]
+                )
         elif final == "M":
-            for _ in range(first):
-                if self.scroll_top <= self.row <= self.scroll_bottom:
-                    del self.grid[self.row]
-                    self.grid.insert(self.scroll_bottom, [" " for _ in range(self.columns)])
+            if self.scroll_top <= self.row <= self.scroll_bottom:
+                height = self.scroll_bottom - self.row + 1
+                bounded = self._bounded_repeat(first, height)
+                region = self.grid[self.row : self.scroll_bottom + 1]
+                blanks = [[" " for _ in range(self.columns)] for _ in range(bounded)]
+                self.grid[self.row : self.scroll_bottom + 1] = (
+                    region[bounded:] + blanks
+                )
         elif final == "S":
             self._scroll_up(first)
         elif final == "T":
@@ -831,8 +903,11 @@ class TerminalScreen:
                     self._csi(self.sequence.decode("ascii", "ignore"), chr(byte))
                     self.sequence.clear()
                     self.state = "normal"
-                else:
+                elif len(self.sequence) < 128:
                     self.sequence.append(byte)
+                else:
+                    self.sequence.clear()
+                    self.state = "normal"
             elif self.state == "osc":
                 if byte == 0x07:
                     self.state = "normal"
@@ -863,6 +938,76 @@ def serial_termios(value: list[Any] | None) -> list[Any] | None:
     return result
 
 
+def control_character_value(value: Any) -> int:
+    if isinstance(value, bytes):
+        return value[0] if value else 0
+    return int(value)
+
+
+def raw_termios_flags(value: list[Any] | None) -> dict[str, Any]:
+    if value is None:
+        return {
+            "iflag": {},
+            "oflag": {},
+            "cflag": {},
+            "lflag": {},
+            "control_chars": {},
+            "icanon": None,
+            "echo": None,
+        }
+    input_flags, output_flags, control_flags, local_flags = value[:4]
+    control_characters = value[6]
+    input_names = (
+        "IGNBRK",
+        "BRKINT",
+        "PARMRK",
+        "ISTRIP",
+        "INLCR",
+        "IGNCR",
+        "ICRNL",
+        "IXON",
+    )
+    local_names = ("ECHO", "ECHONL", "ICANON", "ISIG", "IEXTEN")
+    input_state = {
+        name.lower(): bool(input_flags & int(getattr(termios, name, 0)))
+        for name in input_names
+    }
+    local_state = {
+        name.lower(): bool(local_flags & int(getattr(termios, name, 0)))
+        for name in local_names
+    }
+    character_size = control_flags & int(termios.CSIZE)
+    return {
+        "iflag": input_state,
+        "oflag": {"opost": bool(output_flags & termios.OPOST)},
+        "cflag": {
+            "character_size": character_size,
+            "cs8": character_size == int(termios.CS8),
+            "parenb": bool(control_flags & termios.PARENB),
+        },
+        "lflag": local_state,
+        "control_chars": {
+            "vmin": control_character_value(control_characters[termios.VMIN]),
+            "vtime": control_character_value(control_characters[termios.VTIME]),
+        },
+        # Kept flat for consumers of the first evidence draft.
+        "icanon": local_state["icanon"],
+        "echo": local_state["echo"],
+    }
+
+
+def is_cfmakeraw_equivalent(flags: dict[str, Any]) -> bool:
+    return bool(
+        flags["iflag"]
+        and not any(flags["iflag"].values())
+        and not flags["oflag"]["opost"]
+        and flags["cflag"]["cs8"]
+        and not flags["cflag"]["parenb"]
+        and not any(flags["lflag"].values())
+        and flags["control_chars"] == {"vmin": 1, "vtime": 0}
+    )
+
+
 class TerminalModeTracker:
     """Incrementally records every terminal mode transition relevant to cleanup."""
 
@@ -871,6 +1016,8 @@ class TerminalModeTracker:
         self.bracketed_paste = False
         self.cursor_visible = True
         self.transitions: list[dict[str, Any]] = []
+        self.transitions_total = 0
+        self._transition_summary: dict[tuple[str, str], dict[str, Any]] = {}
         self.state = "normal"
         self.sequence = bytearray()
         self.sequence_start = 0
@@ -893,15 +1040,62 @@ class TerminalModeTracker:
             self.cursor_visible = enabled
         else:
             return
-        self.transitions.append(
-            {
-                "sequence": len(self.transitions) + 1,
-                "feature": feature,
-                "state": state,
+        self.transitions_total += 1
+        sequence = self.transitions_total
+        key = (feature, state)
+        summary = self._transition_summary.get(key)
+        if summary is None:
+            first = {
+                "sequence": sequence,
                 "raw_start": self.sequence_start,
                 "raw_end": end,
             }
-        )
+            summary = {
+                "feature": feature,
+                "state": state,
+                "count": 1,
+                "first": first,
+                "last": dict(first),
+            }
+            self._transition_summary[key] = summary
+        else:
+            summary["count"] += 1
+            summary["last"]["sequence"] = sequence
+            summary["last"]["raw_start"] = self.sequence_start
+            summary["last"]["raw_end"] = end
+        if len(self.transitions) < MAX_TERMINAL_TRANSITION_RECORDS:
+            self.transitions.append(
+                {
+                    "sequence": sequence,
+                    "feature": feature,
+                    "state": state,
+                    "raw_start": self.sequence_start,
+                    "raw_end": end,
+                }
+            )
+
+    def transition_summaries(self) -> list[dict[str, Any]]:
+        summaries: list[dict[str, Any]] = []
+        for feature in ("alternate_screen", "bracketed_paste", "cursor"):
+            for state in (
+                ("entered", "left")
+                if feature == "alternate_screen"
+                else ("enabled", "disabled")
+                if feature == "bracketed_paste"
+                else ("hidden", "shown")
+            ):
+                summary = self._transition_summary.get((feature, state))
+                if summary is not None:
+                    summaries.append(
+                        {
+                            "feature": feature,
+                            "state": state,
+                            "count": summary["count"],
+                            "first": dict(summary["first"]),
+                            "last": dict(summary["last"]),
+                        }
+                    )
+        return summaries
 
     def _finish_csi(self, final: int, end: int) -> None:
         if final not in (ord("h"), ord("l")) or not self.sequence.startswith(b"?"):
@@ -952,19 +1146,30 @@ class PtySession:
         self.last_screen_match_revision = 0
         self.raw = bytearray()
         self.chunks: list[dict[str, Any]] = []
+        self._chunk_hashers: list[Any] = []
+        self.chunk_capture_count = 0
+        self.chunk_records_coalesced = 0
+        self._force_new_chunk = True
         self.max_output_bytes = scenario["max_output_bytes"]
         self.output_limit_exceeded = False
         self.master = -1
         self.slave = -1
         self.process: subprocess.Popen[bytes] | None = None
+        self.process_group_id: int | None = None
         self.closed = False
         self.cleanup = {
             "term_sent": False,
             "kill_sent": False,
+            "root_fallback_term_sent": False,
+            "root_fallback_kill_sent": False,
+            "group_probe_attempts": 0,
+            "group_gone": False,
+            "adopted_descendants_reaped": 0,
             "reaped": False,
             "fds_closed": False,
         }
         self.cleanup_complete = False
+        self._subreaper_original: bool | None = None
         self.termios_before: list[Any] | None = None
         self.termios_raw: list[Any] | None = None
         self.termios_after: list[Any] | None = None
@@ -981,6 +1186,7 @@ class PtySession:
             fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
         try:
+            self._enable_subreaper()
             self.master, self.slave = pty.openpty()
             self._set_window(columns, rows, signal_child=False)
             self.termios_before = termios.tcgetattr(self.slave)
@@ -995,55 +1201,227 @@ class PtySession:
                 close_fds=True,
                 preexec_fn=child_setup,
             )
+            self.process_group_id = self.process.pid
             os.set_blocking(self.master, False)
-        except BaseException:
-            self._rollback_init()
+        except BaseException as initialization_error:
+            try:
+                self._rollback_init()
+            except BaseException as cleanup_error:
+                raise ScenarioError(
+                    f"PTY initialization cleanup failed: {cleanup_error}"
+                ) from initialization_error
             raise
 
+    def _enable_subreaper(self) -> None:
+        libc = ctypes.CDLL(None, use_errno=True)
+        current = ctypes.c_int(0)
+        if libc.prctl(PR_GET_CHILD_SUBREAPER, ctypes.byref(current), 0, 0, 0) != 0:
+            error_number = ctypes.get_errno()
+            raise OSError(error_number, os.strerror(error_number))
+        self._subreaper_original = bool(current.value)
+        if not self._subreaper_original and libc.prctl(
+            PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0
+        ) != 0:
+            error_number = ctypes.get_errno()
+            raise OSError(error_number, os.strerror(error_number))
+
+    def _restore_subreaper(self) -> None:
+        if self._subreaper_original is None:
+            return
+        original = self._subreaper_original
+        self._subreaper_original = None
+        if original:
+            return
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(PR_SET_CHILD_SUBREAPER, 0, 0, 0, 0) != 0:
+            error_number = ctypes.get_errno()
+            raise OSError(error_number, os.strerror(error_number))
+
     def _rollback_init(self) -> None:
-        if self.process is not None and self.process.poll() is None:
-            try:
-                os.killpg(self.process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            try:
-                self.process.wait(timeout=1)
-            except subprocess.TimeoutExpired:
-                pass
+        failure: BaseException | None = None
+        try:
+            self._terminate_owned_processes()
+        except BaseException as error:
+            failure = error
         for descriptor in (self.master, self.slave):
             if descriptor >= 0:
                 try:
                     os.close(descriptor)
-                except OSError:
-                    pass
+                except OSError as error:
+                    if failure is None:
+                        failure = error
         self.closed = True
         self.cleanup["fds_closed"] = True
+        try:
+            self._restore_subreaper()
+        except BaseException as error:
+            if failure is None:
+                failure = error
+        if failure is not None:
+            raise failure
+
+    def _group_exists(self) -> bool:
+        if self.process_group_id is None:
+            return False
+        self.cleanup["group_probe_attempts"] += 1
+        try:
+            os.killpg(self.process_group_id, 0)
+        except ProcessLookupError:
+            return False
+        return True
+
+    def _signal_group(self, signum: int, evidence_key: str) -> bool:
+        if self.process_group_id is None:
+            return False
+        try:
+            os.killpg(self.process_group_id, signum)
+        except ProcessLookupError:
+            return False
+        self.cleanup[evidence_key] = True
+        return True
+
+    def _signal_root(self, signum: int, evidence_key: str) -> bool:
+        if self.process is None or self.process.poll() is not None:
+            return False
+        try:
+            os.kill(self.process.pid, signum)
+        except ProcessLookupError:
+            self.process.poll()
+            return False
+        self.cleanup[evidence_key] = True
+        return True
+
+    def _reap_adopted_group_children(self) -> None:
+        if (
+            self.process_group_id is None
+            or self.process is None
+            or self.process.returncode is None
+        ):
+            return
+        while True:
+            try:
+                reaped, _ = os.waitpid(-self.process_group_id, os.WNOHANG)
+            except ChildProcessError:
+                return
+            if reaped <= 0:
+                return
+            self.cleanup["adopted_descendants_reaped"] += 1
+
+    def _owned_processes_quiescent(self, deadline_ns: int) -> bool:
+        assert self.process is not None
+        while True:
+            root_running = self.process.poll() is None
+            if not root_running:
+                self._reap_adopted_group_children()
+            group_running = self._group_exists()
+            if not root_running and not group_running:
+                return True
+            if time.monotonic_ns() >= deadline_ns:
+                return False
+            time.sleep(0.01)
+
+    def _terminate_owned_processes(self) -> None:
+        if self.process is None:
+            self.cleanup["group_gone"] = True
+            self.cleanup["reaped"] = True
+            return
+
+        self.process.poll()
+        group_term_sent = self._signal_group(signal.SIGTERM, "term_sent")
+        if not group_term_sent:
+            self._signal_root(signal.SIGTERM, "root_fallback_term_sent")
+        grace_deadline = time.monotonic_ns() + 500_000_000
+        quiescent = self._owned_processes_quiescent(grace_deadline)
+
+        if not quiescent:
+            group_kill_sent = self._signal_group(signal.SIGKILL, "kill_sent")
+            if not group_kill_sent:
+                self._signal_root(signal.SIGKILL, "root_fallback_kill_sent")
+            kill_deadline = time.monotonic_ns() + 1_000_000_000
+            quiescent = self._owned_processes_quiescent(kill_deadline)
+
+        if self.process.poll() is None:
+            self._signal_root(signal.SIGKILL, "root_fallback_kill_sent")
+            try:
+                self.process.wait(timeout=0.5)
+            except subprocess.TimeoutExpired as error:
+                raise ScenarioError("failed to reap PTY root after SIGKILL") from error
+        else:
+            self.process.wait(timeout=0)
+
+        self._reap_adopted_group_children()
+        if not quiescent:
+            if self._group_exists():
+                self._signal_group(signal.SIGKILL, "kill_sent")
+                final_deadline = time.monotonic_ns() + 500_000_000
+                quiescent = self._owned_processes_quiescent(final_deadline)
+            else:
+                quiescent = True
+        self.cleanup["group_gone"] = bool(quiescent and not self._group_exists())
+        self.cleanup["reaped"] = self.process.returncode is not None
+        if not self.cleanup["reaped"]:
+            raise ScenarioError("failed to reap PTY root process")
+        if not self.cleanup["group_gone"]:
+            raise ScenarioError("failed to terminate owned PTY process group")
 
     def offset_ns(self) -> int:
         return self.clock.offset_ns()
+
+    def begin_action_partition(self) -> None:
+        self._force_new_chunk = True
 
     def _observe_termios(self) -> None:
         try:
             current = termios.tcgetattr(self.slave)
         except termios.error:
             return
-        if current != self.termios_before and self.termios_raw is None:
+        if current != self.termios_before and (
+            self.termios_raw is None
+            or not is_cfmakeraw_equivalent(raw_termios_flags(self.termios_raw))
+        ):
             self.termios_raw = current
 
     def _record_chunk(self, payload: bytes) -> None:
         start = len(self.raw)
         self.raw.extend(payload)
         end = len(self.raw)
-        self.chunks.append(
-            {
-                "sequence": len(self.chunks) + 1,
-                "captured_at_utc": utc_now(),
-                "offset_ns": self.offset_ns(),
-                "raw_start": start,
-                "raw_end": end,
-                "sha256": sha256_bytes(payload),
-            }
+        captured_at = utc_now()
+        offset_ns = self.offset_ns()
+        self.chunk_capture_count += 1
+        append_record = bool(
+            not self.chunks
+            or len(self.chunks) < MAX_RAW_CHUNK_RECORDS_BEFORE_COALESCING
+            or self._force_new_chunk
         )
+        if append_record:
+            if len(self.chunks) >= MAX_RAW_CHUNK_EVIDENCE_RECORDS:
+                raise ScenarioError("raw chunk evidence partition limit exceeded")
+            hasher = hashlib.sha256(payload)
+            self._chunk_hashers.append(hasher)
+            self.chunks.append(
+                {
+                    "sequence": len(self.chunks) + 1,
+                    "captured_at_utc": captured_at,
+                    "offset_ns": offset_ns,
+                    "last_offset_ns": offset_ns,
+                    "capture_count": 1,
+                    "raw_start": start,
+                    "raw_end": end,
+                    "sha256": hasher.hexdigest(),
+                }
+            )
+        else:
+            record = self.chunks[-1]
+            if record["raw_end"] != start:
+                raise ScenarioError("raw chunk evidence partition is not contiguous")
+            hasher = self._chunk_hashers[-1]
+            hasher.update(payload)
+            record["last_offset_ns"] = offset_ns
+            record["capture_count"] += 1
+            record["raw_end"] = end
+            record["sha256"] = hasher.hexdigest()
+            self.chunk_records_coalesced += 1
+        self._force_new_chunk = False
         self.screen.feed(payload)
         self.terminal_modes.feed(payload)
 
@@ -1120,6 +1498,8 @@ class PtySession:
         deadline_ns = self.clock.deadline_after(timeout)
         offset = 0
         attempts = 0
+        eagain_retries = 0
+        interrupted_retries = 0
         chunks_before = len(self.chunks)
         while offset < len(payload):
             remaining = self.clock.remaining_seconds(deadline_ns)
@@ -1136,7 +1516,11 @@ class PtySession:
                 attempts += 1
                 try:
                     written = os.write(self.master, payload[offset : offset + 65536])
-                except (BlockingIOError, InterruptedError):
+                except BlockingIOError:
+                    eagain_retries += 1
+                    continue
+                except InterruptedError:
+                    interrupted_retries += 1
                     continue
                 if written <= 0:
                     raise ScenarioError("PTY write made no progress")
@@ -1147,6 +1531,8 @@ class PtySession:
         return {
             "bytes_written": offset,
             "write_attempts": attempts,
+            "write_eagain_retries": eagain_retries,
+            "write_interrupted_retries": interrupted_retries,
             "output_chunks_pumped": len(self.chunks) - chunks_before,
         }
 
@@ -1183,38 +1569,7 @@ class PtySession:
         if self.cleanup_complete:
             return
         assert self.process is not None
-        status = self.process.poll()
-        if status is None:
-            try:
-                os.killpg(self.process.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            else:
-                self.cleanup["term_sent"] = True
-            try:
-                self.process.wait(timeout=0.5)
-            except subprocess.TimeoutExpired:
-                pass
-            try:
-                os.killpg(self.process.pid, 0)
-            except ProcessLookupError:
-                group_exists = False
-            else:
-                group_exists = True
-            if group_exists:
-                try:
-                    os.killpg(self.process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                else:
-                    self.cleanup["kill_sent"] = True
-            try:
-                self.process.wait(timeout=1)
-            except subprocess.TimeoutExpired as error:
-                raise ScenarioError("failed to reap PTY child after SIGKILL") from error
-        else:
-            self.process.wait(timeout=0)
-        self.cleanup["reaped"] = self.process.returncode is not None
+        self._terminate_owned_processes()
         if not self.output_limit_exceeded:
             self.pump(0.10, respect_overall=False)
         if self.termios_after is None:
@@ -1242,6 +1597,11 @@ class PtySession:
                             failure = error
             self.closed = True
             self.cleanup["fds_closed"] = True
+            try:
+                self._restore_subreaper()
+            except BaseException as error:
+                if failure is None:
+                    failure = error
         if failure is not None:
             raise failure
 
@@ -1524,13 +1884,17 @@ def run_action(
 
 def terminal_evidence(session: PtySession) -> dict[str, Any]:
     transitions = [dict(transition) for transition in session.terminal_modes.transitions]
+    transition_summaries = session.terminal_modes.transition_summaries()
 
-    def matching(feature: str, state: str) -> list[dict[str, Any]]:
-        return [
-            transition
-            for transition in transitions
-            if transition["feature"] == feature and transition["state"] == state
-        ]
+    def matching(feature: str, state: str) -> dict[str, Any] | None:
+        return next(
+            (
+                summary
+                for summary in transition_summaries
+                if summary["feature"] == feature and summary["state"] == state
+            ),
+            None,
+        )
 
     entered = matching("alternate_screen", "entered")
     left = matching("alternate_screen", "left")
@@ -1539,16 +1903,16 @@ def terminal_evidence(session: PtySession) -> dict[str, Any]:
     cursor_hidden = matching("cursor", "hidden")
     cursor_shown = matching("cursor", "shown")
     protocol_offsets = {
-        "alternate_screen_entered": entered[0]["raw_start"] if entered else None,
-        "alternate_screen_left": left[-1]["raw_start"] if left else None,
+        "alternate_screen_entered": entered["first"]["raw_start"] if entered else None,
+        "alternate_screen_left": left["last"]["raw_start"] if left else None,
         "bracketed_paste_enabled": (
-            paste_enabled[0]["raw_start"] if paste_enabled else None
+            paste_enabled["first"]["raw_start"] if paste_enabled else None
         ),
         "bracketed_paste_disabled": (
-            paste_disabled[-1]["raw_start"] if paste_disabled else None
+            paste_disabled["last"]["raw_start"] if paste_disabled else None
         ),
-        "cursor_hidden": cursor_hidden[0]["raw_start"] if cursor_hidden else None,
-        "cursor_shown": cursor_shown[-1]["raw_start"] if cursor_shown else None,
+        "cursor_hidden": cursor_hidden["first"]["raw_start"] if cursor_hidden else None,
+        "cursor_shown": cursor_shown["last"]["raw_start"] if cursor_shown else None,
     }
     expected_transitions_present = all(
         (entered, left, paste_enabled, paste_disabled, cursor_hidden, cursor_shown)
@@ -1566,21 +1930,17 @@ def terminal_evidence(session: PtySession) -> dict[str, Any]:
     restoration_ordered = bool(expected_transitions_present and final_states_restored)
     if restoration_ordered:
         restoration_ordered = bool(
-            entered[0]["raw_start"] < left[-1]["raw_start"]
-            and paste_enabled[0]["raw_start"] < paste_disabled[-1]["raw_start"]
-            and cursor_hidden[0]["raw_start"] < cursor_shown[-1]["raw_start"]
-            and paste_disabled[-1]["raw_start"]
-            < left[-1]["raw_start"]
-            < cursor_shown[-1]["raw_start"]
+            entered["first"]["raw_start"] < left["last"]["raw_start"]
+            and paste_enabled["first"]["raw_start"]
+            < paste_disabled["last"]["raw_start"]
+            and cursor_hidden["first"]["raw_start"]
+            < cursor_shown["last"]["raw_start"]
+            and paste_disabled["last"]["raw_start"]
+            < left["last"]["raw_start"]
+            < cursor_shown["last"]["raw_start"]
         )
-    raw_flags = {"icanon": None, "echo": None}
-    if session.termios_raw is not None:
-        local_flags = session.termios_raw[3]
-        raw_flags = {
-            "icanon": bool(local_flags & termios.ICANON),
-            "echo": bool(local_flags & termios.ECHO),
-        }
-    raw_mode_observed = raw_flags == {"icanon": False, "echo": False}
+    raw_flags = raw_termios_flags(session.termios_raw)
+    raw_mode_observed = is_cfmakeraw_equivalent(raw_flags)
     return {
         "raw_mode_observed": raw_mode_observed,
         "raw_flags": raw_flags,
@@ -1594,6 +1954,10 @@ def terminal_evidence(session: PtySession) -> dict[str, Any]:
         "termios_restored": session.termios_after == session.termios_before,
         "final_state": final_state,
         "transitions": transitions,
+        "transition_summaries": transition_summaries,
+        "transitions_total": session.terminal_modes.transitions_total,
+        "transitions_dropped": session.terminal_modes.transitions_total
+        - len(transitions),
         "protocol_offsets": protocol_offsets,
         "termios_before": serial_termios(session.termios_before),
         "termios_raw": serial_termios(session.termios_raw),
@@ -1654,7 +2018,13 @@ def run_scenario(
     scenario_path: Path,
     evidence_dir: Path,
 ) -> dict[str, Any]:
+    started_at = utc_now()
+    scenario_started_ns = time.monotonic_ns()
     scenario, scenario_sha256 = load_scenario(scenario_path)
+    clock = ScenarioClock(
+        scenario["overall_timeout_ms"], started_ns=scenario_started_ns
+    )
+    clock.require_remaining()
     roots = [Path(root) for root in scenario["path_allowlist"]]
     pinned_paths = PinnedPaths(roots)
     try:
@@ -1662,8 +2032,6 @@ def run_scenario(
     except Exception:
         pinned_paths.close()
         raise
-    clock = ScenarioClock(scenario["overall_timeout_ms"])
-    started_at = utc_now()
     metadata: dict[str, Any] = {
         "schema_version": EVIDENCE_SCHEMA_VERSION,
         "scenario_schema_version": scenario["schema_version"],
@@ -1707,9 +2075,11 @@ def run_scenario(
         )
 
     try:
+        clock.require_remaining()
         session = PtySession(scenario, clock)
         for index, action in enumerate(scenario["actions"]):
             clock.require_remaining()
+            session.begin_action_partition()
             action_started = clock.now_ns()
             record: dict[str, Any] = {
                 "index": index,
@@ -1786,6 +2156,11 @@ def run_scenario(
                 )
                 metadata["limits"]["output_limit_exceeded"] = (
                     session.output_limit_exceeded
+                )
+                metadata["limits"]["raw_capture_count"] = session.chunk_capture_count
+                metadata["limits"]["raw_chunk_records"] = len(session.chunks)
+                metadata["limits"]["raw_chunk_records_coalesced"] = (
+                    session.chunk_records_coalesced
                 )
                 metadata["finished_at_utc"] = utc_now()
                 metadata["duration_ns"] = clock.offset_ns()
